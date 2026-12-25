@@ -19,8 +19,8 @@
  * Nonce: paddr || gen || pool_uuid, the serial of the write XORed into the
  * uuid's second word. A pool counts its data writes from one while it is open
  * (stm_sync), and each mount moves the gen, so (gen, serial) names one write
- * whatever the allocator hands out again: a write that a device refused gives
- * its blocks back at once.
+ * whatever the allocator hands out again: the blocks of a write that failed may
+ * be written again before a commit.
  */
 #ifndef STRATUM_V2_EXTENT_H
 #define STRATUM_V2_EXTENT_H

@@ -649,6 +649,12 @@ uint64_t stm_sync_pending_free_blocks(stm_sync *s);
 /* Of those, the ones freed at generation `gen` or before: what an op refused then
  * waits for, whatever others free meanwhile. A walk of each PENDING list. */
 uint64_t stm_sync_pending_freed_by(stm_sync *s, uint64_t gen);
+/* Of the latter, all but what a device refused to write (stm_alloc_free_refused). */
+uint64_t stm_sync_pending_unrefused_by(stm_sync *s, uint64_t gen);
+
+/* How often a device had no room (STM_ENOSPC) for data the calling thread wrote outside a
+ * drain: tells such a write's STM_ENOSPC from the pool's own. */
+uint64_t stm_sync_device_full_here(void);
 
 /* The blocks those allocators' sweeps have given back so far: more after a
  * commit than before it says that the commit swept. Same locks. */
@@ -2915,7 +2921,7 @@ stm_status stm_sync_promote_policy_collect(stm_sync *s,
  * may have been written again and its blocks given to another extent
  * by two commits, so it answers only "every replica verified". Any
  * other result is judged again under `sync->lock`, without which no
- * record is dropped, nor what it names freed: the record at the copy's
+ * block that a record named becomes free: the record at the copy's
  * (dataset, ino, offset), by the lock-free lookup, must be the copy's
  * write -- the same blocks, generation, serial, length, key and origin --
  * else the cb answers OK, the copy's blocks not being that extent's

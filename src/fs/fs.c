@@ -1454,14 +1454,16 @@ static bool fs_admit_idle(stm_fs *fs)
 static _Thread_local uint64_t fs_commits_here;
 
 /* A point before a try. Refused, the try is worth another once somebody else
- * has committed: a commit of the op's own came before it asked again. */
+ * has committed: a commit of the op's own came before it asked again. `full`: what
+ * stm_sync_device_full_here said. */
 typedef struct {
-    uint64_t epoch, own;
+    uint64_t epoch, own, full;
 } fs_since;
 
 static fs_since fs_since_now(stm_fs *fs)
 {
-    return (fs_since){ .epoch = fs_admit_epoch(fs), .own = fs_commits_here };
+    return (fs_since){ .epoch = fs_admit_epoch(fs), .own = fs_commits_here,
+                       .full = stm_sync_device_full_here() };
 }
 
 /* A commit that runs has swept, and counts at its end: this waits for it.
@@ -9444,10 +9446,15 @@ static bool fs_post_inode_free_reclaim_locked(stm_fs *fs, uint64_t *swept)
 
 /* Whether a round would give blocks back: some freed by generation `by` wait for a
  * sweep, deleted snapshots owe some, or a chunk without a reference holds some
- * still, which the round's first commit makes pending. */
-static bool fs_reclaim_due(stm_fs *fs, uint64_t by)
+ * still, which the round's first commit makes pending. Of those that wait, what a
+ * device refused is room to a try that the pool refused. To one that a device had no
+ * room for (`full`) it is none, and no reason to commit, which writes to that device:
+ * its own refusals would bring that on, and a commit that fails wedges the fs. */
+static bool fs_reclaim_due(stm_fs *fs, uint64_t by, bool full)
 {
-    return stm_sync_pending_freed_by(fs->sync, by) != 0u || fs_lists_owe(fs) ||
+    const uint64_t waits = full ? stm_sync_pending_unrefused_by(fs->sync, by)
+                                : stm_sync_pending_freed_by(fs->sync, by);
+    return waits != 0u || fs_lists_owe(fs) ||
            stm_cas_unreferenced(stm_sync_cas_index(fs->sync)) != 0u;
 }
 
@@ -9504,11 +9511,12 @@ static bool fs_reclaim_on_enospc_locked(stm_fs *fs, fs_since since,
     /* Under the thread's own span neither lock below would ever come. */
     if (fs_txn_depth_here != 0u) abort();
 #endif
-    const bool flush = by == FS_DUE_ALL && !fs_reclaim_due(fs, by) &&
+    const bool full = stm_sync_device_full_here() != since.full;
+    const bool flush = by == FS_DUE_ALL && !fs_reclaim_due(fs, by, full) &&
                        stm_sync_dirty_reserved(fs->sync) != 0u;
     /* No round after one that failed: its own drain would. */
     if (flush && fs_drain_room_once(fs) != STM_OK) return true;
-    if (!fs_reclaim_due(fs, FS_DUE_ALL)) {
+    if (!fs_reclaim_due(fs, FS_DUE_ALL, full)) {
 #ifdef STRATUM_BUILD_TESTING_HOOKS
         if (fs->none_due_hook) fs->none_due_hook(fs->none_due_hook_arg);
 #endif
@@ -9517,7 +9525,7 @@ static bool fs_reclaim_on_enospc_locked(stm_fs *fs, fs_since since,
          * round, and nothing freed from here on. */
         if (by == FS_DUE_ALL) {
             by = stm_sync_current_gen(fs->sync);
-            if (fs_reclaim_due(fs, by)) *due = by;
+            if (fs_reclaim_due(fs, by, full)) *due = by;
         }
         return true;
     }
@@ -10928,11 +10936,11 @@ static stm_status fs_readlink(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
  * that failed left its range buffered for a later commit to report, and the
  * reclaim would only repeat that drain, so it does not run after one. */
 static stm_status fs_truncate_make_room_locked(stm_fs *fs, fs_txn *tx,
-                                               uint64_t *due)
+                                               fs_since since, uint64_t *due)
 {
     fs_txn_end(fs, tx);
     if (fs_flush_room_locked(fs) != STM_OK) *due = 0;
-    else (void)fs_reclaim_on_enospc_locked(fs, fs_since_now(fs), due, NULL);
+    else (void)fs_reclaim_on_enospc_locked(fs, since, due, NULL);
     return fs_txn_begin_claim(fs, tx);
 }
 
@@ -11006,11 +11014,13 @@ static stm_status fs_inline_grow_locked(stm_fs *fs, fs_txn *tx,
         uint8_t *prefix = calloc(1, block_size);
         if (!prefix) return STM_ENOMEM;
         memcpy(prefix, iv->si_data.inline_data, iv->si_data_len);
+        fs_since since = fs_since_now(fs);
         stm_status ws = stm_sync_write_extent(fs->sync, ds, ino, at, prefix,
                                               block_size);
         for (uint64_t due = FS_DUE_ALL; ws == STM_ENOSPC && due != 0u; ) {
-            ws = fs_truncate_make_room_locked(fs, tx, &due);
+            ws = fs_truncate_make_room_locked(fs, tx, since, &due);
             if (ws != STM_OK) break;
+            since = fs_since_now(fs);
             ws = stm_sync_write_extent(fs->sync, ds, ino, at, prefix,
                                        block_size);
         }
@@ -11157,11 +11167,13 @@ static stm_status fs_truncate(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
          * once EXTENT, stays EXTENT — even when new_size ≤ inline cap. */
         bool cut = false;
         if (new_size < cur_size) {
+            fs_since since = fs_since_now(fs);
             stm_status ts = stm_sync_truncate(fs->sync, dataset_id, ino,
                                                  new_size, &cut);
             for (uint64_t due = FS_DUE_ALL; ts == STM_ENOSPC && due != 0u; ) {
-                ts = fs_truncate_make_room_locked(fs, &tx, &due);
+                ts = fs_truncate_make_room_locked(fs, &tx, since, &due);
                 if (ts != STM_OK) break;
+                since = fs_since_now(fs);
                 ts = stm_sync_truncate(fs->sync, dataset_id, ino, new_size,
                                        &cut);
             }

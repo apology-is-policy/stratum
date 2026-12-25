@@ -443,6 +443,10 @@ stm_status stm_alloc_free(stm_alloc *a, uint64_t paddr, uint64_t free_gen);
 /* As that, a range that stm_alloc_reserve_for_drain took and nothing names. */
 STM_MUST_USE
 stm_status stm_alloc_free_for_drain(stm_alloc *a, uint64_t paddr, uint64_t free_gen);
+/* As stm_alloc_free, a range that a device would not write: it waits as any other, and
+ * stm_alloc_pending_unrefused_by leaves it out. A mount forgets which those were. */
+STM_MUST_USE
+stm_status stm_alloc_free_refused(stm_alloc *a, uint64_t paddr, uint64_t free_gen);
 
 /*
  * Bump refcount on an allocated range. Models `allocator.tla`'s `Ref`.
@@ -520,6 +524,8 @@ uint64_t stm_alloc_serial(const stm_alloc *a);
  * freed at generation `gen` or before. */
 uint64_t stm_alloc_pending_unheld_blocks(const stm_alloc *a);
 uint64_t stm_alloc_pending_freed_by(const stm_alloc *a, uint64_t gen);
+/* Of the latter, all but what a device refused (stm_alloc_free_refused). */
+uint64_t stm_alloc_pending_unrefused_by(const stm_alloc *a, uint64_t gen);
 
 /* The blocks the sweeps of this handle have given back so far. */
 uint64_t stm_alloc_swept_blocks(const stm_alloc *a);

@@ -4301,6 +4301,18 @@ static void r3_fail_third_piece(void *ctx)
         stm_bdev_inject_fail_after(stm_fs_bdev_for_test(g_r3_fs), 1);
 }
 
+/* The place that r3_refuse_third_place took from the device, in bytes. */
+static uint64_t g_r3_lo, g_r3_hi;
+
+/* Refuses the third piece its place, however it is written there. */
+static void r3_refuse_third_place(void *ctx, bool is_write, uint64_t offset, size_t len)
+{
+    if (!is_write || g_r3_writes != 2 || g_r3_hi != 0u || len % 4096u == 0u) return;
+    g_r3_lo = offset;
+    g_r3_hi = offset + len;
+    stm_bdev_inject_write_range(ctx, g_r3_lo, g_r3_hi);
+}
+
 /* After the second piece's device write: the device takes no more. */
 static void r3_refuse_from_third_piece(void *ctx)
 {
@@ -4601,7 +4613,7 @@ STM_TEST(corvus_direct_write_from_inside_a_big_cold_record_failing_part_way_keep
 /* A buffered write over the last block before C and C's first block: the
  * cover's upper edge is inside C, so the edge promotes C and the run's
  * pieces end at C's first piece. A second run, near the file's end, makes
- * the third piece. Refused once, it lands elsewhere in the same commit; on a
+ * the third piece. Refused its place, it lands elsewhere in the same commit; on a
  * device that takes nothing more it fails the commit, and the one after lands
  * it. C's blocks past its first keep their old bytes. */
 static void r4_buffered_ends_inside_big(const char *name, bool outage)
@@ -4623,15 +4635,25 @@ static void r4_buffered_ends_inside_big(const char *name, bool outage)
     STM_ASSERT_OK(stm_fs_write(sp.fs, sp.sib.ds, f, far, want + far, 100u));
     g_r3_writes = 0;
     g_r3_fs = sp.fs;
+    g_r3_lo = g_r3_hi = 0;
     stm_bdev *d = stm_fs_bdev_for_test(sp.fs);
+    const stm_bdev_io_observer ob = { .fn = r3_refuse_third_place, .ctx = d };
+    if (!outage) stm_bdev_set_io_observer_for_test(d, &ob);
     stm_sync_set_write_phase2_hook_for_test(stm_fs_sync(sp.fs),
                                             outage ? r3_refuse_from_third_piece
-                                                   : r3_fail_third_piece, NULL);
+                                                   : r3_count_piece, NULL);
     const stm_status cs = stm_fs_commit(sp.fs);
     stm_sync_set_write_phase2_hook_for_test(stm_fs_sync(sp.fs), NULL, NULL);
+    stm_bdev_set_io_observer_for_test(d, NULL);
     STM_ASSERT_TRUE(g_r3_writes >= 2);
     STM_ASSERT_EQ(cs, outage ? STM_EIO : STM_OK);
-    STM_ASSERT_EQ(stm_bdev_inject_fired_count(d), outage ? 0u : 1u);
+    if (!outage) {
+        stm_extent_record e;
+        STM_ASSERT_OK(stm_extent_lookup_at(stm_sync_extent_index(stm_fs_sync(sp.fs)),
+                                           sp.sib.ds, f, far, &e));
+        STM_ASSERT_TRUE(g_r3_hi != 0u);
+        STM_ASSERT_TRUE(stm_paddr_offset(e.paddrs[0]) * 4096u >= g_r3_hi);
+    }
     stm_bdev_inject_write_range(d, 0, 0);
     if (outage) STM_ASSERT_OK(stm_fs_commit(sp.fs));
     STM_ASSERT_OK(stm_fs_fsync(sp.fs, sp.sib.ds, f, NULL));

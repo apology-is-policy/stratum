@@ -1010,6 +1010,8 @@ static int ex_check_record_cb(uint64_t ds, uint64_t ino, uint64_t off,
                     if (!found) whole_match = false;
                 }
                 if (!whole_match) gc->cohabit_ok = false;
+                /* The first is in the nonce. */
+                else if (r->paddrs[0] != gc->cand_paddrs[0]) gc->cohabit_ok = false;
                 else if (r->gen != gc->cand_gen) gc->cohabit_ok = false;
                 else if (r->serial != gc->cand_serial) gc->cohabit_ok = false;
                 else if (r->key_id != gc->cand_key_id) gc->cohabit_ok = false;
@@ -3754,6 +3756,7 @@ static stm_status ex_validate_cross_records(const ex_validate_ctx *m) {
                 }
                 if (!found) return STM_ECORRUPT;
             }
+            if (a->paddrs[0]  != b->paddrs[0])  return STM_ECORRUPT; /* in the nonce */
             if (a->gen        != b->gen)        return STM_ECORRUPT;
             if (a->serial     != b->serial)     return STM_ECORRUPT;
             if (a->key_id     != b->key_id)     return STM_ECORRUPT;

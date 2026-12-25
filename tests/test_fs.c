@@ -1478,7 +1478,7 @@ STM_TEST(fs_io_buffered_read_offset_in_hole) {
 
 /* Area F (I/O-error recovery contract): a write error in the dirty-buffer
  * flush, the extent-write half of stm_fs_commit, is RECOVERABLE. One
- * refused write costs its place alone: the drain writes the run elsewhere
+ * refused write costs nothing: the drain writes the run again where it is
  * and the commit succeeds. A device that takes nothing fails the commit,
  * but the buffered ranges stay in RAM and the fs is not wedged; only a
  * failed sync_commit (the tree-write half) wedges it (R154, pinned by
@@ -12492,24 +12492,12 @@ STM_TEST(fs_a_file_a_drain_cannot_index_holds_up_no_other) {
 
 /* A drain whose index insert fails STM_ECORRUPT failed on the pool's
  * metadata, not a record of the file: the run is kept and the commit
- * fails, as before X6; the next commit writes it. No other place is
- * tried, whatever the drain before it met: the run's blocks are lost
- * once. */
+ * fails, as before X6; the next commit writes it. */
 STM_TEST(fs_drain_whose_index_insert_fails_corrupt_keeps_the_run) {
     stm_fs *fs = x6_fresh("r4_meta");
     if (!fs) return;
     uint64_t inos[1];
     x6_make_files(fs, inos, 1);
-    x6_dirty(fs, inos, 0, 1, 'm');
-    stm_extent_fail_next_put_for_test(
-        stm_sync_extent_index(stm_fs_sync_for_test(fs)), 1u, STM_ECORRUPT);
-    STM_ASSERT_ERR(stm_fs_commit(fs), STM_ECORRUPT);
-    STM_ASSERT_OK(stm_fs_commit(fs));
-    STM_ASSERT_OK(stm_fs_fsync(fs, 1, inos[0], NULL));
-    x6_dirty(fs, inos, 0, 1, 'n');
-    stm_bdev_inject_fail_after(stm_fs_bdev_for_test(fs), 1);
-    STM_ASSERT_OK(stm_fs_commit(fs));       /* the device refused: again */
-    STM_ASSERT_EQ(stm_bdev_inject_fired_count(stm_fs_bdev_for_test(fs)), 1u);
     x6_dirty(fs, inos, 0, 1, 'm');
     stm_extent_fail_next_put_for_test(
         stm_sync_extent_index(stm_fs_sync_for_test(fs)), 1u, STM_ECORRUPT);
