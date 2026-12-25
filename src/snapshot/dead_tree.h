@@ -53,7 +53,7 @@ typedef struct {
     uint64_t count;                     /* its records; 1 for the others */
 } stm_dead_entry;
 
-typedef struct {
+typedef struct stm_dead_tree {
     stm_btree_engine     *eng;          /* NULL: made or opened when wanted */
     stm_engine_store_ctx  store;        /* the engine's: does not move */
     stm_btree_crypt_ctx   cx;

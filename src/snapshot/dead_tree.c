@@ -151,6 +151,17 @@ bool stm_dead_tree_broken(const stm_dead_tree *t)
     return t->n_bad != 0u || stm_btree_engine_leaves_out(t->eng);
 }
 
+/* What stands under this key is gone, or can be: the next mend leaves it alone. */
+static void dt_forget_bad(stm_dead_tree *t, const uint8_t *k, size_t klen)
+{
+    for (size_t i = 0; i < t->n_bad; i++) {
+        if (t->bad[i].len != klen || memcmp(t->bad[i].key, k, klen) != 0) continue;
+        free(t->bad[i].key);
+        t->bad[i] = t->bad[--t->n_bad];
+        return;
+    }
+}
+
 /* An entry that cannot be, in a node that reads, goes alone. STM_ECORRUPT where its key
  * does not lead to it. */
 static stm_status dt_strike(stm_dead_tree *t, const uint8_t *k, size_t klen)
@@ -160,6 +171,7 @@ static stm_status dt_strike(stm_dead_tree *t, const uint8_t *k, size_t klen)
     if (s != STM_OK) return s;
     if (!found) return STM_ECORRUPT;
     t->damaged++;
+    dt_forget_bad(t, k, klen);
     return STM_OK;
 }
 
@@ -184,12 +196,15 @@ stm_status stm_dead_tree_mend(stm_dead_tree *t, uint64_t most, uint64_t *cut)
     if (t->open) return STM_EBUSY;
     stm_status told = STM_OK;
     while (t->n_bad != 0u && *cut < most) {
+        const size_t last = t->n_bad - 1u;
         stm_status s = dt_want(t);
-        if (s == STM_OK)
-            s = dt_strike(t, t->bad[t->n_bad - 1u].key, t->bad[t->n_bad - 1u].len);
-        if (s != STM_OK && s != STM_ECORRUPT) return s;
-        if (s != STM_OK) told = s;
-        free(t->bad[--t->n_bad].key);
+        if (s == STM_OK) s = dt_strike(t, t->bad[last].key, t->bad[last].len);
+        if (s == STM_ECORRUPT) {
+            dt_forget_bad(t, t->bad[last].key, t->bad[last].len);
+            told = s;
+        } else if (s != STM_OK) {
+            return s;
+        }
         ++*cut;
     }
     if (*cut == most || !stm_btree_engine_leaves_out(t->eng)) return told;
@@ -246,6 +261,7 @@ stm_status stm_dead_tree_put(stm_dead_tree *t, const stm_dead_entry *e)
         s = dt_mend(t, k, klen, k, klen, s);
         if (s != STM_OK) return s;
     }
+    dt_forget_bad(t, k, klen);
     if (e->kind == STM_DEAD_NODE) t->nodes = true;
     return STM_OK;
 }

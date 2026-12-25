@@ -11,12 +11,15 @@
 #include <pthread.h>
 #include <sys/stat.h>
 
+#include <stratum/block.h>
+#include <stratum/block_inject.h>
 #include <stratum/cas.h>
 #include <stratum/fs.h>
 #include <stratum/fs_testing.h>
 #include <stratum/inode.h>
 #include <stratum/snapshot.h>
 #include <stratum/snapshot_testing.h>
+#include <stratum/super.h>
 #include <stratum/sync.h>
 #include <stratum/types.h>
 
@@ -530,6 +533,169 @@ STM_TEST(fs_a_refused_write_is_answered_while_a_delete_is_held_up) {
         st_files_are(fs, 1, FILES, 0xb2);
         st_done(fs);
     }
+}
+
+/* Data until no block is left for more; `*off` goes on. */
+static void st_fill(stm_fs *fs, uint64_t *off)
+{
+    static uint8_t chunk[ST_MIB];
+    memset(chunk, 0xd3, sizeof chunk);
+    for (size_t n = sizeof chunk; n >= 4096u;) {
+        const stm_status s = stm_fs_write(fs, 1, 90000u, *off, chunk, n);
+        if (s == STM_OK) { *off += n; continue; }
+        STM_ASSERT_ERR(s, STM_ENOSPC);
+        n /= 2u;
+    }
+}
+
+/* A round's first commit gives back a little and has no room for a step. The second
+ * takes it, or a write that needs what the snapshot held would be told of a full
+ * pool. */
+STM_TEST(fs_a_round_takes_the_step_its_first_commit_had_no_room_for) {
+    enum { FILES = 600, BYTES = 256 * 1024 };
+    static uint8_t chunk[BYTES];
+    stm_fs_mount_opts mopts;
+    stm_fs *fs = st_mount("snapstep_round", 64u * ST_MIB, 16u * ST_MIB, &mopts);
+    if (!fs) return;
+    stm_sync *sync = stm_fs_sync_for_test(fs);
+    uint64_t snap = 0, off = 0, dir = 0;
+    stm_status s = STM_OK;
+    memset(chunk, 0xd4, sizeof chunk);
+    st_files(fs, 1, FILES, 0xd1);
+    STM_ASSERT_OK(stm_fs_init_dataset_root(fs, 1, 0755u, 0, 0, &dir));
+    STM_ASSERT_OK(stm_fs_create_snapshot(fs, 1, "s", 1, &snap));
+    st_files(fs, 1, FILES, 0xd2);
+    const uint64_t little = st_name(fs, dir, "l", 0, &s);
+    STM_ASSERT_OK(s);
+    STM_ASSERT_OK(stm_fs_write(fs, 1, little, 0, chunk, 8192u));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    st_fill(fs, &off);
+    stm_fs_set_lists_step_for_test(fs, STM_FS_LISTS_NO_STEP);
+    STM_ASSERT_OK(stm_fs_delete_snapshot(fs, snap, NULL));
+    for (unsigned i = 0; i < 3u; i++) STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_EQ(stm_sync_pending_free_blocks(sync), 0u);
+    STM_ASSERT_OK(stm_fs_truncate(fs, 1, little, 0));
+    const uint64_t pending = stm_sync_pending_free_blocks(sync);
+    STM_ASSERT_TRUE(pending != 0u && pending < 8u && st_owes(fs));
+
+    stm_fs_set_lists_step_for_test(fs, 0);
+    stm_fs_lists_step_fits_for_test(fs, 0, 1u);
+    const uint64_t steps = stm_fs_lists_steps_for_test(fs);
+    STM_ASSERT_OK(stm_fs_write(fs, 1, 90000u, off, chunk, sizeof chunk));
+    STM_ASSERT_TRUE(stm_fs_lists_steps_for_test(fs) > steps);
+    (void)st_settle(fs, 32u);
+    st_files_are(fs, 1, FILES, 0xd2);
+    st_done(fs);
+}
+
+/* A device that takes writes and reads its labels but none of the lists' leaves: that is
+ * damage. An op out of room does not go round for it: the leaves are given up, what they
+ * held stays allocated, and the op is told of a full pool. */
+STM_TEST(fs_an_op_out_of_room_ends_where_no_list_reads) {
+    enum { FILES = 2000, BYTES = 256 * 1024 };
+    static uint8_t chunk[BYTES];
+    stm_fs_mount_opts mopts;
+    stm_fs *fs = st_mount("snapstep_nolist", 64u * ST_MIB, 16u * ST_MIB, &mopts);
+    if (!fs) return;
+    uint64_t snap = 0, off = 0, at[STM_BDEV_INJECT_READ_RANGES];
+    memset(chunk, 0xe4, sizeof chunk);
+    st_files(fs, 1, FILES, 0xe1);
+    STM_ASSERT_OK(stm_fs_create_snapshot(fs, 1, "s", 1, &snap));
+    st_files(fs, 1, FILES, 0xe2);
+    st_fill(fs, &off);
+    fs = st_remount(fs, &mopts);
+    if (!fs) return;
+    const size_t n = lists_nodes_at(fs, snap, at, STM_BDEV_INJECT_READ_RANGES);
+    STM_ASSERT_TRUE(n >= 4u && n < STM_BDEV_INJECT_READ_RANGES);
+    stm_fs_set_lists_step_for_test(fs, STM_FS_LISTS_NO_STEP);
+    STM_ASSERT_OK(stm_fs_delete_snapshot(fs, snap, NULL));
+    fs = st_remount(fs, &mopts);
+    if (!fs) return;
+    STM_ASSERT_TRUE(st_owes(fs));
+    struct stm_bdev *d = stm_fs_bdev_for_test(fs);
+    for (size_t i = 1; i < n; i++)                              /* all but the root */
+        stm_bdev_inject_read_range(d, at[i], at[i] + 4096u, -1, STM_EIO);
+    STM_ASSERT_ERR(stm_fs_write(fs, 1, 90000u, off, chunk, sizeof chunk), STM_ENOSPC);
+    stm_fs_stats st = {0};
+    STM_ASSERT_OK(stm_fs_stats_get(fs, &st));
+    stm_test_info("%zu leaves, %llu given up, %llu steps failed", n - 1u,
+                  (unsigned long long)st.lists.unread,
+                  (unsigned long long)st.lists.failed);
+    STM_ASSERT_TRUE(!st.wedged && st.lists.unread == n - 1u && st.lists.deleting == 0u);
+    STM_ASSERT_FALSE(st_owes(fs));
+    stm_bdev_inject_read_range_clear(d);
+    st_files_are(fs, 1, FILES, 0xe2);
+    fs = st_remount(fs, &mopts);
+    if (!fs) return;
+    st_files_are(fs, 1, FILES, 0xe2);
+    st_done(fs);
+}
+
+/* The device goes away as a mount comes to the second node of the lists, and is back when
+ * the walk has given up. */
+typedef struct { struct stm_bdev *d; uint64_t from; bool out; } st_outage;
+
+static void st_outage_fn(void *ctx, bool is_write, uint64_t offset, size_t len)
+{
+    st_outage *o = ctx;
+    if (o->out || is_write || len == 0u || offset != o->from) return;
+    o->out = true;
+    stm_bdev_inject_read_range(o->d, 0, UINT64_MAX, 1 + (int64_t)STM_LABELS_PER_DEVICE,
+                               STM_EIO);
+}
+
+typedef struct { st_outage o; stm_bdev_io_observer ob; } st_outage_arm;
+
+static void st_outage_hook(struct stm_bdev *d, int phase, void *arg)
+{
+    st_outage_arm *a = arg;
+    if (phase != STM_FS_MOUNT_HOOK_SYNC_OPEN) return;
+    a->o.d = d;
+    stm_bdev_set_io_observer_for_test(d, &a->ob);
+}
+
+STM_TEST(fs_an_outage_at_a_mount_costs_no_entry) {
+    enum { FILES = 2000 };
+    stm_fs_mount_opts mopts;
+    stm_fs *fs = st_mount("snapstep_outage", 64u * ST_MIB, 16u * ST_MIB, &mopts);
+    if (!fs) return;
+    uint64_t snap = 0, at[32];
+    st_files(fs, 1, FILES, 0xf1);
+    (void)st_settle(fs, 8u);
+    const uint64_t had = st_free_blocks(fs);
+    STM_ASSERT_OK(stm_fs_create_snapshot(fs, 1, "s", 1, &snap));
+    st_files(fs, 1, FILES, 0xf2);
+    fs = st_remount(fs, &mopts);
+    if (!fs) return;
+    STM_ASSERT_TRUE(lists_nodes_at(fs, snap, at, 32u) >= 4u);
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+
+    st_outage_arm arm = { .o = { .from = at[1] } };
+    arm.ob = (stm_bdev_io_observer){ .fn = st_outage_fn, .ctx = &arm.o };
+    stm_fs_set_mount_open_hook_for_test(st_outage_hook, &arm);
+    fs = NULL;
+    const stm_status s = stm_fs_mount(g_tmp_path, &mopts, &fs);
+    stm_fs_set_mount_open_hook_for_test(NULL, NULL);
+    STM_ASSERT_OK(s);
+    if (!fs) return;
+    stm_bdev_set_io_observer_for_test(arm.o.d, NULL);
+    STM_ASSERT_TRUE(arm.o.out);
+    STM_ASSERT_EQ(stm_bdev_inject_read_range_fired(arm.o.d), 1u + STM_LABELS_PER_DEVICE);
+    stm_bdev_inject_read_range_clear(arm.o.d);
+    STM_ASSERT_ERR(stm_fs_reconcile_status(fs), STM_EIO);
+    STM_ASSERT_FALSE(st_owes(fs));
+    size_t left = 0;
+    STM_ASSERT_OK(stm_snapshot_dead_list_count(
+        stm_sync_snapshot_index(stm_fs_sync_for_test(fs)), snap, &left));
+    STM_ASSERT_EQ(left, (size_t)FILES);
+    STM_ASSERT_OK(stm_fs_delete_snapshot(fs, snap, NULL));
+    (void)st_settle(fs, 32u);
+    fs = st_remount(fs, &mopts);
+    if (!fs) return;
+    (void)st_settle(fs, 32u);
+    STM_ASSERT_EQ(st_free_blocks(fs), had);
+    st_files_are(fs, 1, FILES, 0xf2);
+    st_done(fs);
 }
 
 /* Two leaves of the list that do not read. The mount finds both, serves, and gives
