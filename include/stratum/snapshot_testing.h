@@ -132,6 +132,11 @@ void stm_snapshot_lists_fail_for_test(stm_snapshot_index *idx, stm_status put,
 /* Every reading of entries fails with `why`, until this is asked for STM_OK. */
 void stm_snapshot_lists_stay_unread_for_test(stm_snapshot_index *idx, stm_status why);
 
+/* The entries' tree itself (src/snapshot/dead_tree.h), for what no drop can put into
+ * it. Nothing else uses `idx` meanwhile. */
+struct stm_dead_tree;
+struct stm_dead_tree *stm_snapshot_dead_tree_for_test(stm_snapshot_index *idx);
+
 /* The `nth` entry a step takes out from now on is not taken, for `why`. */
 void stm_snapshot_take_fails_for_test(stm_snapshot_index *idx, uint64_t nth,
                                       stm_status why);

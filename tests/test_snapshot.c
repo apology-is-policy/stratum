@@ -19,6 +19,7 @@
 #include "test_cx.h"
 #include "snapshot_lists.h"
 #include "../src/snapshot/dead_tree.h"
+#include "../src/btree_engine/engine_internal.h"
 #include <stratum/block.h>
 #include <stratum/bootstrap.h>
 #include <stratum/crypto.h>
@@ -2001,6 +2002,8 @@ STM_TEST(snap_dead_tree_refuses_an_entry_that_cannot_be) {
             STM_ASSERT_EQ(n, good ? 1u : 0u);
             STM_ASSERT_EQ(passed, !good && how == STM_DEAD_PASS ? 1u : 0u);
             STM_ASSERT_EQ(t.damaged, !good && how == STM_DEAD_CUT ? 1u : 0u);
+            /* Passed over it is the next mend's; struck out it is nobody's. */
+            STM_ASSERT_EQ(stm_dead_tree_broken(&t), !good && how == STM_DEAD_PASS);
             if (n == 1u)
                 STM_ASSERT_TRUE(got[0].paddr == e->paddr && got[0].born == e->born &&
                                 got[0].count == (e->kind == COLD ? e->count : 1u));
@@ -2117,15 +2120,24 @@ STM_TEST(snap_dead_tree_puts_over_a_value_that_cannot_be) {
         uint8_t k[STM_DEAD_KEY_MAX];
         const size_t klen = dt_forged_key(k, &put[i]);
         STM_ASSERT_OK(stm_btree_engine_insert(t.eng, k, klen, "not it", 6));
-        STM_ASSERT_OK(stm_dead_tree_put(&t, &put[i]));
-        STM_ASSERT_EQ(t.damaged, (uint64_t)i + 1u);
         const stm_dead_range r = { .kind = put[i].kind, .dataset_id = 1u,
                                    .died_lo = 1u, .died_hi = 100u };
         stm_dead_place at;
         stm_dead_place_first(&r, &at);
-        uint64_t seeks = 4u;
+        uint64_t seeks = 4u, passed = 0, cut = 9u;
         stm_dead_entry got[4];
         size_t n = 9;
+        STM_ASSERT_OK(stm_dead_tree_read(&t, &r, &at, &seeks, STM_DEAD_PASS, &passed,
+                                         got, 4u, &n));
+        STM_ASSERT_TRUE(n == 0u && passed == 1u && stm_dead_tree_broken(&t));
+        STM_ASSERT_OK(stm_dead_tree_put(&t, &put[i]));
+        STM_ASSERT_EQ(t.damaged, (uint64_t)i + 1u);
+        /* The mend that was owed leaves the new one alone. */
+        STM_ASSERT_FALSE(stm_dead_tree_broken(&t));
+        STM_ASSERT_OK(stm_dead_tree_mend(&t, 9u, &cut));
+        STM_ASSERT_EQ(cut, 0u);
+        stm_dead_place_first(&r, &at);
+        seeks = 4u;
         STM_ASSERT_OK(stm_dead_tree_read(&t, &r, &at, &seeks, STM_DEAD_STOP, NULL, got,
                                          4u, &n));
         STM_ASSERT_TRUE(n == 1u && got[0].count == put[i].count);
@@ -2139,6 +2151,233 @@ STM_TEST(snap_dead_tree_puts_over_a_value_that_cannot_be) {
     stm_bootstrap_close(b);
     stm_bdev_close(d);
     unlink(spp_tmp_path);
+}
+
+/* An entry that cannot be and stands where its key does not lead: nothing can strike it
+ * out, and the one who tried is told, each time. */
+STM_TEST(snap_dead_tree_owns_up_to_an_entry_it_cannot_reach) {
+    spp_make_tmp("astray");
+    stm_bdev *d = NULL; stm_bootstrap *b = NULL;
+    spp_open_fresh(&d, &b);
+    stm_dead_tree t = {0};
+    stm_dead_tree_place(&t, b, d, T_CX(SPP_KEY, SPP_POOL_UUID, SPP_DEVICE_UUID));
+    stm_dead_entry e = { .kind = STM_DEAD_BLOCK, .dataset_id = 1, .died = 9u, .born = 3u,
+                         .count = 1u };
+    for (e.paddr = 1u; e.paddr <= 3u; e.paddr++) STM_ASSERT_OK(stm_dead_tree_put(&t, &e));
+    eng_node *leaf = t.eng->root;
+    STM_ASSERT_TRUE(leaf != NULL && leaf->is_leaf && leaf->n_entries == 3u &&
+                    leaf->entries[0].key_len == 33u);
+    stm_tree_image_key_put(leaf->entries[0].key + 17, UINT64_MAX, 8);   /* its birth */
+    const stm_dead_range r = { .kind = STM_DEAD_BLOCK, .dataset_id = 1u, .died_lo = 1u,
+                               .died_hi = 100u };
+    for (int how = STM_DEAD_STOP; how <= STM_DEAD_CUT; how++) {
+        stm_dead_place at;
+        stm_dead_place_first(&r, &at);
+        uint64_t seeks = 1000u, passed = 0, cut = 9u;
+        stm_dead_entry got[4];
+        size_t n = 9;
+        STM_ASSERT_EQ(stm_dead_tree_read(&t, &r, &at, &seeks, (stm_dead_damage)how,
+                                         &passed, got, 4u, &n),
+                      how == STM_DEAD_PASS ? STM_OK : STM_ECORRUPT);
+        STM_ASSERT_EQ(n, how == STM_DEAD_PASS ? 2u : 0u);
+        STM_ASSERT_TRUE(seeks >= 998u);
+        STM_ASSERT_EQ(stm_dead_tree_broken(&t), how == STM_DEAD_PASS);
+        STM_ASSERT_EQ(stm_dead_tree_mend(&t, 9u, &cut),
+                      how == STM_DEAD_PASS ? STM_ECORRUPT : STM_OK);
+        STM_ASSERT_EQ(cut, how == STM_DEAD_PASS ? 1u : 0u);
+        STM_ASSERT_FALSE(stm_dead_tree_broken(&t));
+    }
+    STM_ASSERT_EQ(t.damaged, 0u);
+    stm_dead_tree_close(&t);
+    stm_ebr_drain();
+    stm_bootstrap_close(b);
+    stm_bdev_close(d);
+    unlink(spp_tmp_path);
+}
+
+/* The same under a step, which gets nowhere and says so, and under a rollback, which
+ * ends. */
+STM_TEST(snap_an_entry_that_cannot_be_reached_ends_what_meets_it) {
+    sl_fix f = sl_open("astray2");
+    uint64_t a = 0, freed = 9u;
+    stm_snapshot_lists_stats st;
+    t_given g = { 0 };
+    bool go = false;
+    STM_ASSERT_OK(stm_snapshot_create(f.idx, 1, "a", 0, 0, NULL, 10u, &a));
+    for (uint64_t k = 1; k <= 3u; k++)
+        STM_ASSERT_OK(stm_snapshot_index_overwrite_block(f.idx, 1, k, 5u, 12u, &go));
+    eng_node *leaf = stm_snapshot_dead_tree_for_test(f.idx)->eng->root;
+    STM_ASSERT_TRUE(leaf != NULL && leaf->is_leaf && leaf->n_entries == 3u);
+    stm_tree_image_key_put(leaf->entries[0].key + 17, UINT64_MAX, 8);   /* its birth */
+    STM_ASSERT_ERR(stm_snapshot_rollback_lists(f.idx, a, &T_GIVEN_OPS, &g), STM_ECORRUPT);
+    STM_ASSERT_OK(stm_snapshot_delete(f.idx, a));
+    for (uint64_t i = 1; i <= 3u; i++) {
+        STM_ASSERT_ERR(stm_snapshot_collect(f.idx, 100u, &T_GIVEN_OPS, &g, &freed),
+                       STM_ECORRUPT);
+        stm_snapshot_index_lists_stats(f.idx, &st);
+        STM_ASSERT_TRUE(freed == 0u && st.failed == i && st.deleting == 1u &&
+                        st.unread == 0u);
+    }
+    STM_ASSERT_EQ(t_given_n(&g), 0u);
+    sl_close(&f);
+}
+
+/* Entries that cannot be, in nodes that read: nobody knows what they meant, so the mount
+ * that meets them sweeps nothing and owes their end. The next step strikes them out,
+ * as many as were noted, and once they are gone a mount reads the lists whole. */
+STM_TEST(snap_an_entry_that_cannot_be_costs_a_mount_its_sweep) {
+    enum { MANY = 70, NOTED = 64 };
+    for (int leg = 0; leg < 3; leg++) {
+        const uint32_t forged = leg == 2 ? (uint32_t)MANY : 1u;
+        const uint8_t  kind   = leg == 1 ? STM_DEAD_BLOCK : STM_DEAD_NODE;
+        sl_fix f = sl_open("forged2");
+        uint64_t a = 0, e = 0, views = 0, freed = 9u;
+        stm_tree_image_root root;
+        stm_tree_image_size size;
+        stm_snapshot_lists_stats st;
+        sl_nodes l = { .n = 0 };
+        t_given g = { 0 };
+        STM_ASSERT_OK(stm_snapshot_create(f.idx, 1, "a", 0, 0, NULL, 10u, &a));
+        for (uint32_t k = 1; k <= 20u; k++)
+            STM_ASSERT_FALSE(sl_drop3(f.idx, 1u, k, 5u, 12u));
+        for (uint32_t k = 0; k < forged; k++) {
+            const stm_dead_entry bad = { .kind = kind, .dataset_id = 1, .died = 12u,
+                                         .born = 5u, .paddr = (UINT64_C(1) << 48) + k };
+            uint8_t key[STM_DEAD_KEY_MAX];
+            const size_t klen = dt_forged_key(key, &bad);
+            /* Past the first an address can be; a value is what no node has. */
+            STM_ASSERT_OK(stm_btree_engine_insert(
+                stm_snapshot_dead_tree_for_test(f.idx)->eng, key, klen, "x", 1));
+        }
+        STM_ASSERT_OK(spp_commit_root(f.idx, 90u, &root));
+        unsigned mounts = 0;
+        for (uint32_t left = forged; left != 0u; mounts++) {
+            const uint32_t noted = left < (uint32_t)NOTED ? left : (uint32_t)NOTED;
+            STM_ASSERT_OK(sl_again(&f, &root));
+            STM_ASSERT_FALSE(stm_snapshot_index_owes(f.idx));
+            for (int again = 0; again < 2; again++) {
+                l.n = 0;
+                const stm_status s = stm_snapshot_index_reconcile_mark(f.idx, sl_node_cb,
+                                                                       &l);
+                STM_ASSERT_EQ(s, kind == STM_DEAD_NODE ? STM_ECORRUPT : STM_OK);
+                STM_ASSERT_TRUE(l.n >= 20u);
+                STM_ASSERT_OK(stm_snapshot_rollback_measure(f.idx, a, &e));
+                STM_ASSERT_EQ(e, 60u + left);           /* and what it passes over */
+            }
+            STM_ASSERT_TRUE(stm_snapshot_index_owes(f.idx));
+            STM_ASSERT_OK(stm_snapshot_index_measure(f.idx, &size, &views));
+            STM_ASSERT_EQ(views, 2u);
+            STM_ASSERT_OK(stm_snapshot_collect(f.idx, 4096u, &T_GIVEN_OPS, &g, &freed));
+            stm_snapshot_index_lists_stats(f.idx, &st);
+            STM_ASSERT_TRUE(freed == 0u && st.unread == noted && st.failed == 0u);
+            STM_ASSERT_FALSE(stm_snapshot_index_owes(f.idx));
+            left -= noted;
+            STM_ASSERT_OK(spp_commit_root(f.idx, 91u + mounts, &root));
+        }
+        STM_ASSERT_EQ(mounts, leg == 2 ? 2u : 1u);
+        STM_ASSERT_OK(sl_again(&f, &root));
+        l.n = 0;
+        STM_ASSERT_OK(stm_snapshot_index_reconcile_mark(f.idx, sl_node_cb, &l));
+        STM_ASSERT_FALSE(stm_snapshot_index_owes(f.idx));
+        STM_ASSERT_OK(t_snap_delete(f.idx, a, &g));
+        STM_ASSERT_TRUE(g.n_blocks == 20u && g.n_nodes == 20u && g.n_chunks == 20u);
+        t_given_free(&g);
+        sl_close(&f);
+    }
+}
+
+/* A device that answers no read from the `from`th on, and what was asked of it. */
+typedef struct { stm_bdev *d; unsigned seen, from, drops; } sl_outage;
+
+static void sl_outage_fn(void *ctx, bool is_write, uint64_t offset, size_t len)
+{
+    sl_outage *o = ctx;
+    (void)offset;
+    if (is_write) return;
+    if (len == 0u) { o->drops++; return; }
+    if (o->seen++ == o->from)
+        stm_bdev_inject_read_range(o->d, 0, UINT64_MAX, -1, STM_EIO);
+}
+
+/* What `leg` reads of the lists, under an outage from read `from` on: a mount's walk, a
+ * rollback's count, a step. */
+static stm_status sl_under_outage(sl_fix *f, int leg, uint64_t a, unsigned from,
+                                  t_given *g, sl_outage *o)
+{
+    sl_nodes l = { .n = 0 };
+    uint64_t e = 0;
+    const stm_bdev_io_observer ob = { .fn = sl_outage_fn, .ctx = o };
+    *o = (sl_outage){ .d = f->d, .from = from };
+    stm_bdev_set_io_observer_for_test(f->d, &ob);
+    const stm_status s =
+        leg == 0 ? stm_snapshot_index_reconcile_mark(f->idx, sl_node_cb, &l)
+      : leg == 1 ? stm_snapshot_rollback_measure(f->idx, a, &e)
+                 : stm_snapshot_collect(f->idx, 100000u, &T_GIVEN_OPS, g, NULL);
+    stm_bdev_set_io_observer_for_test(f->d, NULL);
+    stm_bdev_inject_read_range_clear(f->d);
+    return s;
+}
+
+/* A device that is away is not a tree that is damaged. Wherever an outage begins, who
+ * reads the lists gets its error and notes nothing; once the device answers again every
+ * entry is there. A node that is bad by itself is read twice, and the second time not
+ * from the page cache. */
+STM_TEST(snap_an_outage_is_no_damage) {
+    enum { BLOCKS = 3000 };
+    sl_fix f = sl_open("outage");
+    uint64_t a = 0, e = 0;
+    bool go = false;
+    stm_tree_image_root root;
+    stm_snapshot_lists_stats st;
+    sl_outage o = { 0 };
+    STM_ASSERT_OK(stm_snapshot_create(f.idx, 1, "a", 0, 0, NULL, 10u, &a));
+    for (uint32_t k = 1; k <= BLOCKS; k++)
+        STM_ASSERT_OK(stm_snapshot_index_overwrite_block(
+            f.idx, 1, k, 5u, 11u + (uint64_t)k * 10u / BLOCKS, &go));
+    STM_ASSERT_OK(spp_commit_root(f.idx, 90u, &root));
+    for (int leg = 0; leg < 3; leg++) {
+        t_given g = { 0 };
+        STM_ASSERT_OK(sl_again(&f, &root));
+        if (leg == 2) STM_ASSERT_OK(stm_snapshot_delete(f.idx, a));
+        STM_ASSERT_OK(sl_under_outage(&f, leg, a, UINT32_MAX, &g, &o));
+        t_given_free(&g);
+        const unsigned reads = o.seen;
+        stm_test_info("leg %d: %u reads", leg, reads);
+        STM_ASSERT_TRUE(reads >= 6u && o.drops == 0u);
+        for (unsigned from = 0; from < reads; from++) {
+            STM_ASSERT_OK(sl_again(&f, &root));
+            if (leg == 2) STM_ASSERT_OK(stm_snapshot_delete(f.idx, a));
+            const stm_status s = sl_under_outage(&f, leg, a, from, &g, &o);
+            /* A step that got somewhere is one that went on. */
+            if (leg != 2 || g.n_blocks == 0u) STM_ASSERT_ERR(s, STM_EIO);
+            STM_ASSERT_TRUE(o.seen > from);
+            if (leg != 2) {
+                STM_ASSERT_FALSE(stm_snapshot_index_owes(f.idx));
+                STM_ASSERT_OK(stm_snapshot_rollback_measure(f.idx, a, &e));
+                STM_ASSERT_EQ(e, (uint64_t)BLOCKS);
+                STM_ASSERT_OK(stm_snapshot_delete(f.idx, a));
+            }
+            t_snap_collect_all(f.idx, &g);
+            STM_ASSERT_EQ(g.n_blocks, (size_t)BLOCKS);
+            stm_snapshot_index_lists_stats(f.idx, &st);
+            STM_ASSERT_EQ(st.unread, 0u);
+            t_given_free(&g);
+        }
+    }
+    STM_ASSERT_OK(sl_again(&f, &root));
+    sl_nodes l = { .n = 0 };
+    STM_ASSERT_OK(stm_snapshot_index_reconcile_mark(f.idx, sl_node_cb, &l));
+    STM_ASSERT_TRUE(l.n >= 6u);
+    for (int sector = 0; sector < 2; sector++) {
+        STM_ASSERT_OK(sl_again(&f, &root));
+        sl_hurt(&f, l.v[l.n - 1u], sector != 0, true);
+        t_given g = { 0 };
+        /* sl_under_outage clears what sl_hurt armed only once it is through. */
+        STM_ASSERT_ERR(sl_under_outage(&f, 0, a, UINT32_MAX, &g, &o), STM_ECORRUPT);
+        STM_ASSERT_TRUE(stm_snapshot_index_owes(f.idx) && o.drops == 2u);
+        sl_hurt(&f, l.v[l.n - 1u], sector != 0, false);
+    }
+    sl_close(&f);
 }
 
 /* ---- Everything at once, against a list a child could keep. ---- */

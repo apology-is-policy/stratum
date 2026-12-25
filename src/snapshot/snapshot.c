@@ -1045,6 +1045,11 @@ void stm_snapshot_lists_stay_unread_for_test(stm_snapshot_index *idx, stm_status
     must_unlock(&idx->lock);
 }
 
+stm_dead_tree *stm_snapshot_dead_tree_for_test(stm_snapshot_index *idx)
+{
+    return &idx->dead;
+}
+
 void stm_snapshot_take_fails_for_test(stm_snapshot_index *idx, uint64_t nth,
                                       stm_status why)
 {
