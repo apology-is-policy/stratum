@@ -1124,7 +1124,7 @@ goes on: otherwise one damaged leaf would wedge the pool at every delete beside 
 
 An engine whose tree may lose a part and serve with the rest is told so before its first use
 (`stm_btree_engine_go_past_unreadable`; the serial path only; the snapshots' dead lists are
-the one such tree). Four things change for it.
+the one such tree). Five things change for it.
 
 - **A reading** (`node_read`, whoever asks) that ends in damage, `STM_ECORRUPT`, `STM_EBADTAG` or
   `STM_EIO`, is made once more; damaged twice, the node is noted (`left_out`). From then on it
@@ -1132,10 +1132,16 @@ the one such tree). Four things change for it.
   it would read again. A price, a claim and a measure that were taken without the node so
   hold until a cut has taken it out. Any other error is the asking op's, and nothing is
   noted. `stm_btree_engine_leaves_out` says whether there is a note.
+- **After each of the two readings the store is asked** whether it says anything of the node
+  (`ask_again` of the vtable; a store without one is taken at its word). The one over a device
+  drops what the system has cached of it, so that the second reading comes from the medium
+  (Linux; macOS has no such call), and for `STM_EIO` reads a label: a device that reads none is
+  away, and its error is the op's. A cut is for good, and an outage is no damage.
 - **The debt** leaves out a noted internal node with everything under it, where another engine
-  answers the error. What is not counted must not be written, or the bound is none: so the
-  walk lets go of the tree in memory, by way of which an op could come to the node still. A
-  root left out counts as the one leaf a cut puts in its place.
+  answers the error. What is not counted must not be written, or the bound is none: so what
+  stands in memory of a tree without changes is counted from there and not read. An op comes to
+  it whatever the medium says by now, and the node is sound. A root left out counts as the one
+  leaf a cut puts in its place.
 - **The walk over the nodes** (`stm_btree_engine_walk_paddrs`) goes on past damage and answers
   `STM_ECORRUPT` at its end, so one walk notes all there is.
 - **A cut** takes damaged nodes out of the tree, each with everything under it: the parent

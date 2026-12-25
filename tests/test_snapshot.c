@@ -2289,6 +2289,68 @@ STM_TEST(snap_an_entry_that_cannot_be_costs_a_mount_its_sweep) {
     }
 }
 
+/* A mend takes out no more than it is asked for, bad entries first and then damaged
+ * nodes, and is owed until it is through. One it could not find is told, and stops
+ * nothing. */
+STM_TEST(snap_dead_tree_mends_as_much_as_it_is_asked) {
+    enum { BLOCKS = 3000, FORGED = 3 };
+    sl_fix f = sl_open("mends");
+    uint64_t a = 0;
+    bool go = false;
+    stm_tree_image_root root;
+    sl_nodes l = { .n = 0 };
+    STM_ASSERT_OK(stm_snapshot_create(f.idx, 1, "a", 0, 0, NULL, 10u, &a));
+    for (uint32_t k = 1; k <= BLOCKS; k++)
+        STM_ASSERT_OK(stm_snapshot_index_overwrite_block(f.idx, 1, k, 5u, 11u, &go));
+    uint8_t key[FORGED][STM_DEAD_KEY_MAX];
+    size_t klen = 0;
+    for (uint32_t k = 0; k < FORGED; k++) {
+        const stm_dead_entry bad = { .kind = STM_DEAD_NODE, .dataset_id = 1, .died = 12u,
+                                     .born = 5u, .paddr = k + 1u };
+        klen = dt_forged_key(key[k], &bad);
+        STM_ASSERT_OK(stm_btree_engine_insert(
+            stm_snapshot_dead_tree_for_test(f.idx)->eng, key[k], klen, "x", 1));
+    }
+    STM_ASSERT_OK(spp_commit_root(f.idx, 90u, &root));
+    STM_ASSERT_ERR(stm_snapshot_index_reconcile_mark(f.idx, sl_node_cb, &l), STM_ECORRUPT);
+    STM_ASSERT_TRUE(l.n >= 6u);
+    /* As it is; and with one entry gone behind the note of it. */
+    for (int astray = 0; astray < 2; astray++) {
+        STM_ASSERT_OK(sl_again(&f, &root));
+        stm_dead_tree *t = stm_snapshot_dead_tree_for_test(f.idx);
+        sl_hurt(&f, l.v[l.n - 1u], false, true);
+        sl_nodes seen = { .n = 0 };
+        STM_ASSERT_ERR(stm_snapshot_index_reconcile_mark(f.idx, sl_node_cb, &seen),
+                       STM_ECORRUPT);
+        /* That walk ended with the node; the entries are met by who reads them. */
+        stm_dead_place at = { .len = 0 };
+        uint64_t passed = 0;
+        stm_dead_entry got[4];
+        size_t n = 9;
+        STM_ASSERT_OK(stm_dead_tree_read_nodes(t, &at, &passed, got, 4u, &n));
+        STM_ASSERT_TRUE(n == 0u && at.end && passed == FORGED && t->n_bad == FORGED);
+        uint64_t cut = 9u;
+        bool found = false;
+        if (astray) {
+            STM_ASSERT_OK(stm_btree_engine_delete(t->eng, key[0], klen, &found));
+            STM_ASSERT_TRUE(found);
+            STM_ASSERT_ERR(stm_dead_tree_mend(t, 9u, &cut), STM_ECORRUPT);
+            STM_ASSERT_EQ(cut, (uint64_t)FORGED + 1u);
+        } else {
+            static const uint64_t most[] = { 2u, 1u, 9u }, want[] = { 2u, 1u, 1u };
+            for (size_t i = 0; i < 3u; i++) {
+                STM_ASSERT_TRUE(stm_dead_tree_broken(t));
+                STM_ASSERT_OK(stm_dead_tree_mend(t, most[i], &cut));
+                STM_ASSERT_EQ(cut, want[i]);
+            }
+        }
+        STM_ASSERT_FALSE(stm_dead_tree_broken(t));
+        STM_ASSERT_EQ(t->damaged, (uint64_t)FORGED + (astray ? 0u : 1u));
+        sl_hurt(&f, l.v[l.n - 1u], false, false);
+    }
+    sl_close(&f);
+}
+
 /* A device that answers no read from the `from`th on, and what was asked of it. */
 typedef struct { stm_bdev *d; unsigned seen, from, drops; } sl_outage;
 
@@ -2371,14 +2433,24 @@ STM_TEST(snap_an_outage_is_no_damage) {
     sl_nodes l = { .n = 0 };
     STM_ASSERT_OK(stm_snapshot_index_reconcile_mark(f.idx, sl_node_cb, &l));
     STM_ASSERT_TRUE(l.n >= 6u);
-    for (int sector = 0; sector < 2; sector++) {
+    uint64_t label[STM_LABELS_PER_DEVICE], at = 0;
+    STM_ASSERT_OK(stm_label_offsets(stm_bdev_layout_bytes(f.d), label));
+    /* The bytes, the sector, the sector and every label but one, and every label. */
+    for (int leg = 0; leg < 4; leg++) {
+        const bool sector = leg != 0, away = leg == 3;
         STM_ASSERT_OK(sl_again(&f, &root));
-        sl_hurt(&f, l.v[l.n - 1u], sector != 0, true);
+        sl_hurt(&f, l.v[l.n - 1u], sector, true);
+        for (unsigned i = 0; leg >= 2 && i < STM_LABELS_PER_DEVICE - (away ? 0u : 1u); i++) {
+            STM_ASSERT_OK(stm_ub_slot_offset(label[i], STM_UB_MIRROR_SLOT, &at));
+            stm_bdev_inject_read_range(f.d, at, at + 1u, -1, STM_EIO);
+        }
         t_given g = { 0 };
         /* sl_under_outage clears what sl_hurt armed only once it is through. */
-        STM_ASSERT_ERR(sl_under_outage(&f, 0, a, UINT32_MAX, &g, &o), STM_ECORRUPT);
-        STM_ASSERT_TRUE(stm_snapshot_index_owes(f.idx) && o.drops == 2u);
-        sl_hurt(&f, l.v[l.n - 1u], sector != 0, false);
+        STM_ASSERT_ERR(sl_under_outage(&f, 0, a, UINT32_MAX, &g, &o),
+                       away ? STM_EIO : STM_ECORRUPT);
+        STM_ASSERT_EQ(stm_snapshot_index_owes(f.idx), !away);
+        STM_ASSERT_EQ(o.drops, away ? 1u : 2u);
+        sl_hurt(&f, l.v[l.n - 1u], sector, false);
     }
     sl_close(&f);
 }

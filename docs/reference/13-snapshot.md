@@ -310,7 +310,8 @@ an operation that finds no room takes more before it is refused.
 
 **Damage.** A node of the entries' tree that does not read twice in a row, for its bytes or for
 its sector (`STM_ECORRUPT`, `STM_EBADTAG`, `STM_EIO`), is damaged, and stays so for the session
-even if it reads later (24-btree-engine.md, "A tree with a node that does not read"). It goes
+even if it reads later (24-btree-engine.md, "A tree with a node that does not read"). A device
+that reads no label either is away, and nothing is damaged for that. A damaged node goes
 out of the tree with what it holds. A drop on its way to it and a rollback take it out where
 they stand; otherwise the index owes it from the moment anybody met it
 (`stm_snapshot_index_owes`, true then without a deleted snapshot), and the next step takes out
@@ -324,10 +325,16 @@ A mount marks what the tree names before it sweeps. Where a node is damaged it s
 (and refuses a pool whose bitmap has to be made anew), but its walk has then found every
 damaged node, the first commit takes them out, and the mount after that sweeps.
 
-An entry that no drop can have written, in a node that reads, goes alone, and the next entry
-under its key takes its place. /ctl counts nodes and entries that went (`lists-unread`).
+An entry that no drop can have written, in a node that reads, goes alone. A step and a rollback
+strike it out where they meet it, and a drop under its key puts its own in the place. A reading
+that changes nothing (a mount's, for the nodes; a rollback's count) passes over it and keeps its
+key, up to 64 of them; the index owes them like a damaged node, and the next step strikes them
+out first. A mount that met one sweeps nothing: what the entry stood for is not known. An entry
+whose key does not lead to it (a key in the wrong leaf) cannot be struck out: the step that
+tries fails and is counted, a rollback that meets it wedges the pool. /ctl counts nodes and
+entries that went (`lists-unread`).
 
-Any other error (`STM_ENOMEM`, `STM_EAGAIN`) says nothing of the node: what came to it fails,
+Any other error (`STM_ENOMEM`, `STM_EAGAIN`, an outage) says nothing of the node: what came to it fails,
 the delete goes on from there at a later commit, and a rollback is refused. A step that gave
 nothing back for one is counted (`lists-steps-failed`). No commit fails for any of this: a merge
 does without a neighbour it cannot read, and the debt leaves a damaged node out.
@@ -576,9 +583,9 @@ its bytes are whole. The count is in the bootstrap stats as restored_nodes.
 
 | Suite | Count | Coverage |
 |---|---|---|
-| `test_snapshot` | 66 | Lifecycle (create / delete / hold / release w/ all error paths); concurrent stress on per-dataset + same-dataset chains; SnapIdMonotonic / BirthTxgMonotonic / HoldPreventsDelete / TreeRootImmutable / ChainTxgOrdered / ChainAcyclic; persist roundtrip including persisted holds + ABSENT slots; idempotent commit; tamper detection (csum/key); next_id + current_txg seeding from on-disk + UB; the captured root triple; the store of the dead: who names a dropped block, steps and their cursor, a rollback's pass, an entry refused, a damaged node, lists far past any leaf. |
+| `test_snapshot` | 71 | Lifecycle (create / delete / hold / release w/ all error paths); concurrent stress on per-dataset + same-dataset chains; SnapIdMonotonic / BirthTxgMonotonic / HoldPreventsDelete / TreeRootImmutable / ChainTxgOrdered / ChainAcyclic; persist roundtrip including persisted holds + ABSENT slots; idempotent commit; tamper detection (csum/key); next_id + current_txg seeding from on-disk + UB; the captured root triple; the store of the dead: who names a dropped block, steps and their cursor, a rollback's pass, an entry refused, a damaged node, lists far past any leaf. |
 | `test_fs_snapshot_lists` | 34 | Nodes and blocks of real files under snapshots, deletes and rollbacks, over mounts. |
-| `test_fs_snapshot_steps` | 14 | Steps over commits, a mount and a crash; an operation out of room takes what is owed; snapshots against a plain model. |
+| `test_fs_snapshot_steps` | 17 | Steps over commits, a mount and a crash; an operation out of room takes what is owed; snapshots against a plain model. |
 | `test_fs_snapshot_capacity` | 3 | What once stopped at 256 entries. |
 | `test_sync` | included | Snap-delete cb integration covered through dataset persistence + clone tests (sync_snap_delete_refused_with_clone, sync_clone_state_survives_mount). |
 
