@@ -135,15 +135,8 @@ typedef struct {
      * 9.7-impl-2: per-slot engine_store_ctx.
      *
      * The btree_engine's storage vtable carries this ctx as its vt_ctx
-     * pointer (`&slot->engine_ctx`). vt->free uses `dataset_id` to
-     * route a superseded paddr to the correct dataset's most-recent
-     * snapshot's dead-list (dead_list.tla::OverwriteBlock).
-     *
-     * Populated at `dataset_engine_open_locked` time — boot + bdev
-     * mirror idx->engine_store_ctx (which stays as the pre-9.7-impl-2
-     * template); snap_idx mirrors idx->snap_idx (set via
-     * stm_dataset_index_set_snap_idx at mount); dataset_id mirrors
-     * slot->e.id.
+     * pointer (`&slot->engine_ctx`). Populated at
+     * `dataset_engine_open_locked` time from idx->engine_store_ctx.
      *
      * Lifetime: tied to the slot. Engine RETIRE at
      * `dataset_engine_close_locked` happens-before the slot's
@@ -254,18 +247,9 @@ struct stm_dataset_index {
      * 9.7-impl-1c per-dataset metadata-tree engine substrate (storage
      * + crypt templates).
      *
-     * idx-level TEMPLATE state. At engine open time each slot's
-     * `engine_ctx` is initialised from `engine_store_ctx.{boot, bdev}`
-     * (plus the slot's `e.id` for dataset_id and idx->snap_idx for
-     * snap-routing — see 9.7-impl-2). The crypt ctx is shared across
-     * all engines (one ctx per dataset_index lifetime).
-     *
-     * Pre-9.7-impl-2: every engine carried `&idx->engine_store_ctx`
-     * as its vt_ctx pointer. 9.7-impl-2 split that off into per-slot
-     * `slot->engine_ctx` so vt->free can route per-dataset to the
-     * snap dead-list. The idx-level `engine_store_ctx` stays as the
-     * template (NOT used by any engine post-9.7-impl-2; it just
-     * caches boot + bdev for the per-slot copies at open time).
+     * idx-level TEMPLATE state: each slot's `engine_ctx` is a copy, made
+     * when its engine is opened. The crypt ctx is shared across all
+     * engines (one ctx per dataset_index lifetime).
      *
      * Forward-note (TLY-A6): per-dataset DEKs threaded through TLY-A3's
      * CORVUS keyslot will eventually replace the shared engine_crypt_ctx;
@@ -274,22 +258,9 @@ struct stm_dataset_index {
     stm_engine_store_ctx engine_store_ctx;     /* template { boot, bdev } */
     stm_btree_crypt_ctx  engine_crypt_ctx;      /* metadata_key + uuids — engine cx */
 
-    /*
-     * 9.7-impl-2: borrowed pool-wide snapshot index.
-     *
-     * Attached at mount time via `stm_dataset_index_set_snap_idx`
-     * (called by sync_open after the snapshot index is constructed).
-     * Copied into each slot's `engine_ctx.snap_idx` at engine open
-     * time so vt->free can route superseded paddrs to the dataset's
-     * most-recent snapshot's dead-list.
-     *
-     * NULL means snap-routing is disabled — every superseded paddr
-     * goes straight to bootstrap_free (pre-9.7-impl-2 behaviour;
-     * back-compat for tests + early-mount transient).
-     *
-     * Lifetime: the snap_idx is owned by stm_sync and MUST outlive
-     * the dataset_index. The dataset_index never frees this pointer.
-     */
+    /* The pool's snapshots, BORROWED: a commit asks them for each node a
+     * dataset's tree lets go of (ds_take_node). NULL before
+     * stm_dataset_index_set_snap_idx: every such node is freed. */
     stm_snapshot_index  *snap_idx;
 };
 
@@ -1569,11 +1540,6 @@ stm_status stm_dataset_index_set_snap_idx(stm_dataset_index *idx,
                                             stm_snapshot_index *snap_idx) {
     if (!idx) return STM_EINVAL;
     must_lock(&idx->lock);
-    /* 9.7-impl-2: borrowed snapshot index for snap-aware vt->free
-     * routing. The change takes effect for engines opened AFTER this
-     * setter; already-open engines' per-slot ctx still holds the
-     * prior snap_idx. Production discipline (sync_open) calls this
-     * BEFORE any get_engine, so the staleness window is empty. */
     idx->snap_idx = snap_idx;
     must_unlock(&idx->lock);
     return STM_OK;
@@ -1627,23 +1593,6 @@ static stm_status dataset_engine_open_locked(stm_dataset_index *idx,
         return STM_EINVAL;
     }
 
-    /*
-     * 9.7-impl-2: initialise the slot's per-engine ctx from the idx
-     * template + slot identity + idx's borrowed snap_idx. The engine
-     * carries &slot->engine_ctx as its vt_ctx pointer; vt->free reads
-     * snap_idx + dataset_id to route superseded paddrs through the
-     * dead-list (dead_list.tla::OverwriteBlock). snap_idx may be NULL
-     * — back-compat fall-through to bootstrap_free. dataset_id mirrors
-     * the engine's tree_id so the AEAD bind matches the dead-list
-     * routing key.
-     *
-     * 9.7-impl-6c: also propagate the slot's `e.origin_snap_id` so
-     * vt->free can route clone drops through the per-snap append API
-     * (phase-9.7-design.md §9.1.2). For non-clone slots the field is
-     * STM_DATASET_NO_ORIGIN (== 0); the engine_store_free dispatch
-     * branches on zero / non-zero. Each engine inherits its slot's
-     * clone-link automatically — no fs-side wiring required.
-     */
     /* Each field is stored only when it changes: an engine retired from
      * this slot can still be read by a pinned reader outside every lock,
      * through this same ctx (its bdev), and a reopen must not store over
@@ -1653,12 +1602,6 @@ static stm_status dataset_engine_open_locked(stm_dataset_index *idx,
         ec->boot = idx->engine_store_ctx.boot;
     if (ec->bdev != idx->engine_store_ctx.bdev)
         ec->bdev = idx->engine_store_ctx.bdev;
-    if (ec->snap_idx != idx->snap_idx)
-        ec->snap_idx = idx->snap_idx;
-    if (ec->dataset_id != slot->e.id)
-        ec->dataset_id = slot->e.id;
-    if (ec->origin_snap_id != slot->e.origin_snap_id)
-        ec->origin_snap_id = slot->e.origin_snap_id;
 
     stm_btree_engine *eng = NULL;
     stm_status rc;
@@ -1901,7 +1844,7 @@ stm_status stm_dataset_index_set_engine_root(stm_dataset_index *idx,
  * with the index unlocked, and an engine resolve on any dataset does not wait
  * for its walk. The crypt context is set once, when the sync opens, and its key
  * is borrowed for the sync's life, as every engine's is. */
-static stm_status ds_throwaway_ctx(stm_dataset_index *idx, uint64_t dataset_id,
+static stm_status ds_throwaway_ctx(stm_dataset_index *idx,
                                    stm_engine_store_ctx *vctx,
                                    stm_btree_crypt_ctx *cctx)
 {
@@ -1917,10 +1860,6 @@ static stm_status ds_throwaway_ctx(stm_dataset_index *idx, uint64_t dataset_id,
     *vctx = idx->engine_store_ctx;
     *cctx = idx->engine_crypt_ctx;
     must_unlock(&idx->lock);
-    /* dataset_id is the AEAD tree_id; snap_idx NULL because a read-only
-     * engine never frees a node, so vt->free is never reached. */
-    vctx->dataset_id = dataset_id;
-    vctx->snap_idx   = NULL;
     return STM_OK;
 }
 
@@ -1940,7 +1879,7 @@ stm_status stm_dataset_index_verify_engine_at(stm_dataset_index *idx,
     /* The copies outlive the open->verify->destroy sequence below. */
     stm_engine_store_ctx vctx;
     stm_btree_crypt_ctx  cctx;
-    stm_status rc = ds_throwaway_ctx(idx, dataset_id, &vctx, &cctx);
+    stm_status rc = ds_throwaway_ctx(idx, &vctx, &cctx);
     if (rc != STM_OK) return rc;
 
     stm_btree_engine *eng = NULL;
@@ -1977,7 +1916,7 @@ static stm_status ds_collect_engine_paddrs_at(
     /* The copies outlive the open->walk->destroy sequence below. */
     stm_engine_store_ctx vctx;
     stm_btree_crypt_ctx  cctx;
-    stm_status rc = ds_throwaway_ctx(idx, dataset_id, &vctx, &cctx);
+    stm_status rc = ds_throwaway_ctx(idx, &vctx, &cctx);
     if (rc != STM_OK) return rc;
     /* An all-zero triple is the "empty dataset" sentinel — there is no
      * on-disk tree, so there is nothing to enumerate. */
@@ -2037,7 +1976,7 @@ static stm_status ds_scan_engine_range_at(
     /* The copies outlive the open->scan->destroy sequence below. */
     stm_engine_store_ctx vctx;
     stm_btree_crypt_ctx  cctx;
-    stm_status rc = ds_throwaway_ctx(idx, dataset_id, &vctx, &cctx);
+    stm_status rc = ds_throwaway_ctx(idx, &vctx, &cctx);
     if (rc != STM_OK) return rc;
     /* An all-zero triple is the "empty dataset" sentinel — there is no
      * on-disk tree, so there is nothing to scan. */
@@ -2100,7 +2039,7 @@ stm_status stm_dataset_index_lookup_engine_at(
     /* The copies outlive the open->lookup->destroy sequence below. */
     stm_engine_store_ctx vctx;
     stm_btree_crypt_ctx  cctx;
-    stm_status rc = ds_throwaway_ctx(idx, dataset_id, &vctx, &cctx);
+    stm_status rc = ds_throwaway_ctx(idx, &vctx, &cctx);
     if (rc != STM_OK) return rc;
     /* All-zero triple = "empty dataset" sentinel; the empty tree has
      * no records. */
@@ -2169,6 +2108,36 @@ static void ds_triple_back_locked(stm_dataset_index *idx, dataset_slot *slot) {
     slot->pending_flush   = false;
 }
 
+typedef struct {
+    stm_snapshot_index *snaps;
+    uint64_t            dataset_id;
+    uint64_t            origin_snap_id;
+    uint64_t            gen;
+} ds_dropping;
+
+/* A node the flushed tree lets go of: one a snapshot names goes on the list of
+ * the dead, in this same commit, and the engine does not free it. A clone's
+ * tree begins as its origin snapshot's, so what is older than that is the
+ * origin's lineage's to list, at its own drop, and this one's drop says
+ * nothing (the snapshot cannot go while the clone stands:
+ * clone.tla::SnapWithClonesUndeletable); what the clone wrote itself no
+ * snapshot names. */
+static stm_status ds_take_node(void *ctx, uint64_t paddr, uint64_t born,
+                               bool *out_taken)
+{
+    const ds_dropping *d = ctx;
+    if (d->origin_snap_id != STM_DATASET_NO_ORIGIN) {
+        *out_taken = !stm_snapshot_index_outside_view(d->snaps,
+                                                      d->origin_snap_id, born);
+        return STM_OK;
+    }
+    bool frees = false;
+    stm_status s = stm_snapshot_index_overwrite_bootstrap_block(
+        d->snaps, d->dataset_id, paddr, born, d->gen, &frees);
+    *out_taken = s == STM_OK && !frees;
+    return s;
+}
+
 stm_status stm_dataset_index_commit_engines_flush(stm_dataset_index *idx,
                                                      uint64_t target_gen) {
     if (!idx) return STM_EINVAL;
@@ -2222,17 +2191,26 @@ stm_status stm_dataset_index_commit_engines_flush(stm_dataset_index *idx,
         uint64_t new_gen   = 0;
         uint8_t  new_csum[32];
         stm_btree_engine *eng = slot->engine;
+        ds_dropping dropping = {
+            .snaps = idx->snap_idx, .dataset_id = slot->e.id,
+            .origin_snap_id = slot->e.origin_snap_id, .gen = target_gen,
+        };
         slot->engine_busy = true;
         must_unlock(&idx->lock);
         stm_status fs = stm_btree_engine_commit_flush(eng, target_gen,
                                                        &new_paddr, &new_gen,
                                                        new_csum);
+        if (fs == STM_OK && dropping.snaps) {
+            fs = stm_btree_engine_commit_offer(eng, ds_take_node, &dropping);
+            if (fs != STM_OK) (void)stm_btree_engine_commit_abort(eng);
+        }
         must_lock(&idx->lock);
         slot = idx->slots[i];              /* slots[] may have moved */
         slot->engine_busy = false;
         if (fs != STM_OK) {
-            /* A failed commit_flush self-reverts: no pending window
-             * opened on THIS engine. Roll back every previously-
+            /* No pending window is open on THIS engine: a failed
+             * commit_flush reverts by itself, and a flush whose nodes
+             * could not be listed was aborted above. Roll back every previously-
              * flushed engine + restore each saved triple. The saved
              * triple on THIS slot wasn't touched (we just wrote it
              * but never overwrote slot->e.*), so just leave it. */
@@ -2385,8 +2363,7 @@ stm_status stm_dataset_index_reconcile_mark(stm_dataset_index *idx,
         bool was_open = (slot->engine != NULL);
         s = dataset_engine_open_locked(idx, slot);
         if (s != STM_OK) break;
-        /* The opened engine carries snap_idx in its ctx (for vt->free dead-list
-         * routing), but walk_paddrs is READ-ONLY and never calls vt->free, so
+        /* walk_paddrs is READ-ONLY and never calls vt->free, so
          * the dataset-lock-held -> snapshot-lock edge never arms here. */
         struct ds_recon_relay relay = { fn, ctx, STM_BOOTSTRAP_NODE_BLOCKS };
         s = stm_btree_engine_walk_paddrs(slot->engine, ds_recon_cb, &relay);

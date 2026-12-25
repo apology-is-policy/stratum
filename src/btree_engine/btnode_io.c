@@ -332,12 +332,10 @@ stm_status eng_spill_chain_verify(stm_btree_engine *eng,
 /* Write.                                                                      */
 /* ========================================================================= */
 
-/* A reserved node that never reached the disk: as new as the gen it was for, so no
- * snapshot or clone view can name it. */
+/* A reserved node that never reached the disk. */
 static void eng_node_free_unwritten(stm_btree_engine *eng, uint64_t paddr, uint64_t gen)
 {
-    if (eng->vt->free_born) (void)eng->vt->free_born(eng->vt_ctx, paddr, gen, gen);
-    else if (eng->vt->free) (void)eng->vt->free(eng->vt_ctx, paddr, gen);
+    if (eng->vt->free) (void)eng->vt->free(eng->vt_ctx, paddr, gen);
 }
 
 stm_status eng_node_write(stm_btree_engine *eng, eng_node *n, uint64_t gen)

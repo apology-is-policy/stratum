@@ -1,5 +1,6 @@
 add_library(stm_snapshot STATIC
-    snapshot.c)
+    snapshot.c
+    dead_tree.c)
 
 target_include_directories(stm_snapshot PUBLIC
     ${CMAKE_SOURCE_DIR}/include)

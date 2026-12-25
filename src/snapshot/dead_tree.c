@@ -1,0 +1,331 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+#include "dead_tree.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+#include <stratum/super.h>
+
+#define DT_HEAD_LEN   25u       /* kind, dataset, died, born */
+#define DT_PADDR_LEN  8u
+#define DT_COUNT_LEN  8u
+
+static size_t dt_head(uint8_t *k, uint8_t kind, uint64_t dataset_id,
+                      uint64_t died, uint64_t born)
+{
+    k[0] = kind;
+    stm_tree_image_key_put(k + 1, dataset_id, 8);
+    stm_tree_image_key_put(k + 9, died, 8);
+    stm_tree_image_key_put(k + 17, born, 8);
+    return DT_HEAD_LEN;
+}
+
+static size_t dt_key(uint8_t k[STM_DEAD_KEY_MAX], const stm_dead_entry *e)
+{
+    size_t len = dt_head(k, e->kind, e->dataset_id, e->died, e->born);
+    if (e->kind == STM_DEAD_COLD) {
+        memcpy(k + len, e->hash, STM_DEAD_HASH_LEN);
+        return len + STM_DEAD_HASH_LEN;
+    }
+    stm_tree_image_key_put(k + len, e->paddr, DT_PADDR_LEN);
+    return len + DT_PADDR_LEN;
+}
+
+static bool dt_hash_none(const uint8_t *h)
+{
+    static const uint8_t none[STM_DEAD_HASH_LEN];
+    return memcmp(h, none, sizeof none) == 0;
+}
+
+/* What no drop can have made is damage, whoever sealed it. */
+static bool dt_entry_ok(const stm_dead_entry *e)
+{
+    if (e->dataset_id == 0 || e->born >= e->died || e->count == 0) return false;
+    switch (e->kind) {
+    case STM_DEAD_NODE:  return e->paddr != 0 && stm_paddr_device(e->paddr) == 0;
+    case STM_DEAD_BLOCK: return e->paddr != 0;
+    case STM_DEAD_COLD:  return !dt_hash_none(e->hash);
+    default:             return false;
+    }
+}
+
+static stm_status dt_decode(const uint8_t *k, size_t klen, const uint8_t *v,
+                            size_t vlen, stm_dead_entry *e)
+{
+    if (klen < DT_HEAD_LEN) return STM_ECORRUPT;
+    *e = (stm_dead_entry){
+        .kind       = k[0],
+        .dataset_id = stm_tree_image_key_get(k + 1, 8),
+        .died       = stm_tree_image_key_get(k + 9, 8),
+        .born       = stm_tree_image_key_get(k + 17, 8),
+        .count      = 1u,
+    };
+    if (e->kind == STM_DEAD_COLD) {
+        if (klen != DT_HEAD_LEN + STM_DEAD_HASH_LEN || vlen != DT_COUNT_LEN)
+            return STM_ECORRUPT;
+        memcpy(e->hash, k + DT_HEAD_LEN, STM_DEAD_HASH_LEN);
+        le64 n;
+        memcpy(n.v, v, DT_COUNT_LEN);
+        e->count = stm_load_le64(n);
+    } else {
+        if (klen != DT_HEAD_LEN + DT_PADDR_LEN || vlen != 0) return STM_ECORRUPT;
+        e->paddr = stm_tree_image_key_get(k + DT_HEAD_LEN, DT_PADDR_LEN);
+    }
+    return dt_entry_ok(e) ? STM_OK : STM_ECORRUPT;
+}
+
+/* ---- Where it lives. ------------------------------------------------------ */
+
+static void dt_drop_engine(stm_dead_tree *t)
+{
+    stm_btree_engine_destroy(t->eng);
+    t->eng  = NULL;
+    t->open = false;
+}
+
+void stm_dead_tree_place(stm_dead_tree *t, stm_bootstrap *boot, stm_bdev *bdev,
+                         const stm_btree_crypt_ctx *cx)
+{
+    dt_drop_engine(t);
+    /* No snapshot names a node of this tree: they go straight back. */
+    t->store = (stm_engine_store_ctx){ .boot = boot, .bdev = bdev };
+    t->cx    = *cx;
+}
+
+void stm_dead_tree_load(stm_dead_tree *t, const stm_tree_image_root *root)
+{
+    dt_drop_engine(t);
+    t->durable = *root;
+}
+
+void stm_dead_tree_close(stm_dead_tree *t)
+{
+    dt_drop_engine(t);
+    t->durable = (stm_tree_image_root){ 0 };
+}
+
+static stm_status dt_open(const stm_dead_tree *t, stm_engine_store_ctx *store,
+                          stm_btree_engine **out)
+{
+    stm_status s = t->durable.paddr == 0
+        ? stm_btree_engine_create(&STM_ENGINE_STORE_VT, store, &t->cx,
+                                  STM_TREE_IMAGE_ID_DEAD, out)
+        : stm_btree_engine_open(&STM_ENGINE_STORE_VT, store, &t->cx,
+                                STM_TREE_IMAGE_ID_DEAD, t->durable.paddr,
+                                t->durable.gen, t->durable.csum, out);
+    if (s == STM_OK) stm_btree_engine_own_nodes_only(*out);
+    return s;
+}
+
+static stm_status dt_want(stm_dead_tree *t)
+{
+    if (t->open) return STM_EBUSY;
+    return t->eng ? STM_OK : dt_open(t, &t->store, &t->eng);
+}
+
+/* ---- Entries. ------------------------------------------------------------- */
+
+stm_status stm_dead_tree_put(stm_dead_tree *t, const stm_dead_entry *e)
+{
+    if (!dt_entry_ok(e)) return STM_EINVAL;
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (t->fail_next_put != STM_OK) {
+        stm_status f = t->fail_next_put;
+        t->fail_next_put = STM_OK;
+        return f;
+    }
+#endif
+    stm_status s = dt_want(t);
+    if (s != STM_OK) return s;
+    uint8_t k[STM_DEAD_KEY_MAX];
+    const size_t klen = dt_key(k, e);
+    bool   found = false;
+    void  *was = NULL;
+    size_t was_len = 0;
+    s = stm_btree_engine_lookup(t->eng, k, klen, &found, &was, &was_len);
+    if (s != STM_OK) return s;
+    stm_dead_entry had = { .count = 0 };
+    if (found) s = dt_decode(k, klen, was, was_len, &had);
+    free(was);
+    if (s != STM_OK) return s;
+    /* A node and a block have one owner, which lets go once. */
+    if (e->kind != STM_DEAD_COLD)
+        return found ? STM_ECORRUPT
+                     : stm_btree_engine_insert(t->eng, k, klen, NULL, 0);
+    if (had.count > UINT64_MAX - e->count) return STM_ECORRUPT;
+    const le64 n = stm_store_le64(had.count + e->count);
+    return stm_btree_engine_insert(t->eng, k, klen, n.v, DT_COUNT_LEN);
+}
+
+stm_status stm_dead_tree_take(stm_dead_tree *t, const stm_dead_entry *e)
+{
+    stm_status s = dt_want(t);
+    if (s != STM_OK) return s;
+    uint8_t k[STM_DEAD_KEY_MAX];
+    const size_t klen = dt_key(k, e);
+    bool found = false;
+    s = stm_btree_engine_delete(t->eng, k, klen, &found);
+    return s == STM_OK && !found ? STM_ECORRUPT : s;
+}
+
+void stm_dead_place_first(const stm_dead_range *r, stm_dead_place *at)
+{
+    at->len = dt_head(at->key, r->kind, r->dataset_id, r->died_lo, r->born_lo);
+    at->end = r->died_lo > r->died_hi;
+}
+
+typedef struct {
+    uint64_t        born_lo;
+    stm_dead_place *at;
+    stm_dead_entry *out;
+    size_t          cap, n;
+    stm_status      err;
+    bool            again;      /* go on at `at` */
+} dt_reading;
+
+static int dt_read_one(const void *k, size_t klen, const void *v, size_t vlen,
+                       void *ctx)
+{
+    dt_reading *r = ctx;
+    stm_dead_entry e;
+    r->err = dt_decode(k, klen, v, vlen, &e);
+    if (r->err != STM_OK) return 1;
+    if (e.born < r->born_lo) {
+        /* A death's entries begin with the oldest. */
+        r->at->len = dt_head(r->at->key, e.kind, e.dataset_id, e.died, r->born_lo);
+        r->again = true;
+        return 1;
+    }
+    if (r->n == r->cap) {
+        memcpy(r->at->key, k, klen);
+        r->at->len = klen;
+        r->again = true;
+        return 1;
+    }
+    r->out[r->n++] = e;
+    return 0;
+}
+
+static stm_status dt_read(stm_dead_tree *t, const uint8_t *hi, size_t hi_len,
+                          uint64_t born_lo, stm_dead_place *at,
+                          stm_dead_entry *out, size_t cap, size_t *n)
+{
+    *n = 0;
+    if (cap == 0) return STM_EINVAL;
+    if (at->end || (!t->eng && t->durable.paddr == 0)) return STM_OK;
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (t->fail_next_read != STM_OK) {
+        stm_status f = t->fail_next_read;
+        t->fail_next_read = STM_OK;
+        return f;
+    }
+#endif
+    stm_status s = dt_want(t);
+    dt_reading r = { .born_lo = born_lo, .at = at, .out = out, .cap = cap };
+    while (s == STM_OK && r.n < cap) {
+        r.again = false;
+        const stm_dead_place from = *at;
+        s = stm_btree_engine_scan_range(t->eng, from.key, from.len, hi, hi_len,
+                                        dt_read_one, &r);
+        if (s == STM_OK) s = r.err;
+        if (!r.again) {
+            at->end = true;
+            break;
+        }
+    }
+    if (s == STM_OK) *n = r.n;
+    return s;
+}
+
+stm_status stm_dead_tree_read(stm_dead_tree *t, const stm_dead_range *r,
+                              stm_dead_place *at, stm_dead_entry *out,
+                              size_t cap, size_t *n)
+{
+    uint8_t hi[STM_DEAD_KEY_MAX];
+    size_t len = dt_head(hi, r->kind, r->dataset_id, r->died_hi, UINT64_MAX);
+    memset(hi + len, 0xff, sizeof hi - len);
+    return dt_read(t, hi, sizeof hi, r->born_lo, at, out, cap, n);
+}
+
+stm_status stm_dead_tree_read_nodes(stm_dead_tree *t, stm_dead_place *at,
+                                    stm_dead_entry *out, size_t cap, size_t *n)
+{
+    static const uint8_t after[1] = { STM_DEAD_NODE + 1u };
+    if (at->len == 0) {
+        at->key[0] = STM_DEAD_NODE;
+        at->len = 1u;
+    }
+    return dt_read(t, after, sizeof after, 0u, at, out, cap, n);
+}
+
+/* ---- The commit. ---------------------------------------------------------- */
+
+stm_status stm_dead_tree_flush(stm_dead_tree *t, uint64_t gen,
+                               stm_tree_image_root *out)
+{
+    if (t->open) return STM_EBUSY;
+    *out = t->durable;
+    if (!t->eng || (t->durable.paddr == 0 && stm_btree_engine_untouched(t->eng)))
+        return STM_OK;
+    stm_status s = stm_btree_engine_commit_flush(t->eng, gen, &t->next.paddr,
+                                                 &t->next.gen, t->next.csum);
+    if (s != STM_OK) return s;
+    t->open = true;
+    *out = t->next;
+    return STM_OK;
+}
+
+stm_status stm_dead_tree_finalize(stm_dead_tree *t)
+{
+    if (!t->open) return STM_OK;
+    stm_status s = stm_btree_engine_commit_finalize(t->eng);
+    if (s != STM_OK) return s;
+    t->durable = t->next;
+    t->open    = false;
+    /* What a delete read, and what was written before: the next drops go to
+     * the leaves this commit wrote. */
+    (void)stm_btree_engine_drop_leaves(t->eng, t->durable.gen);
+    return STM_OK;
+}
+
+void stm_dead_tree_abort(stm_dead_tree *t)
+{
+    if (!t->open) return;
+    if (stm_btree_engine_commit_abort(t->eng) != STM_OK) dt_drop_engine(t);
+    t->open = false;
+}
+
+/* ---- What it takes, where it lies, whether it is right. ------------------- */
+
+stm_status stm_dead_tree_walk_nodes(stm_dead_tree *t, stm_btree_engine_paddr_cb cb,
+                                    void *ctx)
+{
+    if (t->durable.paddr == 0) return STM_OK;
+    stm_status s = dt_want(t);
+    return s == STM_OK ? stm_btree_engine_walk_paddrs(t->eng, cb, ctx) : s;
+}
+
+stm_status stm_dead_tree_verify(const stm_dead_tree *t)
+{
+    if (t->durable.paddr == 0) return STM_OK;
+    /* An engine of its own, so that it reads the medium. */
+    stm_engine_store_ctx store = t->store;
+    stm_btree_engine *eng = NULL;
+    stm_status s = dt_open(t, &store, &eng);
+    if (s == STM_OK) s = stm_btree_engine_verify(eng);
+    stm_btree_engine_destroy(eng);
+    return s;
+}
+
+stm_status stm_dead_tree_debt(stm_dead_tree *t, stm_btree_engine_debt *out)
+{
+    *out = (stm_btree_engine_debt){ .fresh = true };
+    if (!t->eng && t->durable.paddr == 0) return STM_OK;
+    stm_status s = dt_want(t);
+    return s == STM_OK ? stm_btree_engine_debt_get(t->eng, out) : s;
+}
+
+uint64_t stm_dead_tree_entry_bytes(void)
+{
+    return stm_btree_engine_leaf_bytes(DT_HEAD_LEN + STM_DEAD_HASH_LEN, DT_COUNT_LEN);
+}

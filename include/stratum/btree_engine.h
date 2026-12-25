@@ -403,9 +403,9 @@ stm_status stm_btree_engine_delete_concurrent(stm_btree_engine *eng,
  *
  * Delete is copy-on-write exactly as insert: the target leaf and every
  * ancestor on the root-to-leaf path are rewritten to fresh paddrs at
- * the next commit, unchanged subtrees shared. It does NOT merge or
- * rebalance — a leaf may be left under-full or empty (correct, just
- * not space-optimal; node merge is a Phase 9.8 concern). When the
+ * the next commit, unchanged subtrees shared. A leaf may be left
+ * under-full or empty until then; that commit merges it into a
+ * neighbour under the same parent. When the
  * deleted value was stored out-of-line, its spill chain is reclaimed
  * (deferred-free) by the commit that follows the delete.
  *
@@ -760,6 +760,26 @@ stm_status stm_btree_engine_commit_flush(stm_btree_engine *eng, uint64_t gen,
                                           uint64_t *out_root_paddr,
                                           uint64_t *out_root_gen,
                                           uint8_t out_root_csum[32]);
+
+/* One node the open flush supersedes: *out_taken says that whoever asked for it
+ * has it now. */
+typedef stm_status (*stm_btree_engine_take_cb)(void *ctx, uint64_t paddr,
+                                               uint64_t born, bool *out_taken);
+
+/*
+ * Between a flush and its finalize: put every node of the previous durable tree
+ * that the flushed one no longer names to `take`, with the generation it was
+ * written in. The finalize frees those `take` leaves and forgets the others, so
+ * a list of them can go to the disk in the commit that drops them. `take` runs
+ * under the engine's locks and must not call this engine.
+ *
+ * Its first failure is returned and ends the offer: abort the flush then.
+ * STM_EINVAL on NULL arguments or without an open flush.
+ */
+STM_MUST_USE
+stm_status stm_btree_engine_commit_offer(stm_btree_engine *eng,
+                                         stm_btree_engine_take_cb take,
+                                         void *ctx);
 
 /*
  * Three-phase commit, final phase. Adopts the root flushed by the

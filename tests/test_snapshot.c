@@ -2233,7 +2233,7 @@ static stm_status spp_reconcile(stm_snapshot_index *idx, stm_bootstrap *b)
 /* A tree of one record, as a dataset's engine would leave it. */
 static stm_tree_image_root spp_engine(stm_bdev *d, stm_bootstrap *b, uint64_t gen)
 {
-    stm_engine_store_ctx at = { .boot = b, .bdev = d, .dataset_id = 1u };
+    stm_engine_store_ctx at = { .boot = b, .bdev = d };
     stm_btree_crypt_ctx cx = { .metadata_key = SPP_KEY, .mode = t_mode() };
     memcpy(cx.pool_uuid, SPP_POOL_UUID, sizeof SPP_POOL_UUID);
     memcpy(cx.device_uuid, SPP_DEVICE_UUID, sizeof SPP_DEVICE_UUID);

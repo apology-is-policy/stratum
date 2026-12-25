@@ -2843,11 +2843,6 @@ static void pending_reset(eng_pending *p)
 static void pending_free_paddrs(stm_btree_engine *eng,
                                  const paddr_vec *v, uint64_t free_gen)
 {
-    if (eng->vt->free_born) {
-        for (uint32_t i = 0; i < v->n; i++)
-            (void)eng->vt->free_born(eng->vt_ctx, v->v[i], free_gen, v->born[i]);
-        return;
-    }
     if (!eng->vt->free) return;
     for (uint32_t i = 0; i < v->n; i++)
         (void)eng->vt->free(eng->vt_ctx, v->v[i], free_gen);
@@ -3828,6 +3823,30 @@ stm_status stm_btree_engine_commit_flush(stm_btree_engine *eng, uint64_t gen,
     pthread_mutex_lock(&eng->commit_mu);
     stm_status s = commit_flush_locked(eng, gen, out_root_paddr,
                                        out_root_gen, out_root_csum);
+    pthread_mutex_unlock(&eng->commit_mu);
+    pthread_mutex_unlock(&eng->serial_mu);
+    return s;
+}
+
+stm_status stm_btree_engine_commit_offer(stm_btree_engine *eng,
+                                         stm_btree_engine_take_cb take,
+                                         void *ctx)
+{
+    if (!eng || !take) return STM_EINVAL;
+    pthread_mutex_lock(&eng->serial_mu);
+    pthread_mutex_lock(&eng->commit_mu);
+    stm_status s = eng->pending.active ? STM_OK : STM_EINVAL;
+    paddr_vec *v = &eng->pending.superseded;
+    uint32_t left = 0;
+    for (uint32_t i = 0; i < v->n; i++) {
+        bool taken = false;
+        if (s == STM_OK) s = take(ctx, v->v[i], v->born[i], &taken);
+        if (taken) continue;
+        v->v[left]    = v->v[i];
+        v->born[left] = v->born[i];
+        left++;
+    }
+    v->n = left;
     pthread_mutex_unlock(&eng->commit_mu);
     pthread_mutex_unlock(&eng->serial_mu);
     return s;
