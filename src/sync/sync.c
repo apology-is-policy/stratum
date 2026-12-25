@@ -6462,13 +6462,13 @@ uint64_t stm_sync_dirty_reserved(stm_sync *s)
     return n;
 }
 
-bool stm_sync_dirty_fits(stm_sync *s)
+bool stm_sync_dirty_fits(stm_sync *s, uint64_t more)
 {
     if (!s) return false;
     bool fits = true;
     pthread_mutex_lock(&s->lock);
     for (size_t i = 0; fits && i < STM_POOL_DEVICES_MAX; i++)
-        if (s->allocs[i]) fits = stm_alloc_dirty_fits(s->allocs[i]);
+        if (s->allocs[i]) fits = stm_alloc_dirty_fits(s->allocs[i], more);
     pthread_mutex_unlock(&s->lock);
     return fits;
 }
@@ -9926,7 +9926,7 @@ static bool sync_write_is_unsure(stm_sync *s, const sync_write_reservation *res)
     if (!res->drain) return false;
     if (s->drain_lost_gen == s->current_gen) return true;
     for (size_t i = 0; i < res->n_replicas; i++)
-        if (!stm_alloc_dirty_fits(s->allocs[res->dev[i]])) return true;
+        if (!stm_alloc_dirty_fits(s->allocs[res->dev[i]], 0u)) return true;
     return false;
 }
 

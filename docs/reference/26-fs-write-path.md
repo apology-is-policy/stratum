@@ -322,15 +322,32 @@ The metadata claims are kept too: a drain that failed with none of the file's
 records changed gives its inode's IOU back what it spent (`fs_iou_unspent`),
 where each try used to claim it again. A place lost leaves an entry in the
 allocator's tree for each piece of it, and so does one given back by a trial where
-other writers have fenced it since. An insert claims more than its drain needs,
-which holds two: the generation's first, and one that has no room when it is asked
-for, after which the drain ends (`fs_admit_left`). A drain ends with the second
-place whose blocks wait for a commit (`fs_a_drain_loses_two_runs_at_most`), but for
-two. A halt's goes on while the free blocks still hold all that is buffered: where
-it fails, the daemon goes on serving, and the next commit needs the room
-(`fs_a_halt_that_fails_leaves_the_next_commit_its_room`). The unmount's has nothing
-to save the blocks for, and goes on whatever it loses
-(`fs_the_last_drain_goes_on_past_writes_a_device_refuses`). What can still use
+other writers have fenced it since. An insert claims a piece for each block twice,
+where its drain needs that once, which holds the generation's first loss; every later
+one is asked for (`fs_admit_left`), whatever failed after the loss, the index step too
+(`fs_what_an_index_step_loses_is_admitted`), and a refusal ends the drain. A drain ends
+with the second place whose blocks wait for a commit
+(`fs_a_drain_loses_two_runs_at_most`), and one that makes room with the second over all
+its files (`fs_a_flush_for_room_loses_two_places_at_most`), but for two.
+
+- A halt's. Where it fails, the daemon goes on serving, so it leaves the room behind:
+  it goes on, also to its second place, only while the free blocks hold all that is
+  buffered and three places more (`FS_HALT_SPARE`), the one it goes on to and the two
+  that the next commit loses before it asks. So a commit after one more that failed
+  finds the room for everything
+  (`fs_a_halt_that_fails_leaves_two_commits_their_room`, and with the free blocks in
+  runs of two, where a place and the bytes take the most,
+  `fs_a_halt_that_fails_in_a_pool_of_holes_leaves_two_commits_their_room`). Nothing
+  bounds what more failed commits than that use up, two places each.
+- The unmount's. It has nothing to save the blocks for, and where it ends the bytes are
+  lost, so it goes on whatever it loses, also past an entry that is refused
+  (`fs_the_last_drain_goes_on_past_writes_a_device_refuses`).
+
+A device that is out of room answers a write as the pool does, and a commit that meets
+`STM_ENOSPC` reclaims and tries again. Once a device has ended a commit's drain, its
+later tries write nothing (`drain_over`): each would lose places of its own.
+
+What can still use
 the room up is a device that takes the trial and refuses the bytes after it,
 again and again, a key pruned under a write, which loses its blocks at each of 4 tries,
 or memory that runs out between a write and its index step. Where the metadata

@@ -396,9 +396,10 @@ void stm_alloc_dirty_release(stm_alloc *a, uint64_t nblocks);
  * buffered: it carries the pool's whole reservation. */
 void stm_alloc_dirty_set(stm_alloc *a, uint64_t nblocks);
 uint64_t stm_alloc_dirty_reserved(const stm_alloc *a);
-/* Whether the free blocks alone hold the whole reservation: asked by a drain that
- * has its blocks, whether it could lose them and still write everything. */
-bool stm_alloc_dirty_fits(const stm_alloc *a);
+/* Whether the free blocks alone hold the whole reservation and `more`: asked by a drain
+ * that has its blocks, whether it could lose them and still write everything, and by one
+ * that has lost some, whether it can lose `more`. */
+bool stm_alloc_dirty_fits(const stm_alloc *a, uint64_t more);
 uint64_t stm_alloc_slop_blocks(const stm_alloc *a);
 /* What an allocation outside the drain can still get: free less the
  * reservation (net of the drain's blocks in flight), the slop, and every

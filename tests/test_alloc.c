@@ -363,13 +363,18 @@ STM_TEST(alloc_the_reservation_fits_while_as_much_is_free) {
     uint64_t p1 = 0, p2 = 0, p3 = 0;
     STM_ASSERT_OK(stm_alloc_reserve(a, total - R - slop, 0, &p1));
     STM_ASSERT_OK(stm_alloc_reserve_for_drain(a, slop, 0, &p2));
-    STM_ASSERT_TRUE(stm_alloc_dirty_fits(a));
+    STM_ASSERT_TRUE(stm_alloc_dirty_fits(a, 0u));
     STM_ASSERT_OK(stm_alloc_reserve_for_drain(a, 2u, 0, &p3));
-    STM_ASSERT_FALSE(stm_alloc_dirty_fits(a));
+    STM_ASSERT_FALSE(stm_alloc_dirty_fits(a, 0u));
     STM_ASSERT_OK(stm_alloc_free(a, p2, 1u));           /* PENDING: not free */
-    STM_ASSERT_FALSE(stm_alloc_dirty_fits(a));
+    STM_ASSERT_FALSE(stm_alloc_dirty_fits(a, 0u));
     STM_ASSERT_OK(stm_alloc_unreserve_for_drain(a, p3));
-    STM_ASSERT_TRUE(stm_alloc_dirty_fits(a));
+    STM_ASSERT_TRUE(stm_alloc_dirty_fits(a, 0u));
+    STM_ASSERT_FALSE(stm_alloc_dirty_fits(a, 1u));
+    STM_ASSERT_FALSE(stm_alloc_dirty_fits(a, UINT64_MAX));
+    stm_alloc_dirty_release(a, 10u);
+    STM_ASSERT_TRUE(stm_alloc_dirty_fits(a, 10u));
+    STM_ASSERT_FALSE(stm_alloc_dirty_fits(a, 11u));
     stm_alloc_close(a);
     stm_bdev_close(d);
     unlink(g_tmp_path);
