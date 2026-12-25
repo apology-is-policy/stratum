@@ -1192,8 +1192,8 @@ STM_TEST(p9_socket_stratumd_names_an_unknown_cipher) {
         stm_status rc = STM_OK;
         stratumd_stderr_of(&r, leg == 0 ? "pool" : "key", &rc, err, sizeof err);
         STM_ASSERT_EQ((int)rc, (int)STM_ENOTSUPPORTED);
-        STM_ASSERT_EQ(strstr(err, "names a cipher") != NULL, leg == 0);
-        STM_ASSERT_EQ(strstr(err, "key is sealed with a cipher") != NULL, leg == 1);
+        STM_ASSERT_EQ(strstr(err, "names a cipher or a redundancy") != NULL, leg == 0);
+        STM_ASSERT_EQ(strstr(err, "key names a cipher this build") != NULL, leg == 1);
     }
     STM_ASSERT_EQ(unlink(key), 0);
     STM_ASSERT_EQ(rmdir(dir), 0);
