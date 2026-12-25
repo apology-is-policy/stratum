@@ -64,9 +64,20 @@ static stm_status engine_store_read(void *ctx_, uint64_t paddr,
     return stm_bdev_read(ctx->bdev, byte_offset, buf, len);
 }
 
+/* A backend answers STM_EIO for any failure it cannot name, so whether the sector is
+ * bad or the device is away is asked of the labels. */
+static bool engine_store_ask_again(void *ctx_, uint64_t paddr, stm_status why)
+{
+    const stm_engine_store_ctx *ctx = ctx_;
+    (void)paddr;
+    stm_bdev_drop_cached(ctx->bdev);
+    return why != STM_EIO || stm_bdev_reads_a_label(ctx->bdev);
+}
+
 const stm_btree_store_vtable STM_ENGINE_STORE_VT = {
     .reserve = engine_store_reserve,
     .free    = engine_store_free,
     .write   = engine_store_write,
     .read    = engine_store_read,
+    .ask_again = engine_store_ask_again,
 };

@@ -10417,33 +10417,13 @@ static void sync_unseal_failed(stm_status s, stm_status *check_err,
     else if (*dev_err == STM_OK) *dev_err = s;
 }
 
-/* Whether a device reads one of its labels' mirror slots. A backend
- * answers STM_EIO for any failure it cannot name (a dead ring, a latched
- * device, an errno outside its table), not only for a bad sector; a
- * device that reads none of its labels is down, and that is not the
- * record's failure (ZFS's vdev_probe asks the same after a failed I/O). */
-static bool sync_device_answers(stm_bdev *bd)
-{
-    uint64_t lo[STM_LABELS_PER_DEVICE];
-    if (!bd || stm_label_offsets(stm_bdev_layout_bytes(bd), lo) != STM_OK)
-        return false;
-    uint8_t probe[STM_UB_SIZE];
-    for (uint32_t l = 0; l < STM_LABELS_PER_DEVICE; l++) {
-        uint64_t off = 0;
-        if (stm_ub_slot_offset(lo[l], STM_UB_MIRROR_SLOT, &off) == STM_OK &&
-            stm_bdev_read(bd, off, probe, sizeof probe) == STM_OK)
-            return true;
-    }
-    return false;
-}
-
 /* A replica that answered STM_EIO is unreadable, except on a classifying
  * reader's last pass from a device that answers no read: that failure is
  * the device's, so the pool's. */
 static bool sync_eio_unreadable(const bool *rec_bad, bool last_pass,
                                 stm_bdev *bd)
 {
-    return !rec_bad || !last_pass || sync_device_answers(bd);
+    return !rec_bad || !last_pass || stm_bdev_reads_a_label(bd);
 }
 
 /* #343 decrypted-extent cache helpers. Caller holds s->lock. */

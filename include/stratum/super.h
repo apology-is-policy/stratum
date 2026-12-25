@@ -1243,6 +1243,14 @@ STM_MUST_USE
 stm_status stm_ub_slot_offset(uint64_t label_offset, uint32_t slot_idx,
                                uint64_t *out_byte_offset);
 
+/* Whether the device reads one of its labels' mirror slots. A backend answers
+ * STM_EIO for any failure it cannot name (a dead ring, a latched device, an errno
+ * outside its table), not only for a bad sector; a device that reads none of its
+ * labels is down, and that is no record's or node's failure (ZFS's vdev_probe asks
+ * the same after a failed I/O). */
+struct stm_bdev;
+bool stm_bdev_reads_a_label(struct stm_bdev *bd);
+
 /* Round-robin slot for commit gen `gen`: gen mod STM_UB_SLOTS_PER_LABEL. */
 static inline uint32_t stm_ub_ring_slot(uint64_t gen) {
     return (uint32_t)(gen % STM_UB_SLOTS_PER_LABEL);

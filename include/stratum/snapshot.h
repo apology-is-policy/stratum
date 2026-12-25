@@ -254,7 +254,8 @@ stm_status stm_snapshot_collect(stm_snapshot_index *idx, uint64_t most,
                                 const stm_snapshot_reclaim_ops *ops, void *ctx,
                                 uint64_t *out_freed);
 
-/* Whether a deleted snapshot still owes something. */
+/* Whether the next step has something to do: a deleted snapshot owes something, or
+ * damage of the lists was met and is still in them. */
 bool stm_snapshot_index_owes(const stm_snapshot_index *idx);
 
 /*
@@ -342,7 +343,7 @@ typedef struct {
     uint64_t failed;            /* steps (stm_snapshot_collect) that got nowhere */
 } stm_snapshot_lists_stats;
 
-/* Takes no lock, so waits for no commit; each count is right by itself, the four are
+/* Takes no lock, so waits for no commit; each count is right by itself, the five are
  * not of one moment. All zero for a NULL index. */
 void stm_snapshot_index_lists_stats(const stm_snapshot_index *idx,
                                     stm_snapshot_lists_stats *out);

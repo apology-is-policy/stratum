@@ -1576,13 +1576,17 @@ stm_status stm_snapshot_index_reconcile_mark(stm_snapshot_index *idx,
     stm_tree_image_mark(&idx->image, fn, ctx);
     stm_status s = stm_dead_tree_walk_nodes(&idx->dead, sp_recon_cb, &relay);
     stm_dead_place at = { .len = 0 };
+    uint64_t passed = 0;
     while (s == STM_OK && !at.end) {
         stm_dead_entry batch[SP_BATCH];
         size_t n = 0;
-        s = stm_dead_tree_read_nodes(&idx->dead, &at, batch, SP_BATCH, &n);
+        s = stm_dead_tree_read_nodes(&idx->dead, &at, &passed, batch, SP_BATCH, &n);
         for (size_t i = 0; s == STM_OK && i < n; i++)
             fn(ctx, batch[i].paddr, STM_BOOTSTRAP_NODE_BLOCKS);
     }
+    /* Which node an entry that cannot be meant, nobody knows: no sweep, and the next
+     * step strikes it out. */
+    if (s == STM_OK && passed != 0u) s = STM_ECORRUPT;
     /* The key is the pool's today. With a key for each dataset this has to be
      * the captured dataset's, or no such pool is ever swept again. */
     const stm_btree_crypt_ctx ecx = idx->cx;

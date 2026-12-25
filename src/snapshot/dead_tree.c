@@ -79,6 +79,7 @@ static stm_status dt_decode(const uint8_t *k, size_t klen, const uint8_t *v,
 static void dt_drop_engine(stm_dead_tree *t)
 {
     stm_btree_engine_destroy(t->eng);
+    while (t->n_bad != 0u) free(t->bad[--t->n_bad].key);
     t->eng   = NULL;
     t->open  = false;
     t->nodes = false;
@@ -147,7 +148,33 @@ static stm_status dt_mend(stm_dead_tree *t, const uint8_t *lo, size_t lo_len,
 
 bool stm_dead_tree_broken(const stm_dead_tree *t)
 {
-    return stm_btree_engine_leaves_out(t->eng);
+    return t->n_bad != 0u || stm_btree_engine_leaves_out(t->eng);
+}
+
+/* An entry that cannot be, in a node that reads, goes alone. STM_ECORRUPT where its key
+ * does not lead to it. */
+static stm_status dt_strike(stm_dead_tree *t, const uint8_t *k, size_t klen)
+{
+    bool found = false;
+    const stm_status s = stm_btree_engine_delete(t->eng, k, klen, &found);
+    if (s != STM_OK) return s;
+    if (!found) return STM_ECORRUPT;
+    t->damaged++;
+    return STM_OK;
+}
+
+static stm_status dt_note_bad(stm_dead_tree *t, const void *k, size_t klen)
+{
+    for (size_t i = 0; i < t->n_bad; i++)
+        if (t->bad[i].len == klen && memcmp(t->bad[i].key, k, klen) == 0)
+            return STM_OK;
+    if (t->n_bad == sizeof t->bad / sizeof t->bad[0]) return STM_OK;
+    uint8_t *key = malloc(klen + 1u);
+    if (!key) return STM_ENOMEM;
+    memcpy(key, k, klen);
+    t->bad[t->n_bad].key = key;
+    t->bad[t->n_bad++].len = klen;
+    return STM_OK;
 }
 
 stm_status stm_dead_tree_mend(stm_dead_tree *t, uint64_t most, uint64_t *cut)
@@ -155,9 +182,22 @@ stm_status stm_dead_tree_mend(stm_dead_tree *t, uint64_t most, uint64_t *cut)
     *cut = 0;
     if (!stm_dead_tree_broken(t)) return STM_OK;
     if (t->open) return STM_EBUSY;
-    const stm_status s = stm_btree_engine_cut_left_out(t->eng, most, cut);
-    t->damaged += *cut;
-    return s;
+    stm_status told = STM_OK;
+    while (t->n_bad != 0u && *cut < most) {
+        stm_status s = dt_want(t);
+        if (s == STM_OK)
+            s = dt_strike(t, t->bad[t->n_bad - 1u].key, t->bad[t->n_bad - 1u].len);
+        if (s != STM_OK && s != STM_ECORRUPT) return s;
+        if (s != STM_OK) told = s;
+        free(t->bad[--t->n_bad].key);
+        ++*cut;
+    }
+    if (*cut == most || !stm_btree_engine_leaves_out(t->eng)) return told;
+    uint64_t n = 0;
+    const stm_status s = stm_btree_engine_cut_left_out(t->eng, most - *cut, &n);
+    t->damaged += n;
+    *cut       += n;
+    return s != STM_OK ? s : told;
 }
 
 static stm_status dt_put(stm_dead_tree *t, const stm_dead_entry *e,
@@ -236,6 +276,7 @@ uint64_t stm_dead_place_died(const stm_dead_place *at)
 }
 
 typedef struct {
+    stm_dead_tree  *t;
     uint64_t        born_lo;
     stm_dead_place *at;
     stm_dead_entry *out;
@@ -262,7 +303,12 @@ static int dt_read_one(const void *k, size_t klen, const void *v, size_t vlen,
     dt_reading *r = ctx;
     stm_dead_entry e;
     if (dt_decode(k, klen, v, vlen, &e) != STM_OK) {
-        if (r->passed) { ++*r->passed; return 0; }
+        if (r->passed) {
+            r->err = dt_note_bad(r->t, k, klen);
+            if (r->err != STM_OK) return 1;
+            ++*r->passed;
+            return 0;
+        }
         r->bad = malloc(klen);
         r->err = r->bad ? STM_ECORRUPT : STM_ENOMEM;
         if (r->bad) memcpy(r->bad, k, r->bad_len = klen);
@@ -284,15 +330,6 @@ static int dt_read_one(const void *k, size_t klen, const void *v, size_t vlen,
     return 0;
 }
 
-/* An entry that cannot be, in a node that reads, goes alone. */
-static stm_status dt_strike(stm_dead_tree *t, const uint8_t *k, size_t klen)
-{
-    bool found = false;
-    const stm_status s = stm_btree_engine_delete(t->eng, k, klen, &found);
-    if (s == STM_OK) t->damaged++;
-    return s;
-}
-
 static stm_status dt_read(stm_dead_tree *t, const uint8_t *hi, size_t hi_len,
                           uint64_t born_lo, stm_dead_place *at, uint64_t *seeks,
                           stm_dead_damage damage, uint64_t *passed,
@@ -311,7 +348,7 @@ static stm_status dt_read(stm_dead_tree *t, const uint8_t *hi, size_t hi_len,
     if (t->fail_reads != STM_OK) return t->fail_reads;
 #endif
     stm_status s = dt_want(t);
-    dt_reading r = { .born_lo = born_lo, .at = at, .out = out, .cap = cap,
+    dt_reading r = { .t = t, .born_lo = born_lo, .at = at, .out = out, .cap = cap,
                      .passed = damage == STM_DEAD_PASS ? passed : NULL };
     while (s == STM_OK && r.n < cap && *seeks > 0) {
         --*seeks;
@@ -356,7 +393,8 @@ stm_status stm_dead_tree_read(stm_dead_tree *t, const stm_dead_range *r,
 }
 
 stm_status stm_dead_tree_read_nodes(stm_dead_tree *t, stm_dead_place *at,
-                                    stm_dead_entry *out, size_t cap, size_t *n)
+                                    uint64_t *passed, stm_dead_entry *out,
+                                    size_t cap, size_t *n)
 {
     static const uint8_t after[1] = { STM_DEAD_NODE + 1u };
     if (at->len == 0) {
@@ -364,7 +402,7 @@ stm_status stm_dead_tree_read_nodes(stm_dead_tree *t, stm_dead_place *at,
         at->len = 1u;
     }
     uint64_t seeks = 1u;
-    return dt_read(t, after, sizeof after, 0u, at, &seeks, STM_DEAD_STOP, NULL,
+    return dt_read(t, after, sizeof after, 0u, at, &seeks, STM_DEAD_PASS, passed,
                    out, cap, n);
 }
 

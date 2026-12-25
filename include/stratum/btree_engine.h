@@ -994,8 +994,8 @@ bool stm_btree_engine_untouched(stm_btree_engine *eng);
 /* Read the engine's debt. The first call reads every internal node of
  * the durable tree once (leaves are not read); STM_ECORRUPT or a device
  * error from that walk is returned as a descent would return it. An engine that
- * goes past what does not read leaves such a node out instead, and walks again
- * at each call until there is none. */
+ * goes past what does not read leaves such a node out instead, for as long as it is
+ * open, and walks again after a commit that carried a cut. */
 STM_MUST_USE
 stm_status stm_btree_engine_debt_get(stm_btree_engine *eng,
                                       stm_btree_engine_debt *out);

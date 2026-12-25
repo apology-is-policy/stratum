@@ -1071,3 +1071,18 @@ stm_ub_slot_class stm_sb_ub_slot_class(stm_bdev *d, const stm_uberblock *ub)
     return stm_sb_gen_read(d, gen, &was, NULL) == STM_EIO ? STM_UB_SLOT_MAY_HIDE
                                                           : STM_UB_SLOT_CLEAR;
 }
+
+bool stm_bdev_reads_a_label(stm_bdev *bd)
+{
+    uint64_t lo[STM_LABELS_PER_DEVICE];
+    if (!bd || stm_label_offsets(stm_bdev_layout_bytes(bd), lo) != STM_OK)
+        return false;
+    uint8_t probe[STM_UB_SIZE];
+    for (uint32_t l = 0; l < STM_LABELS_PER_DEVICE; l++) {
+        uint64_t off = 0;
+        if (stm_ub_slot_offset(lo[l], STM_UB_MIRROR_SLOT, &off) == STM_OK &&
+            stm_bdev_read(bd, off, probe, sizeof probe) == STM_OK)
+            return true;
+    }
+    return false;
+}

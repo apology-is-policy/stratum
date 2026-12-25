@@ -100,7 +100,7 @@ static bool is_left_out(const stm_btree_engine *eng, uint64_t paddr)
     return false;
 }
 
-/* A sector that cannot be read is damage too, as it is to a dataset. */
+/* A sector that cannot be read is damage too, on a device that reads. */
 static bool read_is_damage(stm_status s)
 {
     return s == STM_ECORRUPT || s == STM_EBADTAG || s == STM_EIO;
@@ -109,17 +109,21 @@ static bool read_is_damage(stm_status s)
 /* eng_node_read; for a tree that goes past what does not read, a node damaged at two
  * readings is left out from then on (STM_ECORRUPT), whatever the medium says later:
  * what is counted, claimed and measured without it has to hold until a cut takes
- * it out. */
+ * it out. A cut is for good, so a device that answers no read decides nothing: its
+ * STM_EIO is the op's. It is asked after each reading, and the second one so comes
+ * from a device that had read something since the first. */
 static stm_status node_read(stm_btree_engine *eng, uint64_t paddr, uint64_t gen,
                             const uint8_t csum[STM_BTNODE_CSUM_SIZE],
                             eng_node **out)
 {
     if (!eng->past) return eng_node_read(eng, paddr, gen, csum, out);
     if (is_left_out(eng, paddr)) return STM_ECORRUPT;
-    stm_status s = eng_node_read(eng, paddr, gen, csum, out);
-    if (read_is_damage(s)) s = eng_node_read(eng, paddr, gen, csum, out);
-    if (!read_is_damage(s)) return s;
-    s = paddr_vec_push(&eng->left_out, paddr, gen);
+    for (int reading = 0; reading < 2; reading++) {
+        const stm_status r = eng_node_read(eng, paddr, gen, csum, out);
+        if (!read_is_damage(r)) return r;
+        if (eng->vt->ask_again && !eng->vt->ask_again(eng->vt_ctx, paddr, r)) return r;
+    }
+    const stm_status s = paddr_vec_push(&eng->left_out, paddr, gen);
     return s == STM_OK ? STM_ECORRUPT : s;
 }
 
@@ -5710,13 +5714,16 @@ typedef struct {
     uint64_t internal, leaves, msgs, puts, put_bytes, max_key, height;
 } acct_walk_t;
 
-static stm_status acct_walk(stm_btree_engine *eng, uint64_t paddr,
-                            uint64_t gen, const uint8_t csum[STM_BTNODE_CSUM_SIZE],
+/* `mem`: the node as it stands in a clean tree; NULL where it has to be read. */
+static stm_status acct_walk(stm_btree_engine *eng, const eng_node *mem,
+                            uint64_t paddr, uint64_t gen,
+                            const uint8_t csum[STM_BTNODE_CSUM_SIZE],
                             uint32_t depth, acct_walk_t *w)
 {
     if (depth > ENG_MAX_DEPTH) return STM_ECORRUPT;
-    eng_node *n = NULL;
-    stm_status s = node_read(eng, paddr, gen, csum, &n);
+    eng_node *own = NULL;
+    stm_status s = mem ? STM_OK : node_read(eng, paddr, gen, csum, &own);
+    const eng_node *n = mem ? mem : own;
     if (s != STM_OK && is_left_out(eng, paddr)) {
         /* In the root's place there is at most the leaf a cut puts there. */
         if (depth == 0) w->leaves = w->height = 1u;
@@ -5726,7 +5733,7 @@ static stm_status acct_walk(stm_btree_engine *eng, uint64_t paddr,
     if (n->is_leaf) {
         w->leaves++;
         if (depth + 1u > w->height) w->height = depth + 1u;
-        eng_node_free(n);
+        if (own) eng_node_free(own);
         return STM_OK;
     }
     w->internal++;
@@ -5742,9 +5749,10 @@ static stm_status acct_walk(stm_btree_engine *eng, uint64_t paddr,
             if (depth + 2u > w->height) w->height = depth + 2u;
             continue;
         }
-        s = acct_walk(eng, c->paddr, c->gen, c->csum, depth + 1u, w);
+        s = acct_walk(eng, mem ? c->mem : NULL, c->paddr, c->gen, c->csum,
+                      depth + 1u, w);
     }
-    eng_node_free(n);
+    if (own) eng_node_free(own);
     return s;
 }
 
@@ -5762,14 +5770,15 @@ static stm_status engine_debt_get_locked(stm_btree_engine *eng,
     if (!atomic_load_explicit(&eng->acct_seeded, memory_order_acquire)) {
         acct_walk_t w = { 0 };
         if (eng->has_durable_root) {
-            stm_status s = acct_walk(eng, eng->root_paddr, eng->root_gen,
+            /* Going past what does not read, what stands in memory is counted
+             * from there: it is sound, whatever the medium says of it now, an op
+             * comes to it, and what a commit just wrote is not read back. */
+            const eng_node *mem =
+                eng->past && engine_clean_locked(eng) ? eng->root : NULL;
+            stm_status s = acct_walk(eng, mem, eng->root_paddr, eng->root_gen,
                                      eng->root_csum, 0, &w);
             if (s != STM_OK) return s;
         }
-        /* What was read of them before goes, or an op would come to what is
-         * not counted by way of memory. */
-        if (eng->left_out.n != 0u && engine_clean_locked(eng))
-            invalidate_memtree(eng);
         atomic_store_explicit(&eng->acct_internal, w.internal, memory_order_relaxed);
         atomic_store_explicit(&eng->acct_leaves, w.leaves, memory_order_relaxed);
         atomic_store_explicit(&eng->acct_msgs, w.msgs, memory_order_relaxed);

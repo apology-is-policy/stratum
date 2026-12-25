@@ -63,6 +63,10 @@ typedef struct {
     bool                  nodes;        /* some were put since the last commit */
     bool                  lost;         /* a flush failed: it wrote, so something was */
     uint64_t              damaged;      /* nodes and entries struck out since the load */
+    /* Entries that cannot be, met by a reading that strikes nothing out: the next
+     * mend's. No more are kept; what is over is met again at the next mount. */
+    struct { uint8_t *key; size_t len; } bad[64];
+    size_t                n_bad;
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     stm_status            fail_next_put;
     stm_status            fail_next_read;
@@ -137,7 +141,8 @@ stm_status stm_dead_tree_read(stm_dead_tree *t, const stm_dead_range *r,
 /* The same for every node entry of every dataset; *n is 0 at the end only. */
 STM_MUST_USE
 stm_status stm_dead_tree_read_nodes(stm_dead_tree *t, stm_dead_place *at,
-                                    stm_dead_entry *out, size_t cap, size_t *n);
+                                    uint64_t *passed, stm_dead_entry *out,
+                                    size_t cap, size_t *n);
 
 /* The three phases of a commit. A flush with nothing changed answers the
  * durable root and writes nothing. A flush that fails opens nothing, and the tree
@@ -162,7 +167,7 @@ stm_status stm_dead_tree_walk_nodes(stm_dead_tree *t, stm_btree_engine_paddr_cb 
 STM_MUST_USE
 stm_status stm_dead_tree_verify(const stm_dead_tree *t);
 /* What the next flush writes: stm_btree_engine_debt_get. A node that does not read
- * is left out, and what would reach into it fails until the next call. */
+ * is left out, and what would reach into it fails until a cut took it out. */
 STM_MUST_USE
 stm_status stm_dead_tree_debt(stm_dead_tree *t, stm_btree_engine_debt *out);
 
