@@ -61,9 +61,8 @@ typedef struct {
     stm_tree_image_root   next;         /* the open flush's */
     bool                  open;         /* a flush awaits finalize or abort */
     bool                  nodes;        /* some were put since the last commit */
-    bool                  changed;      /* anything was, or taken */
-    bool                  lost;         /* that, by a flush that failed */
-    uint64_t              damaged;      /* nodes taken out since the load */
+    bool                  lost;         /* a flush failed: it wrote, so something was */
+    uint64_t              damaged;      /* nodes and entries struck out since the load */
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     stm_status            fail_next_put;
     stm_status            fail_next_read;
@@ -104,14 +103,20 @@ stm_status stm_dead_tree_put(stm_dead_tree *t, const stm_dead_entry *e);
 STM_MUST_USE
 stm_status stm_dead_tree_take(stm_dead_tree *t, const stm_dead_entry *e);
 
-/* What a reading does about a damaged node, one whose bytes are not what was
- * written. (One that does not read for another reason ends every reading.) */
+/* What a reading does about a damaged node (stm_btree_engine_go_past_unreadable),
+ * and about an entry that cannot be. Any other error ends every reading. */
 typedef enum {
     STM_DEAD_STOP,      /* the reading ends with its error */
     STM_DEAD_PASS,      /* it is counted, and what it held is not told of */
     STM_DEAD_CUT,       /* it goes out of the tree, with what it held: only the
                          * space of what that names is lost */
 } stm_dead_damage;
+
+/* Whether a damaged node was found that is in the tree still, and at most `most`
+ * of those out of it: nothing else comes to one under a present snapshot's deaths. */
+bool stm_dead_tree_broken(const stm_dead_tree *t);
+STM_MUST_USE
+stm_status stm_dead_tree_mend(stm_dead_tree *t, uint64_t most, uint64_t *cut);
 
 void stm_dead_place_first(const stm_dead_range *r, stm_dead_place *at);
 /* The death `at` stands in: whatever the range has of earlier ones was read.

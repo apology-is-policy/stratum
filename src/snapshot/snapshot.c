@@ -86,6 +86,8 @@ struct stm_snapshot_index {
     /* Written under the lock, read by stats without it: a commit holds the lock
      * over its writes, and stats wait for no commit. */
     _Atomic uint64_t owing;             /* slots with an `at_kind` */
+    _Atomic bool     broken;            /* stm_dead_tree_broken */
+    _Atomic uint64_t failed;            /* steps that got nowhere */
     _Atomic uint64_t retained_blocks;   /* no entry could be made; RAM only */
     _Atomic uint64_t retained_nodes;
     _Atomic uint64_t unread;            /* the dead tree's damaged nodes */
@@ -490,6 +492,8 @@ static bool capture_names(uint64_t txg, uint64_t born, uint64_t died)
 static void damage_told_locked(stm_snapshot_index *idx)
 {
     atomic_store_explicit(&idx->unread, idx->dead.damaged, memory_order_relaxed);
+    atomic_store_explicit(&idx->broken, stm_dead_tree_broken(&idx->dead),
+                          memory_order_relaxed);
 }
 
 static stm_status drop_locked(stm_snapshot_index *idx, const stm_dead_entry *e,
@@ -595,6 +599,7 @@ void stm_snapshot_index_lists_stats(const stm_snapshot_index *idx,
     out->retained_nodes  = atomic_load_explicit(&idx->retained_nodes,
                                                 memory_order_relaxed);
     out->unread          = atomic_load_explicit(&idx->unread, memory_order_relaxed);
+    out->failed          = atomic_load_explicit(&idx->failed, memory_order_relaxed);
 }
 
 /* What slot `i` owes from here on; kind 0: nothing any more. */
@@ -769,19 +774,28 @@ stm_status stm_snapshot_collect(stm_snapshot_index *idx, uint64_t most,
     uint64_t left = most, freed = 0;
     stm_status first = STM_OK;
     must_lock(&idx->lock);
+    /* Damage first: a cut costs what a place does. */
+    uint64_t cut = 0;
+    if (most != 0u)
+        first = stm_dead_tree_mend(&idx->dead, 1u + most / STM_SNAP_COLLECT_PLACE,
+                                   &cut);
+    const uint64_t cost = cut * STM_SNAP_COLLECT_PLACE;
+    left -= cost < left ? cost : left;
+    bool went = cut != 0u;
     /* One that cannot go on does not stand in the way of the others. */
-    bool went = false;
     for (size_t i = 0; i < idx->slots_len && left > 0; i++) {
         const uint8_t  kind = idx->slots[i].at_kind;
         const uint64_t died = idx->slots[i].at_died, had = freed;
-        const uint64_t cut  = idx->dead.damaged;
+        const uint64_t bad  = idx->dead.damaged;
         stm_status s = collect_slot_locked(idx, i, ops, ctx, &left, &freed);
         if (first == STM_OK) first = s;
         if (freed != had || idx->slots[i].at_kind != kind ||
-            idx->slots[i].at_died != died || idx->dead.damaged != cut)
+            idx->slots[i].at_died != died || idx->dead.damaged != bad)
             went = true;
     }
     damage_told_locked(idx);
+    if (!went && first != STM_OK)
+        atomic_fetch_add_explicit(&idx->failed, 1u, memory_order_relaxed);
     must_unlock(&idx->lock);
     if (out_freed) *out_freed = freed;
     return went ? STM_OK : first;
@@ -789,7 +803,8 @@ stm_status stm_snapshot_collect(stm_snapshot_index *idx, uint64_t most,
 
 bool stm_snapshot_index_owes(const stm_snapshot_index *idx)
 {
-    return idx && atomic_load_explicit(&idx->owing, memory_order_relaxed) != 0;
+    return idx && (atomic_load_explicit(&idx->owing, memory_order_relaxed) != 0 ||
+                   atomic_load_explicit(&idx->broken, memory_order_relaxed));
 }
 
 /* ---- Rollback. ---- */
@@ -839,6 +854,7 @@ stm_status stm_snapshot_rollback_measure(stm_snapshot_index *idx,
     const size_t s = find_slot_locked(idx, snapshot_id);
     stm_status st = s == (size_t)-1 || !idx->slots[s].present
         ? STM_ENOENT : rollback_pass_locked(idx, s, NULL, NULL, out_entries);
+    damage_told_locked(idx);
     must_unlock(&idx->lock);
     return st;
 }
@@ -1577,6 +1593,7 @@ stm_status stm_snapshot_index_reconcile_mark(stm_snapshot_index *idx,
         s = stm_btree_engine_walk_paddrs(eng, sp_recon_cb, &relay);
         stm_btree_engine_destroy(eng);
     }
+    damage_told_locked(idx);
     must_unlock(&idx->lock);
     return s;
 }
@@ -1686,6 +1703,7 @@ stm_status stm_snapshot_index_lists_debt(stm_snapshot_index *idx,
     if (!idx || !out) return STM_EINVAL;
     must_lock(&idx->lock);
     stm_status s = stm_dead_tree_debt(&idx->dead, out);
+    damage_told_locked(idx);
     must_unlock(&idx->lock);
     return s;
 }
@@ -1836,6 +1854,7 @@ stm_status stm_snapshot_index_load(stm_snapshot_index *idx,
 
     idx->dead_root = lc.dead_root;
     stm_dead_tree_load(&idx->dead, &lc.dead_root);
+    damage_told_locked(idx);
 
     if (lc.max_id < UINT64_MAX) {
         idx->next_id = lc.max_id + 1;
@@ -1878,6 +1897,8 @@ stm_status stm_snapshot_index_measure(stm_snapshot_index *idx,
     uint64_t n = 0;
     for (size_t i = 0; i < idx->slots_len; i++)
         n += idx->slots[i].present || idx->slots[i].at_kind != 0;
+    /* What is damaged goes with a step, which the reserve then holds. */
+    n += stm_dead_tree_broken(&idx->dead);
     if (views) *views = n;
     stm_status s = sp_bound_locked(idx)
                  ? stm_tree_image_measure(&idx->image, SP_VAL_MAX, out)

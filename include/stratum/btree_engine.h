@@ -470,23 +470,22 @@ typedef int (*stm_btree_engine_unreadable_cb)(uint64_t paddr, stm_status why,
 
 /*
  * For a tree whose content is not all its owner has, so that a part of it may be
- * lost and the rest go on: from here on the debt leaves out a node that does not
- * read with everything under it, no op reaches into such a node before the debt is
- * asked again (it fails with what the read answered), and
- * stm_btree_engine_cut_unreadable may be called. Before the engine's first use; the
- * serial path only.
+ * lost and the rest go on. From here on a node is damaged when it fails two readings,
+ * one after the other, with STM_ECORRUPT, STM_EBADTAG or STM_EIO. A damaged node is
+ * left out with everything under it: the debt does not count it, and every op that
+ * comes to it answers STM_ECORRUPT, also if it would read again, until a cut has
+ * taken it out. Any other error of a read is the op's, and changes nothing. Before
+ * the engine's first use; the serial path only, and one call at a time.
  */
 void stm_btree_engine_go_past_unreadable(stm_btree_engine *eng);
 
 /*
- * Take the first `most` nodes that a path to a key in [lo_key, hi_key] meets and
- * that are damaged (STM_ECORRUPT, STM_EBADTAG) out of the tree, each with
- * everything under it, down to an empty tree. In memory, as a delete: the next
+ * Take the first `most` damaged nodes that a path to a key in [lo_key, hi_key]
+ * meets out of the tree, each with everything under it, down to an empty tree. In memory, as a delete: the next
  * commit makes it durable. Keys of theirs go to a neighbour from then on. A node
  * taken out is not freed, nor is one above it left without a child: the owner's
  * next sweep of what no tree names has them. *out_cut: how many, also on an error;
- * 0 when the range reads whole. A node that does not read for another reason
- * (STM_EIO, STM_ENOMEM) ends it with that error.
+ * 0 when the range reads whole. A read's other error ends it.
  *
  * STM_ENOTSUPPORTED on an engine that was not told to go past them, or one with
  * messages; STM_EBUSY as the serial writes; STM_EINVAL on bad arguments.
@@ -496,6 +495,18 @@ stm_status stm_btree_engine_cut_unreadable(stm_btree_engine *eng,
                                            const void *lo_key, size_t lo_key_len,
                                            const void *hi_key, size_t hi_key_len,
                                            uint64_t most, uint64_t *out_cut);
+
+/*
+ * The same for the damaged nodes found so far, wherever they are; it reads the
+ * internal nodes and no leaf. *out_cut < most, on STM_OK: none is left.
+ */
+STM_MUST_USE
+stm_status stm_btree_engine_cut_left_out(stm_btree_engine *eng, uint64_t most,
+                                         uint64_t *out_cut);
+
+/* Whether a damaged node was found that stm_btree_engine_cut_left_out has not
+ * been asked to look for since. */
+bool stm_btree_engine_leaves_out(stm_btree_engine *eng);
 
 /*
  * stm_btree_engine_scan_range over a tree that may not read whole, for a

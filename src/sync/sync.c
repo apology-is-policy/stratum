@@ -9221,8 +9221,8 @@ bool stm_sync_roots_has_for_test(stm_sync *s, uint16_t device_id)
 }
 #endif
 
-/* No entry could be made for a block a snapshot may name: no memory, or a part of
- * their tree that does not read. The live index has let go of the block, so it stays
+/* No entry could be made for a block a snapshot may name: no memory, or a read that
+ * failed for another reason than damage. The live index has let go of the block, so it stays
  * allocated and nothing says why. Freeing it would lose the snapshot, and a buffered
  * write's drain cannot be refused: its write() has answered. The cost is its space. */
 static stm_status sync_retain_unlisted(stm_sync *s, stm_status os)

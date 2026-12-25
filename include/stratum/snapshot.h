@@ -338,7 +338,8 @@ typedef struct {
     uint64_t retained_blocks;   /* stm_snapshot_index_note_retained's */
     uint64_t retained_nodes;
     uint64_t unread;            /* damaged nodes of the entries' tree taken out of
-                                 * it, since boot */
+                                 * it, and entries that could not be, since boot */
+    uint64_t failed;            /* steps (stm_snapshot_collect) that got nowhere */
 } stm_snapshot_lists_stats;
 
 /* Takes no lock, so waits for no commit; each count is right by itself, the four are

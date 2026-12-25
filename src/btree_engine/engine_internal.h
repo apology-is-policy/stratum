@@ -705,10 +705,11 @@ struct stm_btree_engine {
     paddr_vec   orphaned_spill_blocks;
 
     /* A tree that goes past what does not read
-     * (stm_btree_engine_go_past_unreadable). `left_out`: the nodes the debt's
-     * walk could not read, each with the answer in the place of its gen. They
-     * are not counted, so until the next walk no op may reach into them, whatever
-     * the medium says then. Both under serial_mu and commit_mu. */
+     * (stm_btree_engine_go_past_unreadable). `left_out`: the nodes found damaged
+     * (node_read), which nothing reaches into any more. One that a cut took out may
+     * stand there until stm_btree_engine_cut_left_out has gone through the tree:
+     * its paddr is nobody's before the next mount. The owner calls one at a
+     * time; serial_mu for whoever only asks. */
     bool        past;
     bool        was_cut;                    /* by a cut no commit has written */
     paddr_vec   left_out;

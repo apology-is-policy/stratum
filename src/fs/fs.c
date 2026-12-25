@@ -9111,8 +9111,10 @@ static stm_status fs_claim_free_drops(stm_fs *fs, uint64_t ds, uint64_t ino,
 /* One round of giving PENDING data blocks back to the free set: a commit that
  * sweeps some, or, where the frees were not durable yet, the one after it
  * (allocator.tla: strictly less). A sweep takes as many as it has metadata nodes
- * for, so where that area is nearly full a round is not all of them. *swept: the
- * blocks. The caller holds fs->global.
+ * for, so where that area is nearly full a round is not all of them. The second
+ * comes also where the first had no room for a step of what deleted snapshots owe:
+ * its epoch is empty, so it has. *swept: the blocks. The caller holds fs->global
+ * and, under SH, fs->txn exclusive.
  *
  * R154 P1-1: `true` = the fs MUST be wedged. A failed stm_sync_commit is
  * crash-equivalent: its abort drops the engines' trees in RAM, and one more
@@ -9122,10 +9124,11 @@ static stm_status fs_claim_free_drops(stm_fs *fs, uint64_t ds, uint64_t ino,
 static bool fs_post_inode_free_reclaim_locked(stm_fs *fs, uint64_t *swept)
 {
     const uint64_t before = stm_sync_swept_blocks(fs->sync);
+    const uint64_t steps  = fs->lists_steps;
     for (unsigned k = 0; k < 2u; k++) {
         if (fs_sync_commit(fs) != STM_OK) return true;
         *swept = stm_sync_swept_blocks(fs->sync) - before;
-        if (*swept != 0u) break;
+        if (*swept != 0u && (!fs_lists_owe(fs) || fs->lists_steps != steps)) break;
     }
     return false;
 }
@@ -9156,8 +9159,9 @@ static bool fs_post_inode_free_reclaim_locked(stm_fs *fs, uint64_t *swept)
  * and 0 once there is none. What others free later does not count, and a sweep
  * goes on where the last one stopped. What deleted snapshots owe is due too, step
  * by step, and what each step frees: *due goes on to the last step's generation.
- * No snapshot is deleted meanwhile, and a round that neither sweeps nor steps is
- * the last. A reserve refused with nothing due any more met a genuinely-full pool
+ * No snapshot is deleted meanwhile, and what is owed keeps no round due that took no
+ * step: every round has room for one, so it failed, and what others free would
+ * have the op wait for ever. A reserve refused with nothing due any more met a genuinely-full pool
  * -> STM_ENOSPC.
  *
  * Its commits run under whatever fs->global mode the caller holds
@@ -9230,8 +9234,9 @@ static bool fs_reclaim_on_enospc_locked(stm_fs *fs, fs_since since,
     }
     const bool stepped = fs->lists_steps != steps;
     if (stepped) by = fs->lists_step_gen;
-    if ((swept != 0u || stepped) &&
-        (stm_sync_pending_freed_by(fs->sync, by) != 0u || fs_lists_owe(fs)))
+    if ((swept != 0u && stm_sync_pending_freed_by(fs->sync, by) != 0u) ||
+        (stepped && (stm_sync_pending_freed_by(fs->sync, by) != 0u ||
+                     fs_lists_owe(fs))))
         *due = by;
     stm_rwlock_unlock(&fs->txn);
     return true;

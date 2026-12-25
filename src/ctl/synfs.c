@@ -1252,6 +1252,7 @@ static stm_status materialize_state(stm_ctl *c, ctl_session *s)
         "retained-blocks: %llu\n"
         "retained-nodes: %llu\n"
         "lists-unread: %llu\n"
+        "lists-steps-failed: %llu\n"
         "cipher: %s\n"
         "current-gen: %llu\n"
         "alloc-root-paddr: 0x%llx\n"
@@ -1266,6 +1267,7 @@ static stm_status materialize_state(stm_ctl *c, ctl_session *s)
         (unsigned long long)stats.lists.retained_blocks,
         (unsigned long long)stats.lists.retained_nodes,
         (unsigned long long)stats.lists.unread,
+        (unsigned long long)stats.lists.failed,
         stm_aead_name(stats.cipher),
         (unsigned long long)stats.current_gen,
         (unsigned long long)stats.alloc_root_paddr,
@@ -2089,14 +2091,18 @@ static stm_status materialize_pool_metrics_prometheus(stm_ctl *c,
           "# TYPE stratum_pool_retained_blocks_total counter\n"
           "stratum_pool_retained_blocks_total{pool=\"%s\"} %llu\n",
           pool_uuid_s, (unsigned long long)fs_stats.lists.retained_blocks);
-        P("# HELP stratum_pool_retained_nodes_total Metadata nodes kept so; a later mount gives them back.\n"
+        P("# HELP stratum_pool_retained_nodes_total Metadata nodes kept so; a mount that finds nothing damaged gives them back.\n"
           "# TYPE stratum_pool_retained_nodes_total counter\n"
           "stratum_pool_retained_nodes_total{pool=\"%s\"} %llu\n",
           pool_uuid_s, (unsigned long long)fs_stats.lists.retained_nodes);
-        P("# HELP stratum_pool_lists_unread_total Damaged nodes of the list of what only snapshots name that a delete passed over since the mount.\n"
+        P("# HELP stratum_pool_lists_unread_total Damaged nodes and entries taken out of the list of what only snapshots name since the mount: what they named stays allocated.\n"
           "# TYPE stratum_pool_lists_unread_total counter\n"
           "stratum_pool_lists_unread_total{pool=\"%s\"} %llu\n",
           pool_uuid_s, (unsigned long long)fs_stats.lists.unread);
+        P("# HELP stratum_pool_lists_steps_failed_total Commits since the mount that could give back nothing of what deleted snapshots owe, for an error.\n"
+          "# TYPE stratum_pool_lists_steps_failed_total counter\n"
+          "stratum_pool_lists_steps_failed_total{pool=\"%s\"} %llu\n",
+          pool_uuid_s, (unsigned long long)fs_stats.lists.failed);
         P("# HELP stratum_pool_datasets_total Number of registered datasets.\n"
           "# TYPE stratum_pool_datasets_total gauge\n"
           "stratum_pool_datasets_total{pool=\"%s\"} %llu\n",

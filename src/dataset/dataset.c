@@ -2135,8 +2135,8 @@ static stm_status ds_take_node(void *ctx, uint64_t paddr, uint64_t born,
     bool frees = false;
     stm_status s = stm_snapshot_index_overwrite_bootstrap_block(
         d->snaps, d->dataset_id, paddr, born, d->gen, &frees);
-    /* With no entry a snapshot may still name it, and the commit goes on: the
-     * first mount after that snapshot's delete sweeps it. */
+    /* With no entry a snapshot may still name it, and the commit goes on: once that
+     * snapshot is gone, the next mount that reads every list sweeps it. */
     if (s != STM_OK) stm_snapshot_index_note_retained(d->snaps, /*node=*/true);
     *out_taken = !frees;
     return STM_OK;
