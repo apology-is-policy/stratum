@@ -25,6 +25,7 @@
 #include <stratum/engine_store.h>
 #include <stratum/snapshot.h>
 #include <stratum/snapshot_testing.h>
+#include <stratum/super.h>
 
 #include <fcntl.h>
 #include <pthread.h>

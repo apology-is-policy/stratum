@@ -233,7 +233,8 @@ static stm_status dt_read(stm_dead_tree *t, const uint8_t *hi, size_t hi_len,
 {
     *n = 0;
     if (cap == 0) return STM_EINVAL;
-    if (at->end || (!t->eng && t->durable.paddr == 0)) return STM_OK;
+    if (!t->eng && t->durable.paddr == 0) at->end = true;
+    if (at->end) return STM_OK;
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     if (t->fail_next_read != STM_OK) {
         stm_status f = t->fail_next_read;

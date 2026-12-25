@@ -187,7 +187,7 @@ barriers dropped; the pins dropped at `stm_send_close`. What makes the
 barrier enough: a run goes PENDING only after the record naming it has
 left every tree a send reads from (the write path drops a replaced
 record then frees its blocks; a snapshot delete removes the snapshot
-before it frees its dead list; a rollback takes every newer snapshot
+before a step frees what only it named; a rollback takes every newer snapshot
 out of the index before it reclaims what the old tree and they held),
 or in one hold of the sync lock with it. A run freed before the barrier
 therefore belongs to no record the collect can find. `allocator.tla`

@@ -417,10 +417,9 @@ nothing of it to commit. Then:
   reports one that did not complete, whatever stopped it;
 - while a tree does not walk whole, no mount completes the pass, so
   the metadata nodes each mount's last commit freed (open rebuilds no
-  pending free), crash orphans, and the node-list frees every snapshot
-  delete or rollback lets go of for a later good mount (snapshot.h
-  `boot_lists_unverified`) stay allocated: metadata leaks for as long as
-  the dataset stays damaged;
+  pending free) and crash orphans stay allocated: metadata leaks for as long
+  as the dataset stays damaged. What a deleted snapshot held goes back all the
+  same, by its entries (`13-snapshot.md`);
 - `stm_dataset_index_set_engine_root` refuses it `STM_ECORRUPT`. The way
   out is a destroy (below): it frees what reads of the damaged tree,
   and once no tree that fails is left the next mount's pass completes

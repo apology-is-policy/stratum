@@ -19,10 +19,10 @@ The extent module is the bridge between:
   hydrates from `ub_extent_root`; persists every commit — P7-3).
 - **Dataset** (every regular file's data lives in this index, keyed
   by the file's dataset_id + ino).
-- **Snapshot dead-list** (extent-mutation paths that drop a live
-  paddr feed each dropped paddr through
+- **What only snapshots name** (extent-mutation paths that drop a live
+  paddr feed each dropped paddr, with the gen it was born in, through
   `stm_snapshot_index_overwrite_block` to compose with
-  `dead_list.tla::OverwriteBlock`).
+  `dead_tree.tla::Drop`).
 - **Allocator** (the new extent's paddr is reserved upstream; the
   dropped paddrs flow back through allocator-free at sync close).
 
@@ -210,8 +210,7 @@ their CAS-tier storage is reclaimed separately (9.7-impl-4c-ii).
 `stm_fs_rollback_snapshot`'s `fs_rollback_reclaim_diverged_extents`
 calls it on the pre-rollback live root AND the snapshot root, then
 set-differences the two paddr sets and `stm_alloc_free`s `old \ snap`
-— the data-tier projection of `dead_list.tla::Rollback`'s
-live-divergence term. A paddr a HOT extent reflink-shares across the
+— the data half of `dead_tree.tla::Rollback`'s `since`. A paddr a HOT extent reflink-shares across the
 snapshot boundary is referenced by a snapshot-tree extent, so it
 lands in the snapshot set and the difference excludes it. An all-zero
 triple enumerates nothing (`STM_OK`, `cb` never invoked).
@@ -441,7 +440,7 @@ login (`29-concurrency.md`).
 | Spec | Pins |
 |---|---|
 | `extent.tla` | `NoOverlapWithinIno` (load-bearing) — two distinct extents in the same `(ds, ino)` cannot cover overlapping byte ranges. `LengthPositive` — every extent has `len ≥ 1`. `BirthTxgBound` — `gen ≤ current_txg`. `AllExtentsInBounds` — `off + len` doesn't overflow the modeled file size cap (uint64 in C). `PaddrFreshness` — every extent's paddr is fresh from the allocator's perspective; the C impl narrows the spec's monotonic-only `used_paddrs` to "paddrs in current extents", which composes with `allocator.tla::NoReuseInSameGen` for end-to-end nonce uniqueness. |
-| `dead_list.tla` | composed at the C-impl boundary: each dropped paddr from `Overwrite` / `Truncate` / `DeleteFile` flows through `stm_snapshot_index_overwrite_block` (which realizes `dead_list.tla::OverwriteBlock`). |
+| `dead_tree.tla` | composed at the C-impl boundary: each dropped paddr from `Overwrite` / `Truncate` / `DeleteFile` flows through `stm_snapshot_index_overwrite_block` (which realizes `dead_tree.tla::Drop`). |
 | `allocator.tla` | composed at the C-impl boundary: every paddr passed to `Write` / `Overwrite` is an allocator-fresh paddr; the allocator pins `NoReuseInSameGen`. The extent module additionally pins live-disjointness across all (ds, ino). |
 
 SPEC-TO-CODE mapping (in `src/extent/extent_index.c`):
@@ -646,7 +645,7 @@ layout changes.
 | Suite | Count | Coverage |
 |---|---|---|
 | `test_extent_index` | 78 | Lifecycle (create / close / advance_txg with all error paths including R34 P3-2 NULL-idx parity). Write — basic insert + lookup roundtrip; refuses zero-len, zero-args, off+len overflow, future write_gen, overlap with existing in-ino, paddr already-in-use. Overwrite — into hole returns no drops; drops one extent; drops multiple overlapping; doesn't touch other (ds, ino); refuses paddr-cycle (new_paddr equals a dropped extent); refuses paddr-collision with live extent in different (ds, ino); refuses bad args. Truncate — drops past-size extents; truncate-to-zero drops all; no drops when new_size > max extent end; doesn't touch other (ds, ino). DeleteFile — drops all in (ds, ino); idempotent on empty (ds, ino). Lookup — hole boundaries (off < extent.off, off ≥ extent.off+extent.len, off=last byte); unknown (ds, ino) returns ENOENT. Iter — returns off-ascending despite insertion order; early terminate on cb=false; filters by (ds, ino). Multi-replica write / overwrite / truncate / reflink (P7-6 / P7-16). ERRORCHECK reentry — cb-runs-under-lock smoke test. Concurrent stress — 4 workers × 256 ops each on disjoint (ds, ino) all serialize cleanly. **R34 P2-1 regression** — out-arg zeroing on `idx==NULL` early return for overwrite / truncate / delete_file. **9.7-impl-4c `collect_engine_data_paddrs_at`** (2 tests) — arg validation (NULL idx / NULL cb / dataset_id=0 / dataset-index-unattached EINVAL); all-zero "empty dataset" triple → STM_OK with cb never invoked (the real-tree walk on committed trees is covered end-to-end by `test_fs`'s rollback-reclaim integration test). **9.7-impl-4c-ii `collect_engine_cold_records_at`** (2 tests) — same arg-validation + empty-triple shape for the COLD-record collector. |
-| `test_fs` | 298 | The fs-integration suite, with the binaries split from it (`test_fs_phase8`, `test_fs_write_path`, `test_fs_identity`, `test_fs_windows`, `test_fs_frag`, `test_fs_clone`) (cross-referenced here for the data-path coverage it exercises via the extent index). Extent-relevant: write/read 4 KiB roundtrip; read-hole returns zeros; write-args validation; COW-drop routing (to alloc-free without a snapshot, to the snap dead-list with one); cross-mount durability; multi-extent per ino; **9.7-impl-4c** `fs_rollback_reclaims_diverged_data_extents`; **9.7-impl-4c-ii** `fs_rollback_reclaims_diverged_cold_extents`; **9.7-impl-4c-iii** `fs_rollback_reclaims_cleared_dead_list_cold_garbage`; **9.7-impl-4d (this chunk)** lifts the impl-4 newer-snapshot refusal and adds 6 new tests: `fs_rollback_destroys_newer_snapshot_cascade` (rolling back past a newer snap now succeeds + the newer snap is destroyed -- replaces the prior `..._refuses_when_newer_snapshot_exists` which pinned the impl-4 STM_ENOTSUPPORTED behavior); `fs_rollback_refuses_when_newer_snapshot_held` (R160 P1-1 -- pre-drain `STM_EBUSY` refusal as a true no-op; both snapshots remain PRESENT post-refusal); `fs_rollback_4d_frees_newer_snap_case_b_data_garbage` (case-(b) HOT-extent garbage in a newer snap's data dead-list IS reclaimed at rollback); `fs_rollback_4d_keeps_case_a_data_paddrs_live` (case-(a) -- a paddr in s.view that ALSO appears in a newer snap's data dead-list stays allocated; the post-rollback live tree reads through it); `fs_rollback_4d_destroys_multiple_newer_snaps` (a chain of 3 newer snaps -> all ABSENT post-rollback, target is most-recent); `fs_rollback_4d_cold_dedup_correct` (cold-tier counted subtraction -- a hash unique to the newer snap's dead-list dereffes correctly; the case-(a) hash in s.view stays at refcount 1). API-surface tests: `snapshot_collect_newer_empty_returns_ok_null` + `snapshot_collect_newer_returns_ascending_present` (ascending order, only PRESENT snaps, ABSENT slots skipped, args validation). Per-test detail lives in the fs / snapshot reference sections. |
+| `test_fs` | 297 | The fs-integration suite, with the binaries split from it (`test_fs_phase8`, `test_fs_write_path`, `test_fs_identity`, `test_fs_windows`, `test_fs_frag`, `test_fs_clone`) (cross-referenced here for the data-path coverage it exercises via the extent index). Extent-relevant: write/read 4 KiB roundtrip; read-hole returns zeros; write-args validation; COW-drop routing (to alloc-free without a snapshot, to the snap dead-list with one); cross-mount durability; multi-extent per ino; **9.7-impl-4c** `fs_rollback_reclaims_diverged_data_extents`; **9.7-impl-4c-ii** `fs_rollback_reclaims_diverged_cold_extents`; **9.7-impl-4c-iii** `fs_rollback_reclaims_cleared_dead_list_cold_garbage`; **9.7-impl-4d (this chunk)** lifts the impl-4 newer-snapshot refusal and adds 6 new tests: `fs_rollback_destroys_newer_snapshot_cascade` (rolling back past a newer snap now succeeds + the newer snap is destroyed -- replaces the prior `..._refuses_when_newer_snapshot_exists` which pinned the impl-4 STM_ENOTSUPPORTED behavior); `fs_rollback_refuses_when_newer_snapshot_held` (R160 P1-1 -- pre-drain `STM_EBUSY` refusal as a true no-op; both snapshots remain PRESENT post-refusal); `fs_rollback_4d_frees_newer_snap_case_b_data_garbage` (case-(b) HOT-extent garbage in a newer snap's data dead-list IS reclaimed at rollback); `fs_rollback_4d_keeps_case_a_data_paddrs_live` (case-(a) -- a paddr in s.view that ALSO appears in a newer snap's data dead-list stays allocated; the post-rollback live tree reads through it); `fs_rollback_4d_destroys_multiple_newer_snaps` (a chain of 3 newer snaps -> all ABSENT post-rollback, target is most-recent); `fs_rollback_4d_cold_dedup_correct` (cold-tier counted subtraction -- a hash unique to the newer snap's dead-list dereffes correctly; the case-(a) hash in s.view stays at refcount 1). API-surface tests: `snapshot_collect_newer_empty_returns_ok_null` + `snapshot_collect_newer_returns_ascending_present` (ascending order, only PRESENT snaps, ABSENT slots skipped, args validation). Per-test detail lives in the fs / snapshot reference sections. |
 
 `test_extent` (Phase 4) covers the AEAD-wrap helpers; that suite is
 unrelated to the index API and stays separate.
@@ -669,7 +668,7 @@ unrelated to the index API and stays separate.
       + bdev.write + extent_overwrite + drop-routing through
       `sync_drop_paddr_locked` (snapshot.overwrite_block → if
       free, alloc.free with device routing via stm_paddr_device).
-      Composes extent.tla::Overwrite + dead_list.tla::OverwriteBlock
+      Composes extent.tla::Overwrite + dead_tree.tla::Drop
       + allocator.tla::Free at the C-impl boundary.
 - [x] POSIX-shape `stm_fs_write` / `stm_fs_read` (P7-4): thin fs.c
       wrappers with FS_GUARD_WRITE / FS_GUARD_READ.
@@ -694,8 +693,8 @@ unrelated to the index API and stays separate.
 - [x] **P7-9 partial-extent shrink** at `stm_sync_truncate`:
       crossing extent is read+decrypted, kept prefix re-encrypted
       under fresh `(paddr_0, current_gen)` AEAD nonce, original
-      drops via the COW overwrite path (replicas route through
-      dead-list / free per snapshot context). Spec refinement in
+      drops via the COW overwrite path (each replica gets an entry
+      or is freed, as a snapshot names it or not). Spec refinement in
       `extent.tla::Truncate` adds a second branch for the
       crossing case under fresh `replicas \cap used_paddrs = {}`.
 - [ ] Coalescing — quality-of-implementation; correctness preserved

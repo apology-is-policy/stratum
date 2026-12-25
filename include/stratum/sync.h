@@ -1993,8 +1993,8 @@ stm_status stm_sync_scrub_step_with_cas_gc(stm_sync *s, stm_scrub *sc,
  * `stm_sync_write_extent` reserves blocks for a fresh extent,
  * AEAD-encrypts the plaintext, writes ciphertext+tag to disk,
  * inserts the extent record, and routes any dropped paddrs through
- * the snapshot dead-list (extent.tla::Overwrite + dead_list.tla::
- * OverwriteBlock + allocator.tla::Free composition).
+ * the snapshot index, which frees each or gives it an entry (extent.tla::
+ * Overwrite + dead_tree.tla::Drop + allocator.tla::Free).
  *
  * `stm_sync_read_extent` looks up the extent covering `off`, reads
  * ciphertext+tag, AEAD-decrypts, and copies the bytes from `off` to the

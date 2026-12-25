@@ -163,15 +163,16 @@ durable yet, the one after it. The caller then tries the reserve again
 (`fs_try_reclaiming`) and asks for another round if it is still refused: a sweep
 takes the nodes its commit has left (05-bootstrap-alloc.md), so where the metadata
 area is nearly full a round is not all of them, and the op waits for no more
-rounds than it needs. With nothing pending it retries only if
+rounds than it needs. With nothing pending or owed it retries only if
 another op committed since the try began (`fs_since`): of two writers refused
 together, one's reclaim makes the room of both. A commit of the op's own does
 not count, for it came before the op's last asking. It ends: an op waits for the
 runs freed by its first round's generation that no hold keeps
 (`stm_sync_pending_freed_by`), not for what others free later, and the sweep, which
 goes on where it last stopped, comes to each within one lap; a round that sweeps
-nothing is the last. A reserve refused with none of them left met a genuinely-full
-pool. Wired at every data-reserve
+nothing is the last. What deleted snapshots owe is due as well (§31.2.3): each round's
+commit takes a step of it, and what the step frees is swept by the next. A reserve
+refused with nothing due any more met a genuinely-full pool. Wired at every data-reserve
 choke: `fs_flush_ino_locked` / `fs_flush_all_locked` (the buffer drain — covers
 buffered writes + the pre-flush of reflink/cfr/migrate/promote/truncate + the
 commit flush), the direct `stm_fs_write` paths, the inline→extent transitions,
@@ -293,34 +294,41 @@ many records a claim names.
 |---|---|---|
 | allocator roots | a device that has no record yet | every other device |
 | datasets | datasets made | trees the commit writes (the root in the record), properties set, datasets gone |
-| snapshots | snapshots made; the newest of each dataset whose tree is written (its lists take what is superseded); the older one a delete moves its lists to; the one a rollback goes back to (its lists are emptied) | holds, marks, snapshots gone, the neighbour whose link goes past one |
+| snapshots | snapshots made; the root of the entries' tree | holds, marks, snapshots gone, the neighbour whose link goes past one; how far a deleted one has given back |
+| entries of what only snapshots name | where the pool has a snapshot, one for each record and node dropped | entries given back |
 | CAS index | chunks made | chunks shared or dropped, and the unreferenced ones the commit takes out |
 | allocator | runs reserved | runs dropped or shared, freed runs swept |
 | key schema | keys made | keys retired or purged |
 
-However much goes on a dataset's lists in an epoch, it is one record. It may be
-written twice: what the engines supersede goes on a list as they finalize, past
-the flush of the images, so the record of every snapshotted dataset whose tree
-the commit wrote is due again for the next one (`after.snapshots.due`). The
-repair log is no claim's: a repair asks nobody before it notes itself, so the
+Every entry made in one epoch died in that epoch's generation, the youngest there
+is, so those of one dataset and kind lie side by side at one place of their tree
+(13-snapshot.md): however many they are, they touch no more than three places for each
+dataset, and past those they pay by their bytes. The flush of the datasets' engines
+makes the last of them, so what the engines will drop is claimed with the op: each node
+written takes the place of one, or of two that it joins (`fs_tree_drops`). The repair
+log is no claim's: a repair asks nobody before it notes itself, so the
 price always holds the room of the log when it is full (2,048 records) and that
 of one rewrite, less what the log has already. Full it is 10 nodes at most:
 an event only joins past the last, so its leaves stay nine tenths full
 (`tail_bytes`, [24-btree-engine.md](24-btree-engine.md)).
 
-An op that only gives room back claims all the same, not growing: a free, the
-delete of a dataset's oldest snapshot, a dataset's destroy, a release. It may
+An op that only gives room back claims all the same, not growing: a free, a
+snapshot's delete, a dataset's destroy, a release. It may
 use the deletes' reserve, and is refused before anything changes when even that
 is too little. A dataset with many extents and a nearly full area can be refused
 a destroy so; files deleted first make the room. A clone's destroy is always let
 in, for there they would not (below).
 
-The delete of a snapshot with an older one is a growing op. It frees nothing:
-its lists move to the older one, whose record gets longer, and what they name goes
-when the oldest does. At the wall it answers `STM_ENOSPC`, and the oldest's delete
-is the one to ask for. Had it been let into the reserve, each such delete could
-have kept a few nodes of it for good, and after enough of them no delete of any
-kind would have been let in.
+**What deleted snapshots owe.** A snapshot's delete marks its record and gives the
+next newer one another predecessor, two edits, so a full pool lets any snapshot go. What
+only it named goes back afterwards, a step in every commit (`fs_lists_step`): the step
+asks for 8,192 entries, halves that while this epoch has no room for so many, and under
+64 leaves it to the next commit. A step adds nothing to any store, and the reserve holds
+the least of them, so the first commit of an empty epoch always takes one. The call that
+deletes takes the first step itself. An op refused for nodes or for data goes on
+committing while something is owed (below, and §31.2.2), so an `STM_ENOSPC` still means
+that nothing is left to give. A crash finds the entries the last commit left, and the
+next mount's commits go on.
 
 An admission is made inside the op's mutation span, as it begins
 (`fs_txn_begin_claim`), or under `fs->global` EX. A commit waits out every
@@ -335,8 +343,8 @@ drain the dirty buffer, `fs_sync_commit`), which starts an epoch with the
 debt flushed and the nodes it superseded back. It asks again before it lets
 the lock go, and keeps the lock as its span: every op that may be admitted
 beside another asks inside a span, so none can take the room first. Refused
-again, it commits on while a run freed by then waits for a sweep
-(`fs_press_sweep`): a commit that holds the reserve sweeps only what it has nodes
+again, it commits on while a run freed by then waits for a sweep, or a deleted
+snapshot owes something (`fs_press_sweep`): a commit that holds the reserve sweeps only what it has nodes
 for, and runs that lay together give back whole leaves of the allocator's tree.
 The op holds `fs->txn` through these rounds, so the pool's other changes wait for a
 commit a round, and there may be as many as the sweep needs to come to what was
@@ -371,10 +379,10 @@ dataset's minimal delete -- the larger of `commit_bound(debt_after(snap,
 claims), delete)` and `commit_bound(snap, delete)`, since a tree no op of
 the epoch writes keeps an older pool's messages at rest for the delete to
 drain --, and what that delete changes in the stores at their sizes after this
-epoch's growth (`fs_delete_stores_price`: one tree, and the extent records a step
-of an orphan's free drops). Where the pool has a snapshot the reserve is at
-least what the delete of a dataset's oldest takes (`fs_snap_delete_growth`: both
-its lists full, its record gone, the next one's link changed). Where it has a
+epoch's growth (`fs_delete_stores_price`: one tree, the extent records a step
+of an orphan's free drops, and the entries of all it lets go of). Where the pool has a
+snapshot the reserve is at least what a snapshot's delete takes
+(`fs_snap_delete_growth`) and what the least step after one does. Where it has a
 clone the reserve is at least what a clone's destroy takes, whatever it drops
 (`fs_clone_destroy_growth`: the allocator's and the CAS index's trees written
 whole, its record and its keys gone, the hold on its origin given back): the
@@ -386,7 +394,7 @@ allocator leaves it is about their number.
 What may use the reserve adds nothing to any store. That is why it lasts: a
 commit that spends it writes nodes in the place of others, which the next one
 finds free, so any number of deletes go one after another. Of a snapshotted pool
-the oldest snapshots go, of a clone's origin the clone and then the snapshot, of
+any snapshot goes, of a clone's origin the clone and then the snapshot, of
 any other dataset its files. The runs such a delete frees are due a sweep, and no
 op pays for that: a commit sweeps what it has nodes left for (05-bootstrap-alloc.md).
 Once a growing claim is in, the
@@ -429,11 +437,13 @@ commit with the name intact (the tombstone never committed).
 first commit carries its drain of the dirty buffer and whatever its
 epoch admitted, as any commit does. Its second carries the swap, the
 inode floors, the view's counts, the newer snapshots' detach, the reclaim
-and the dead lists' clear: no engine node (nothing writes a tree between
-the two commits, so every engine commits idle), one record of the dataset
-index, one of the snapshot index for each newer snapshot and one more, and any
+and the entries that died since the capture: no engine node (nothing writes a tree
+between the two commits, so every engine commits idle), one record of the dataset
+index, one of the snapshot index for each newer snapshot and one more, the entries,
+counted before the admission (`stm_snapshot_rollback_measure`), and any
 number of the allocator's and the CAS index's (`fs_rollback_claim`: the counts
-are not known before the walks, so both stores are priced whole). It is
+are not known before the walks, so both stores are priced whole). It takes no step of
+what deleted snapshots owe (`fs_sync_commit_only`). It is
 admitted as a growing one after the first (`fs_admit_rollback`), and keeps
 the deletes' reserve with the rolled-back
 dataset's minimal delete priced on the tree the swap makes live -- the
@@ -752,7 +762,8 @@ measured data), not part of the FLUSH-correctness fix.
   the wall), `tests/test_fs_write_path.c` (the migrate gate's one-run and
   refused-then-whole cases), `tests/test_fs_windows.c` (the churn at the
   area's wall beside a deleted snapshot and a wait-free reader),
-  `tests/test_fs_snapshot_lists.c`, `tests/test_corvus_mount.c` (direct
+  `tests/test_fs_snapshot_lists.c`, `tests/test_fs_snapshot_steps.c`,
+  `tests/test_fs_reserve.c`, `tests/test_corvus_mount.c` (direct
   segments over a big cold record: whole, failing part way, from inside),
   and `tests/test_btree_engine.c` (the commit bound under buffered debt,
   older trees' drains, the idle commit over an unreadable tree, the key

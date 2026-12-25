@@ -2635,15 +2635,16 @@ This is ZFS's dead-list algorithm. O(blocks freed during S's lifetime) to delete
 
 Incremental maintenance cost: small per-COW-event. Dead-list entries are compact (paddr + length + birth_txg).
 
-**As built (v2).** List entries carry a paddr and no birth, and each list is capped at 256 entries per tier. Three things follow.
+**As built (v2).** One tree for the whole pool holds what only snapshots name (`docs/reference/13-snapshot.md`, `dead_tree.tla`). An entry carries the generation its block was born in and the one it died in, so a snapshot captured at `T` names it for ever exactly when `born < T <= died`. Four things follow.
 
-- A drop compares the record's birth gen against the most recent snapshot's capture. A block born after it is in no view: it is freed and spends no entry. This is the rule above.
-- Past a cap, what a snapshot may still name stays allocated with no entry, counted in RAM. It is never refused, since a buffered write's drain has already answered its write(), and never freed, which would lose the snapshot.
-- A delete cannot apply the rule above without a birth on each entry. With an older PRESENT snapshot, S's lists all move to it and nothing is freed; the oldest snapshot's delete frees what it holds.
+- A drop with no snapshot in `(born, died]` is freed at once and makes no entry. Any other gets one, however many there are.
+- Nothing is merged. An entry stays where it is from the drop to the day nothing names it, and a delete changes two records whatever the snapshot held.
+- What a deleted snapshot S alone named are the entries that died between S and the next PRESENT snapshot and were born since the one before S. They go back in steps, a bounded number in each commit, and how far the steps came is in S's record. An operation that finds no room takes more steps before it is refused.
+- An entry that cannot be made leaves its block allocated and counted: never refused, since a buffered write's drain has already answered its write(), and never freed, which would lose the snapshot.
 
 A rollback commits after its drain and before anything else: its walks read the old tree as what is still held, which only the tree after every drop can answer. After the swap a block's count is how many of the view's records name it. An incremental send's window is `from.extent_txg <= link_gen < to.extent_txg`, since a gen equal to a capture is after it, and a stream to a snapshot reads that snapshot's tree.
 
-What a deleted snapshot retained past a cap stays allocated with nothing naming it: a space leak, until a reclaim for it exists. A clone's drop of a block its origin's lineage owns makes no entry and takes no count, since the clone inherited the record and no count of its block (`phase-9.7-design.md` section 9.1.2).
+A clone's drop of a block its origin's lineage owns makes no entry and takes no count, since the clone inherited the record and no count of its block (`phase-9.7-design.md` section 9.1.2).
 
 #### 8.5.6 Snapshot holds
 
@@ -2854,7 +2855,7 @@ Rename a dataset: changes its `di_name` and optionally its `di_parent_id`.
 ### 8.11 Open questions
 
 - **Dataset depth policy**: hard cap at 64 or deeper? Pragmatic compromise; can be raised post-v2.0 via feature flag if anyone hits it.
-- **Dead-list storage**: list-per-snapshot attached to the snapshot entry, or a separate pool-wide dead-list tree? Current lean: per-snapshot list in the snapshot entry (compact for most snapshots), overflow to separate object via pointer if list grows large.
+- **Dead-list storage** (settled): a pool-wide tree, ordered by death (section 8.5.5, as built).
 - **Snapshot name uniqueness**: required within a dataset, or globally across pool? Per-dataset is conventional (`tank/home@daily`, `tank/var@daily` both valid).
 - **Auto-holds during send**: always on, or opt-in via `--hold`? Lean toward always-on (prevents race where receiver is mid-transfer and admin deletes source snap).
 - **Max bindings per connection**: 128? 1024? Namespace composition isn't typically that deep; cap at 128 initially.

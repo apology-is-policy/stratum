@@ -54,6 +54,7 @@
 #include <stratum/dataset.h>     /* stm_property (P7-CAS-13) */
 #include <stratum/alloc.h>       /* stm_alloc_stats (P9-CTL-1d-debug) */
 #include <stratum/dirent.h>      /* STM_DIRENT_NAME_MAX, STM_DT_* (P8-POSIX-4) */
+#include <stratum/snapshot.h>    /* stm_snapshot_lists_stats */
 #include <stratum/sync.h>        /* stm_corvus_mount_cfg (TLY-A3-keyslot-wrap) */
 #include <stratum/keyfile.h>     /* stm_hybrid_keys */
 

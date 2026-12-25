@@ -1,5 +1,9 @@
 # Phase 9.7 — Snapshots, D1 (per-dataset metadata trees)
 
+> The lists of the dead this plan describes (a list in each snapshot's record,
+> merged by a delete, `dead_list.tla`) are gone since STM_UB_VERSION 40: see
+> `reference/13-snapshot.md`, "Dead lists", and `dead_tree.tla`.
+
 > Status: draft 2026-05-20. Supersedes the gap entries
 > `project_snapshot_substrate_gap.md` (memory) and folds
 > the ARCH §8.3 / §8.5 / §8.6 design intent into a concrete

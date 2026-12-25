@@ -111,7 +111,7 @@ static unsigned st_settle(stm_fs *fs, unsigned most)
         owing += owes;
         STM_ASSERT_OK(stm_fs_commit(fs));
     }
-    STM_ASSERT_TRUE(!"the pool never settles");
+    STM_ASSERT_EQ(owing, UINT64_MAX);   /* the pool never settles */
     return owing;
 }
 
