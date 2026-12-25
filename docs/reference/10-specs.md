@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Stratum v2 ships 49 TLA+ spec modules covering every load-bearing
+Stratum v2's TLA+ spec modules cover every load-bearing
 invariant in the implementation. The specs are the **source of
 truth** for protocol-level behavior; code is an implementation of
 the spec (CLAUDE.md: "spec-first policy"). When the two disagree,
@@ -59,6 +59,7 @@ chapter as specs get wider cross-reference tables).
 | `left_two.tla` | T0.28 | Sweeps of left orphans beside each other (reference/16, "What a crash leaves"; section below): refused ops' full sweeps and small ones, what each has in hand, what a free that failed says to whom, and the counter an op asks before it answers. `AnswersTrue`, `NoneForgotten`. | left_two.cfg: 1,683,645 distinct states (three sweeps, two orphans, under symmetry; healthy). | eight, each fires AnswersTrue: `left_two_gone_early_buggy.cfg`, `left_two_no_hands_buggy.cfg`, `left_two_upto_buggy.cfg`, `left_two_no_counter_buggy.cfg`, `left_two_read_after_buggy.cfg`, `left_two_gone_quiet_buggy.cfg`, `left_two_later_ticks_buggy.cfg`, `left_two_settle_tick_buggy.cfg` |
 | `admit_room.tla` | 9 | What a refused op's "no room" rests on (reference/31, "Refusal and the pressure commit"; section below): ops and a migrate that share an epoch's room, the commit a refused one makes, and who is admitted after it. `AnswersTrue`, `ClaimStands`, `Ends`. | admit_room.cfg: 27,642 distinct states (three ops and a migrate); admit_room_live.cfg: 2,784 (`Ends`). | `admit_room_let_go_buggy.cfg`, `admit_room_no_commit_buggy.cfg`, `admit_room_mig_shared_buggy.cfg` (AnswersTrue), `admit_room_outside_buggy.cfg` (ClaimStands), `admit_room_mig_again_buggy.cfg` (Ends) |
 | `free_steps.tla` | 9 | The free of an orphan whose records fit no commit at once (reference/16, "A free in steps"; section below): steps with commits, opens by number, the creator's naming and crashes between them. `OpenWhole`, `NamedWhole`, `NoneLeaks`, `StepsFew`; liveness `Goes`. | free_steps.cfg: 1,304 distinct states (nine records, five writes an epoch, two fids, two crashes); free_steps_live.cfg: 981 (`Goes`). | `free_steps_no_raise_buggy.cfg`, `free_steps_raise_late_buggy.cfg` and `free_steps_asked_before_buggy.cfg` fire OpenWhole, `free_steps_keeps_hold_buggy.cfg` NamedWhole, `free_steps_own_first_buggy.cfg` NoneLeaks, `free_steps_one_by_one_buggy.cfg` StepsFew, `free_steps_whole_buggy.cfg` Goes |
+| `data_nonce.tla` | 9 | What a data write is sealed under, and when its blocks may be written again (reference/01, "Nonce construction"; section below): writers that reserve, seal, are refused or indexed, commits between any of their steps, cold chunks, crashes and mounts. `NonceOnce`, `Opens`, `OpensAfterCrash`. | data_nonce.cfg: 2,203,192 distinct states, blocks and writers alike (two blocks, two writers, four generations, two writes a mount, one crash). | `data_nonce_no_serial_buggy.cfg`, `data_nonce_no_claim_buggy.cfg` and `data_nonce_chunk_back_buggy.cfg` fire NonceOnce, `data_nonce_drop_back_buggy.cfg` OpensAfterCrash |
 | `pool_order.tla` | T0.28 | What a request the pool has no room for is owed by its connection (reference/29, CF2-I9; section below): requests popped in order and run beside each other, closes that give room back, closes that write an attribute and requests that set several things, which have one try. `NoRoomIsAfterTheCloses`; liveness `AllAnswered`. | 26,485 distinct states (four requests, two workers, with the liveness; healthy). | `pool_order_no_retry_buggy.cfg`, `pool_order_looks_late_buggy.cfg`, `pool_order_attr_runs_buggy.cfg` (NoRoomIsAfterTheCloses), `pool_order_any_close_buggy.cfg` (AllAnswered) |
 | `writeback.tla` | 8 | The dirty buffer of one mount's inodes (reference/26): ranges written and not yet on disk, read first, flushed as fresh extents, promoted by a commit, lost by a crash. `ReadHidesFlushOrder`: a read returns the latest write whichever side of a flush it lies; `PaddrUniquenessAcrossCommitted`; `DroppedIsReported`: a run no flush can write is dropped, and its inode's next fsync reports it; `HeldIsNeverDropped`: never the bytes an inline file's move to extents took out of the committed state. | `writeback_small.cfg` 132010 distinct states; `writeback_seq3.cfg` 2246636; `writeback.cfg` (HEAVY) 224683205 | five: `drop_held`, `drop_silently`, `evict_silently`, `flush_reuses_paddr`, `read_skips_buffer` |
 | `btree.tla` | 9.6 | The metadata tree's incremental copy-on-write commit, one root over two leaves: only the dirty path is copied, the root is published last, a crash before it reverts, only unreachable nodes are freed (section below). | 144 distinct states | `btree_partial_cow_buggy.cfg`, `btree_early_publish_buggy.cfg`, `btree_over_free_buggy.cfg` |
@@ -74,7 +75,7 @@ chapter as specs get wider cross-reference tables).
 | `slate.tla` | 9 | The slate daemon's synthetic files (`docs/SLATE-DESIGN.md`): `/version` only grows, events are dispatched in the order written (`EventFIFO`), and `connected`, the socket and each panel's path change together (`ConnectionAtomic`, `PanelPathConsistent`). | 153 distinct states | `slate_version_decrements_buggy.cfg`, `slate_event_reorder_buggy.cfg`, `slate_connection_split_buggy.cfg`, `slate_disconnect_keeps_path_buggy.cfg` |
 
 The live inventory is what `python3 tools/tlc-matrix.py lint` prints
-(2026-12-25: 493 cfgs over 66 modules, 182 clean and 311 mutants and
+(2026-12-25: 498 cfgs over 67 modules, 183 clean and 315 mutants and
 witnesses; 52 HEAVY, 10 of them RELEASE). Each push runs every cfg but
 the HEAVY: a mutant must stop on its EXPECT line (run with the invariant it
 names and `TypeOK` alone, so the workers' order picks no other; a "fires X
@@ -164,8 +165,9 @@ step 0 + spec's three).
 - `NoOrphanOnCommit` — committed trees reference only
   currently-allocated paddrs.
 - `RefcountMonotonicOnRef` — `stm_alloc_ref` only increases.
-- `NonceNeverReused` -- no paddr is written twice in one generation.
-  `Write` records a write under a reservation; `Unreserve` (a
+- `NonceNeverReused` -- no paddr is written twice in one generation, by
+  writes without a serial, as a cold chunk's (a data write's nonce is
+  `data_nonce.tla`'s). `Write` records a write under a reservation; `Unreserve` (a
   reservation going back free at once, not PENDING) is guarded by
   `UnreserveChecksWritten`. `allocator_unreserve_after_write_buggy.cfg`
   drops the guard, and TLC finds the reuse.
@@ -990,6 +992,25 @@ violated.
 Spec-to-code: `src/alloc/alloc.c::stm_alloc_set_device_id` +
 `stm_alloc_reserve` stamping device_id into paddr's top 16 bits.
 
+### `data_nonce.tla` — a serial for each data write
+
+- `NonceOnce` — no nonce is sealed under twice, though a refused write's
+  block is free again at once, in the same generation.
+- `Opens`, `OpensAfterCrash` — a record's block holds what was sealed under
+  that record's nonce, for the live records and for those of the last commit.
+
+Four mutants: no serial (what a refused write leaves is sealed over under the
+same nonce), a mount that claims no generation of its own (it writes in the one
+that the writes before the crash had, and counts from one again), a refused cold
+chunk that is free at once (its serial is always zero), and a block that a record
+named and that is free at once (a crash brings back a record whose block holds
+something else).
+
+Spec-to-code: `src/sync/sync.c::sync_write_encrypt_store_piece` (Seal),
+`sync_write_reserve_rollback` (Refused; a chunk's is
+`cas_chunk_encrypt_and_write_locked`'s caller), `sync_write_index_commit_locked`
+(Indexed), `src/extent/extent.c::build_nonce`.
+
 ### `device_lifecycle.tla` — roster state machine
 
 - `RosterMonotonic` — `device_count` grows; REMOVED slots persist.
@@ -1700,8 +1721,9 @@ Models the LOGICAL extent layer that connects datasets (the
 namespace P6 built) to actual stored bytes. Entry chunk for
 Phase 7. Sibling specs:
 
-- `allocator.tla` — paddr nonce-uniqueness via `NoReuseInSameGen`
-  (extent.tla treats paddrs as fresh from the allocator).
+- `allocator.tla` — `NoReuseInSameGen` (extent.tla treats paddrs as
+  fresh from the allocator).
+- `data_nonce.tla` — the nonce of a data write.
 - `dead_tree.tla` — extent.tla's Overwrite is the C-impl trigger
   for dead_tree.tla's `Drop` on each dropped extent's paddr.
 - `metadata_nonce.tla` — multi-device paddr stamping.
@@ -1721,10 +1743,8 @@ Actions:
   the boundary (`off < new_size < off + len`), it is REPLACED
   by a shrunk extent at the same off, `len = new_size - off`,
   encrypted under a FRESH replica set (`new_replicas \cap
-  used_paddrs = {}`), `gen = current_txg`. Re-encrypting under
-  fresh paddrs prevents `(paddr, gen)` reuse: the original full
-  ciphertext and the new shrunk-prefix's plaintext would
-  otherwise share a nonce. The C impl realizes this via
+  used_paddrs = {}`), `gen = current_txg`. The C impl seals the
+  prefix under a serial of its own and realizes this via
   `stm_sync_truncate` (read+decrypt+re-encrypt+drop-route).
 - `DeleteFile(ds, ino)` — drop all extents for (ds, ino).
 - `Reflink(src, dst_ds, dst_ino, dst_off)` — **P7-16**: insert a

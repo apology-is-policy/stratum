@@ -893,13 +893,13 @@ static stm_status ex_global_walk_locked(stm_extent_index *idx,
 #ifdef STRATUM_BUILD_TESTING_HOOKS
 /* The write-time freshness and cohabit oracle: TESTING builds only.
  *
- * A production write trusts the allocator for both. The AEAD nonce of
- * a HOT extent is (paddrs[0], gen) under its dataset's DEK, and it is
- * the allocator that keeps it unique: stm_alloc_reserve hands out only
- * a gap (no entry: a block with refcount >= 1, or PENDING at 0, is
- * never handed out -- allocator.tla NoDoubleAlloc), and a freed block
- * stays PENDING until a commit past its free gen, so it comes back only
- * at a later gen (NoReuseInSameGen; NonceNeverReused). Every live
+ * A production write trusts the allocator for both: stm_alloc_reserve
+ * hands out only a gap (no entry: a block with refcount >= 1, or PENDING
+ * at 0, is never handed out -- allocator.tla NoDoubleAlloc), and a freed
+ * block stays PENDING until a commit past its free gen, so what a record
+ * named comes back only at a later gen (NoReuseInSameGen). The AEAD nonce
+ * of a HOT extent has its write's serial besides, and needs neither
+ * (data_nonce.tla). Every live
  * reference holds a count -- the write's reservation, a reflink's
  * stm_alloc_ref -- or is a clone's record of a block older than its
  * origin snapshot, whose count the origin's lineage holds while the
@@ -1412,6 +1412,7 @@ stm_status stm_extent_overwrite_pieces(stm_extent_index *idx,
             .kind       = STM_EXTENT_KIND_HOT,
             .n_replicas = (uint8_t)pc->n_paddrs,
             .gen = write_gen,
+            .serial = pc->serial,
             .key_id = key_id,
             .origin_dataset_id = dataset_id,
             .origin_ino        = ino,
@@ -1929,7 +1930,7 @@ stm_status stm_extent_reflink(stm_extent_index *idx,
                                 uint64_t dst_dataset_id, uint64_t dst_ino,
                                 uint64_t dst_off, uint64_t len,
                                 const uint64_t *paddrs, size_t n_paddrs,
-                                uint64_t gen, uint64_t key_id,
+                                uint64_t gen, uint64_t serial, uint64_t key_id,
                                 uint64_t origin_dataset_id,
                                 uint64_t origin_ino,
                                 uint64_t origin_off,
@@ -1989,6 +1990,7 @@ stm_status stm_extent_reflink(stm_extent_index *idx,
         .kind       = STM_EXTENT_KIND_HOT,
         .n_replicas = (uint8_t)n_paddrs,
         .gen = gen,
+        .serial = serial,
         .key_id = key_id,
         .origin_dataset_id = origin_dataset_id,
         .origin_ino        = origin_ino,
@@ -2458,7 +2460,7 @@ bool stm_extent_same_record(const stm_extent_record *a,
     if (a->dataset_id != b->dataset_id || a->ino != b->ino ||
         a->off != b->off || a->len != b->len || a->kind != b->kind ||
         a->n_replicas != b->n_replicas || a->gen != b->gen ||
-        a->key_id != b->key_id ||
+        a->serial != b->serial || a->key_id != b->key_id ||
         a->origin_dataset_id != b->origin_dataset_id ||
         a->origin_ino != b->origin_ino || a->origin_off != b->origin_off ||
         a->link_gen != b->link_gen)
@@ -2475,7 +2477,8 @@ stm_status stm_extent_promote_swap_to_hot(stm_extent_index *idx,
                                             const stm_extent_record *expect,
                                             const uint64_t *new_paddrs,
                                             uint8_t n_replicas,
-                                            uint64_t gen, uint64_t key_id,
+                                            uint64_t gen, uint64_t serial,
+                                            uint64_t key_id,
                                             uint64_t origin_dataset_id,
                                             uint64_t origin_ino,
                                             uint64_t origin_off,
@@ -2536,6 +2539,7 @@ stm_status stm_extent_promote_swap_to_hot(stm_extent_index *idx,
         .kind       = STM_EXTENT_KIND_HOT,
         .n_replicas = n_replicas,
         .gen        = gen,
+        .serial     = serial,
         .key_id     = key_id,
         .origin_dataset_id = origin_dataset_id,
         .origin_ino        = origin_ino,
@@ -2633,6 +2637,7 @@ stm_status stm_extent_promote_swap_to_hot_pieces(stm_extent_index *idx,
             .kind       = STM_EXTENT_KIND_HOT,
             .n_replicas = n_replicas,
             .gen        = gen,
+            .serial     = pieces[p].serial,
             .key_id     = key_id,
             .origin_dataset_id = origin_dataset_id,
             .origin_ino        = origin_ino,
@@ -3422,7 +3427,7 @@ stm_status stm_extent_count_for_ino(const stm_extent_index *idx,
  *
  *   HOT (kind=0x01) — bytes 1..95:
  *     1    1   n_replicas       (u8; 1..STM_EXTENT_MAX_REPLICAS=4)
- *     2    6   reserved         (zero)
+ *     2    6   serial           (le48) — the write's, for the nonce
  *     8   32   paddrs[4]        (le64 each; valid 0..n_replicas-1, zero rest)
  *    40    8   write_gen        (le64) — AEAD gen for nonce construction
  *    48    4   dlen             (le32; logical byte length)
@@ -3513,13 +3518,16 @@ static stm_status ex_encode_value(const stm_extent_record *r,
         }
         out[0] = (uint8_t)STM_EXTENT_KIND_HOT;
         out[1] = r->n_replicas;
+        if (r->serial > STM_EXTENT_SERIAL_MAX) return STM_ECORRUPT;
+        le64 serial = stm_store_le64(r->serial);
+        memcpy(out + 2, serial.v, 6);
         for (uint8_t i = 0; i < r->n_replicas; i++) {
             if (r->paddrs[i] == 0) return STM_ECORRUPT;
             le64 p = stm_store_le64(r->paddrs[i]);
             memcpy(out + 8 + (size_t)i * 8, p.v, 8);
         }
     } else if (r->kind == STM_EXTENT_KIND_COLD) {
-        if (r->n_replicas != 0u) return STM_ECORRUPT;
+        if (r->n_replicas != 0u || r->serial != 0u) return STM_ECORRUPT;
         out[0] = (uint8_t)STM_EXTENT_KIND_COLD;
         bool any_nonzero = false;
         for (size_t i = 0; i < STM_EXTENT_HASH_LEN; i++) {
@@ -3571,12 +3579,13 @@ static stm_status ex_decode_value(const void *in, size_t in_len,
     uint8_t n_replicas = 0;
     uint64_t paddrs[STM_EXTENT_MAX_REPLICAS] = {0};
     uint8_t  content_hash[STM_EXTENT_HASH_LEN] = {0};
+    le64     serial_le = stm_store_le64(0u);
 
     if (kind_byte == (uint8_t)STM_EXTENT_KIND_HOT) {
         n_replicas = b[1];
         if (n_replicas < 1 || n_replicas > STM_EXTENT_MAX_REPLICAS)
             return STM_ECORRUPT;
-        for (size_t i = 2; i < 8; i++) if (b[i] != 0) return STM_ECORRUPT;
+        memcpy(serial_le.v, b + 2, 6);
 
         for (uint8_t i = 0; i < STM_EXTENT_MAX_REPLICAS; i++) {
             le64 p_le;
@@ -3659,6 +3668,7 @@ static stm_status ex_decode_value(const void *in, size_t in_len,
     }
     memcpy(out_rec->content_hash, content_hash, STM_EXTENT_HASH_LEN);
     out_rec->gen        = stm_load_le64(write_gen_le);
+    out_rec->serial     = stm_load_le64(serial_le);
     out_rec->key_id     = stm_load_le64(key_id_le);
     out_rec->origin_dataset_id = origin_ds_v;
     out_rec->origin_ino        = origin_ino_v;
@@ -3731,6 +3741,7 @@ static stm_status ex_validate_cross_records(const ex_validate_ctx *m) {
                 if (!found) return STM_ECORRUPT;
             }
             if (a->gen        != b->gen)        return STM_ECORRUPT;
+            if (a->serial     != b->serial)     return STM_ECORRUPT;
             if (a->key_id     != b->key_id)     return STM_ECORRUPT;
             if (a->origin_dataset_id != b->origin_dataset_id) return STM_ECORRUPT;
             if (a->origin_ino        != b->origin_ino)        return STM_ECORRUPT;

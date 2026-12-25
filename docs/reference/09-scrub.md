@@ -499,7 +499,7 @@ All green on default + ASan + TSan.
       hit, `stm_pool_device_bdev` + `stm_bdev_read` of the
       ciphertext+tag at the extent's paddr+rec.len+tag_len; (c)
       `stm_extent_decrypt` with the same nonce/AD as the write path
-      (paddr ‖ gen ‖ pool_uuid; AD pool_uuid ‖ ds ‖ ino ‖ off ‖
+      (paddr ‖ gen ‖ serial ‖ pool_uuid; AD pool_uuid ‖ ds ‖ ino ‖ off ‖
       content_kind=0); (d) return `OK` on success, `UNREPAIRABLE`
       on AEAD-tag failure or bdev I/O error. Mid-extent paddrs +
       non-extent allocated blocks (metadata, bootstrap) return

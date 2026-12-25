@@ -454,7 +454,7 @@ static void sealed_in(stm_sync *s, uint64_t ino, bool cold, stm_aead_mode want,
             .dataset_id = x.origin_dataset_id, .ino = x.origin_ino, .offset = x.origin_off,
         };
         STM_ASSERT_OK(stm_sync_get_dek(s, x.origin_dataset_id, x.key_id, dek));
-        STM_ASSERT_OK(stm_extent_decrypt(want, dek, paddr, x.gen, &ad, sealed, whole,
+        STM_ASSERT_OK(stm_extent_decrypt(want, dek, paddr, x.gen, x.serial, &ad, sealed, whole,
                                          open, (size_t)x.len, &n));
     }
     STM_ASSERT_EQ(n, (size_t)x.len);

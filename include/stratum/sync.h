@@ -820,32 +820,20 @@ STM_MUST_USE
 stm_status stm_sync_dirty_reserve(stm_sync *s, uint64_t nblocks);
 void stm_sync_dirty_release(stm_sync *s, uint64_t nblocks);
 uint64_t stm_sync_dirty_reserved(stm_sync *s);
-/* Whether each allocator's free blocks hold the whole reservation and `more`
- * (stm_alloc_dirty_fits). */
-STM_MUST_USE
-bool stm_sync_dirty_fits(stm_sync *s, uint64_t more);
-/* `spare`: a place whose loss would leave less than the reservation and that many blocks
- * free is tried first, by a write as long as its own; and so is each place once one was
- * lost since the last commit, by short ones. */
-void stm_sync_drain_begin(stm_sync *s, uint64_t spare);
+void stm_sync_drain_begin(stm_sync *s);
 void stm_sync_drain_end(stm_sync *s);
 /* After a drain that failed: have the next one look for its place behind the one
- * that refused this one's trial, until the next commit (stm_alloc_drain_pass).
+ * where a device refused this one's write, until the next commit (stm_alloc_drain_pass).
  * STM_ENOENT: no place did. STM_ENOSPC: the next place is not cut out of a gap unless
  * the caller admits one more free run in this epoch and calls stm_sync_drain_cut. */
 STM_MUST_USE
 stm_status stm_sync_drain_pass(stm_sync *s);
 void stm_sync_drain_cut(stm_sync *s);
-/* The ranges of the last drain that are free again only after a commit: a write to
- * them was tried and failed, or other writers fenced them. Each is an entry of its
- * allocator's tree until then. */
+/* The ranges of the last drain that are free again only after a commit, though no
+ * record names them: other writers fenced them. Each is an entry of its allocator's
+ * tree until then. */
 STM_MUST_USE
 uint64_t stm_sync_drain_spent(const stm_sync *s);
-/* Whether a device refused the last drain's write itself, past its trial or without
- * one. */
-STM_MUST_USE
-bool stm_sync_drain_lost(const stm_sync *s);
-
 /* Wedge the handle: every later mutating call, stm_sync_commit among
  * them, answers STM_EWEDGED. One-way. Takes s->lock, so a commit either
  * finished before the wedge or refuses after it. stm_fs wedges its sync
@@ -2176,11 +2164,9 @@ stm_status stm_sync_read_extent_at_snap(stm_sync *s, uint64_t dataset_id,
  * (`off < new_size < off+len`), or `size` falls in an extent's last block, it is
  * SHRUNK to `[off, new_size)` by reading + decrypting its full
  * plaintext, slicing to the kept prefix, and re-encrypting the
- * prefix under a FRESH (paddr_0, current_gen) AEAD nonce — the
- * original extent's replica paddrs flow through dead-list / free
- * per the COW path. Re-encrypting under fresh paddrs prevents
- * `(paddr, gen)` reuse: the original extent's full ciphertext and
- * the new shrunk-prefix's plaintext would otherwise share a nonce.
+ * prefix under a FRESH AEAD nonce, at fresh paddrs and with a serial
+ * of its own — the original extent's replica paddrs flow through
+ * dead-list / free per the COW path.
  * Spec: `extent.tla::Truncate`.
  *
  * MVP constraints:

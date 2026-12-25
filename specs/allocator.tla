@@ -21,12 +21,14 @@
 \*   - NoDoubleAlloc: no range is ALLOCATED from two independent Allocate
 \*     events without an intervening reclamation cycle.
 \*   - DurableGenMonotonic: the durable commit counter never regresses.
-\*   - NonceNeverReused: no range is written twice at one generation. A
-\*     block's AEAD nonce is its address and the generation that wrote
-\*     it, so a second write there would seal other bytes under the same
-\*     nonce. Unreserve hands a range back FREE at once, bypassing
-\*     PENDING; it is sound only for a range nothing was written to,
-\*     which UnreserveChecksWritten guards (the buggy cfg drops it).
+\*   - NonceNeverReused: no range is written twice at one generation. The
+\*     writes here are a cold chunk's, whose AEAD nonce is its address and
+\*     the generation that wrote it, so a second write there would seal
+\*     other bytes under the same nonce. Unreserve hands a range back FREE
+\*     at once, bypassing PENDING; it is sound only for a range nothing was
+\*     written to, which UnreserveChecksWritten guards (the buggy cfg drops
+\*     it). A data write has a serial besides, and its range may go back
+\*     FREE though it was written: data_nonce.tla.
 \*   - SendBlocksKept: a send that copied records outside the sync lock
 \*     (stm_send_init) reads blocks no write can have taken: none it
 \*     collected goes FREE before it ends. A barrier raised before the

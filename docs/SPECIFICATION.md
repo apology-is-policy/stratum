@@ -444,7 +444,7 @@ over ciphertext in a filesystem with no plaintext metadata trees, rather than th
 makes the pool. The uberblock names it, a mount refuses a name it does not know, and `/ctl`'s `state` shows it. A dataset cannot have another. The
 XChaCha20-SIV construction is this project's own and no published standard; it has had no outside review.
 
-**The nonce** is `paddr || gen || pool_uuid`, derived rather than stored. Per-extent associated data binds the pool, origin dataset,
+**The nonce** is `paddr || gen || pool_uuid`; a data write's has a serial besides, which counts the writes of one mount and which the extent's record keeps. Per-extent associated data binds the pool, origin dataset,
 inode and offset. So ciphertext cannot be moved to another address, generation, file, dataset or pool. Node associated data binds the
 pool and device only.
 
@@ -499,7 +499,7 @@ or move ciphertext or a wrapped key elsewhere.
 2. **Reinstate a retired key.** Key state is plaintext and outside the wrap's associated data, so new writes can be made to use an old DEK.
 3. **Forge a whole pool, given the public wrap key.** The wrap is unauthenticated public-key encryption. Disk authenticity therefore depends on
    keeping that public key secret.
-4. **Force nonce reuse.** Fork one image, by rollback or a plain file copy, and let both histories write: `(paddr, gen)` can repeat with different
+4. **Force nonce reuse.** Fork one image, by rollback or a plain file copy, and let both histories write: `(paddr, gen, serial)` can repeat with different
    plaintext under the same key. AEGIS is not misuse-resistant; XChaCha20-SIV is. For this reason, **do not copy a Stratum volume, write to both copies and keep using
    both.** The pool metadata key cannot be rotated.
 5. **Rewrite anything keyless,** the uberblocks and the key schema, and deny service by corruption.
@@ -661,7 +661,7 @@ Stratum is the opposite trade to VeraCrypt: it does not hide that it exists, but
 
 **TLA+.** 43 specifications with 191 configurations, of which 135 are deliberately broken and must fail. Coverage includes commit and quorum, allocator and deferred free, nonce uniqueness,
 Merkle links, COW commit, delta chains and epochs, the namespace layer, compound operations, dead lists, clones, CAS, and the key schema. CI runs 12 of these configurations. The rest are run by
-hand. Two cautions. `sync.tla`'s `NonceUnique` cannot fail as written, so nonce uniqueness rests on `allocator.tla` and `metadata_nonce.tla`. And `merkle.tla` assumes the attacker does not touch the
+hand. Two cautions. `sync.tla`'s `NonceUnique` cannot fail as written, so nonce uniqueness rests on `allocator.tla`, `metadata_nonce.tla` and, for data, `data_nonce.tla`. And `merkle.tla` assumes the attacker does not touch the
 uberblock.
 
 **Audits.** Adversarial review rounds numbered R0 to R177, the first 15 on an earlier prototype, then per-chunk rounds; 145 commits close an audit. A count of rounds is evidence of process, not a

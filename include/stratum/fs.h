@@ -2272,9 +2272,9 @@ stm_status stm_fs_unmark_snapshot_compromised(stm_fs *fs, uint64_t dataset_id,
  * before taking the DEK out of RAM, returning the dataset to LOCKED. A
  * drain failure keeps the key and propagates the error. Another dataset's
  * buffered writes play no part, except that a drain refused for space
- * (STM_ENOSPC) reclaims by draining every dataset once before its retry,
- * and a failure there wedges the fs. This operation is not a commit
- * barrier.
+ * (STM_ENOSPC) reclaims by draining every dataset once before its retry:
+ * where that fails, its error is the answer. This operation is not a
+ * commit barrier.
  * The /ctl/ install-dek / evict-dek verbs (src/ctl/synfs.c) are the
  * production drivers.
  *

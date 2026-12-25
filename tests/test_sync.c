@@ -37,6 +37,7 @@
 #include <stratum/super.h>
 #include <stratum/tree_image.h>
 #include <stratum/sync.h>
+#include <stratum/sync_testing.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -2764,6 +2765,123 @@ STM_TEST(sync_a_truncate_inside_a_cold_record_takes_one_reference) {
     STM_ASSERT_OK(stm_sync_read_extent(s, 1u, 8u, 0u, got, r.len, &n));
     STM_ASSERT_EQ(n, (size_t)r.len);
     STM_ASSERT_MEM_EQ(got, buf, r.len);
+    teardown(a, s, pool);
+    stm_bdev_close(d);
+    unlink(g_tmp_path);
+}
+
+/* Where the last write of data went: no whole number of blocks, for its tag. */
+static void serial_saw(void *ctx, bool is_write, uint64_t offset, size_t len)
+{
+    if (is_write && len % STM_UB_SIZE != 0u) *(uint64_t *)ctx = offset;
+}
+
+/* The same bytes of the same file, sealed at one address three times: the index refused
+ * the first, whose blocks are free at once, and no commit followed the second before a
+ * mount, which counts its serials from one again. No two have a nonce in common, or they
+ * would be one ciphertext. */
+STM_TEST(sync_a_place_written_again_is_sealed_under_another_nonce) {
+    enum { LEN = 8192, REFUSED = 0, LANDED, MOUNTED, HOW };
+    static uint8_t raw[HOW][LEN], got[LEN];
+    uint8_t buf[LEN];
+    uint64_t at[HOW] = { 0 }, serial[HOW] = { 0 };
+    memset(buf, 0x6d, sizeof buf);
+    make_tmp("serial_again");
+    stm_bdev *d = open_fresh_device();
+    stm_alloc *a = NULL; stm_sync *s = NULL; stm_pool *pool = NULL;
+    make_fresh_pool(d, &a, &s, &pool);
+    STM_ASSERT_OK(stm_sync_commit(s));
+    for (int how = 0; how < HOW; how++) {
+        if (how == MOUNTED) {
+            teardown(a, s, pool);
+            stm_bdev_close(d);
+            d = open_fresh_device();
+            STM_ASSERT_OK(stm_alloc_open_blank(d, &a));
+            pool = make_test_pool(d);
+            STM_ASSERT_OK(stm_sync_open(pool, a, make_wk(), NULL, NULL, &s));
+        }
+        const stm_bdev_io_observer ob = { serial_saw, &at[how] };
+        const uint64_t gen = stm_sync_current_gen(s);
+        stm_bdev_set_io_observer_for_test(d, &ob);
+        if (how == REFUSED)
+            stm_extent_fail_next_put_for_test(stm_sync_extent_index(s), 1u, STM_ENOMEM);
+        STM_ASSERT_EQ(stm_sync_write_extent(s, 1u, 9u, 0u, buf, LEN),
+                      how == REFUSED ? STM_ENOMEM : STM_OK);
+        stm_bdev_set_io_observer_for_test(d, NULL);
+        STM_ASSERT_EQ(stm_sync_current_gen(s), gen);
+        STM_ASSERT_TRUE(at[how] != 0u);
+        STM_ASSERT_EQ(at[how], at[0]);
+        STM_ASSERT_OK(stm_bdev_read(d, at[how], raw[how], LEN));
+        for (int was = 0; was < how; was++)
+            STM_ASSERT_TRUE(memcmp(raw[was], raw[how], LEN) != 0);
+        if (how == REFUSED) continue;
+        stm_extent_record r = {0};
+        size_t n = 0;
+        STM_ASSERT_OK(stm_extent_lookup_at(stm_sync_extent_index(s), 1u, 9u, 0u, &r));
+        serial[how] = r.serial;
+        stm_sync_dcache_drain_for_test(s);
+        STM_ASSERT_OK(stm_sync_read_extent(s, 1u, 9u, 0u, got, LEN, &n));
+        STM_ASSERT_EQ(n, (size_t)LEN);
+        STM_ASSERT_MEM_EQ(got, buf, LEN);
+    }
+    STM_ASSERT_EQ(serial[LANDED], 2u);
+    STM_ASSERT_EQ(serial[MOUNTED], 1u);
+    teardown(a, s, pool);
+    stm_bdev_close(d);
+    unlink(g_tmp_path);
+}
+
+/* A cold chunk has no serial: what the device refused of one is not sealed over before a
+ * commit, or the two would share a nonce. */
+STM_TEST(sync_a_chunk_refused_waits_for_a_commit) {
+    enum { LEN = 65536 };
+    static uint8_t buf[LEN], got[LEN];
+    for (size_t i = 0; i < LEN; i++) buf[i] = (uint8_t)(i * 17u + i / 239u);
+    make_tmp("chunk_again");
+    stm_bdev *d = open_fresh_device();
+    stm_alloc *a = NULL; stm_sync *s = NULL; stm_pool *pool = NULL;
+    make_fresh_pool(d, &a, &s, &pool);
+    STM_ASSERT_OK(stm_sync_write_extent(s, 1u, 7u, 0u, buf, LEN));
+    STM_ASSERT_OK(stm_sync_commit(s));
+    uint64_t at[2] = { 0 };
+    for (unsigned i = 0; i < 2u; i++) {
+        const stm_bdev_io_observer ob = { serial_saw, &at[i] };
+        stm_bdev_set_io_observer_for_test(d, &ob);
+        stm_bdev_inject_fail_after(d, i == 0u);
+        STM_ASSERT_EQ(stm_sync_migrate_to_cold(s, 1u, 7u), i == 0u ? STM_EIO : STM_OK);
+        stm_bdev_set_io_observer_for_test(d, NULL);
+    }
+    STM_ASSERT_TRUE(at[0] != 0u && at[1] != 0u && at[0] != at[1]);
+    size_t n = 0;
+    STM_ASSERT_OK(stm_sync_read_extent(s, 1u, 7u, 0u, got, 4096u, &n));
+    STM_ASSERT_MEM_EQ(got, buf, 4096u);
+    teardown(a, s, pool);
+    stm_bdev_close(d);
+    unlink(g_tmp_path);
+}
+
+/* A record has room for so many serials and no more: the write past the last is refused,
+ * and takes nothing. */
+STM_TEST(sync_a_write_past_the_last_serial_is_refused) {
+    static uint8_t buf[4096], got[4096];
+    memset(buf, 0x6e, sizeof buf);
+    make_tmp("serial_end");
+    stm_bdev *d = open_fresh_device();
+    stm_alloc *a = NULL; stm_sync *s = NULL; stm_pool *pool = NULL;
+    make_fresh_pool(d, &a, &s, &pool);
+    stm_sync_set_write_serial_for_test(s, STM_EXTENT_SERIAL_MAX - 1u);
+    STM_ASSERT_OK(stm_sync_write_extent(s, 1u, 9u, 0u, buf, sizeof buf));
+    const uint64_t avail = stm_alloc_avail_blocks(a);
+    STM_ASSERT_ERR(stm_sync_write_extent(s, 1u, 9u, 4096u, buf, sizeof buf), STM_EOVERFLOW);
+    STM_ASSERT_EQ(stm_alloc_avail_blocks(a), avail);
+    STM_ASSERT_OK(stm_sync_commit(s));
+    stm_extent_record r = {0};
+    size_t n = 0;
+    STM_ASSERT_OK(stm_extent_lookup_at(stm_sync_extent_index(s), 1u, 9u, 0u, &r));
+    STM_ASSERT_EQ(r.serial, STM_EXTENT_SERIAL_MAX);
+    stm_sync_dcache_drain_for_test(s);
+    STM_ASSERT_OK(stm_sync_read_extent(s, 1u, 9u, 0u, got, sizeof got, &n));
+    STM_ASSERT_MEM_EQ(got, buf, sizeof got);
     teardown(a, s, pool);
     stm_bdev_close(d);
     unlink(g_tmp_path);

@@ -3612,16 +3612,15 @@ STM_TEST(sync_multi_a_mirrors_drain_starts_at_the_front_again) {
     memset(buf, 0x4d, sizeof buf);
     const uint64_t lo = stm_paddr_offset(gap);
     for (unsigned i = 0; i < 3u; i++) {
-        /* Lost where it is written first, then refused in a trial. */
         stm_bdev_inject_write_range(bds[1], lo * 4096u,
                                     i < 2u ? (lo + 2u * (uint64_t)RUN) * 4096u : 0);
-        stm_sync_drain_begin(s, 0u);
+        stm_sync_drain_begin(s);
         const stm_status ws = stm_sync_write_extent(s, 1, 9u, 0, buf, sizeof buf);
         stm_sync_drain_end(s);
         STM_ASSERT_EQ(ws, i < 2u ? STM_EIO : STM_OK);
-        STM_ASSERT_EQ(stm_sync_drain_spent(s), i == 0u);
-        STM_ASSERT_EQ(stm_sync_drain_pass(s), i == 1u ? STM_ENOSPC : STM_ENOENT);
-        if (i == 1u) stm_sync_drain_cut(s);
+        STM_ASSERT_EQ(stm_sync_drain_spent(s), 0u);
+        STM_ASSERT_EQ(stm_sync_drain_pass(s), i == 0u ? STM_ENOSPC : i == 1u ? STM_OK : STM_ENOENT);
+        if (i == 0u) stm_sync_drain_cut(s);
     }
     size_t got = 0;
     STM_ASSERT_OK(stm_sync_read_extent(s, 1, 9u, 0, back, sizeof back, &got));
@@ -3630,9 +3629,8 @@ STM_TEST(sync_multi_a_mirrors_drain_starts_at_the_front_again) {
     teardown_mirror_pool(bds, as, pool, s);
 }
 
-/* A run lost in pieces leaves an entry for each that a write was tried of, whatever
- * number of replicas it has; the pieces behind it are free again. */
-STM_TEST(sync_multi_a_drain_counts_the_pieces_it_lost) {
+/* The pieces of a run that a device refused are free again, those that landed too. */
+STM_TEST(sync_multi_a_drain_gives_back_every_piece_of_a_run_refused) {
     enum { GAP = 6 };
     static uint8_t buf[65536];
     stm_bdev *bds[NDEV] = {0};
@@ -3646,18 +3644,66 @@ STM_TEST(sync_multi_a_drain_counts_the_pieces_it_lost) {
     }
     STM_ASSERT_OK(stm_sync_commit(s));
     STM_ASSERT_OK(stm_sync_commit(s));
+    const uint64_t free0 = stm_alloc_data_free_blocks(as[0]),
+                   free1 = stm_alloc_data_free_blocks(as[1]);
     for (unsigned nth = 1; nth < 4u; nth++) {
-        const uint64_t before = stm_sync_pending_free_blocks(s);
         stm_bdev_inject_fail_after(bds[1], nth);
-        stm_sync_drain_begin(s, 0u);
+        stm_sync_drain_begin(s);
         STM_ASSERT_ERR(stm_sync_write_extent(s, 1, 9u, 0, buf, sizeof buf), STM_EIO);
         stm_sync_drain_end(s);
-        STM_ASSERT_EQ(stm_sync_drain_spent(s), (uint64_t)nth);
-        STM_ASSERT_EQ(stm_sync_pending_free_blocks(s) - before,
-                      2u * nth * (uint64_t)GAP);
-        STM_ASSERT_OK(stm_sync_commit(s));
+        STM_ASSERT_EQ(stm_sync_drain_spent(s), 0u);
+        STM_ASSERT_EQ(stm_sync_pending_free_blocks(s), 0u);
+        STM_ASSERT_EQ(stm_alloc_data_free_blocks(as[0]), free0);
+        STM_ASSERT_EQ(stm_alloc_data_free_blocks(as[1]), free1);
     }
     teardown_mirror_pool(bds, as, pool, s);
+}
+
+typedef struct { stm_alloc *a; unsigned at; } mm_fence;
+
+/* Takes the first free blocks, which lie behind all that is reserved. */
+static void mm_fence_in(void *ctx, bool is_write, uint64_t offset, size_t len)
+{
+    mm_fence *w = ctx;
+    uint64_t got = 0;
+    (void)offset;
+    (void)len;
+    if (is_write && w->at++ == 0u) STM_ASSERT_OK(stm_alloc_reserve(w->a, 2u, 0, &got));
+}
+
+/* What peers have fenced in meanwhile waits for a commit, and each piece leaves an entry,
+ * whatever number of its replicas waits: one of the two, both, or in pieces as long as the
+ * other device's gaps, which are free again whole. */
+STM_TEST(sync_multi_a_drain_counts_the_pieces_that_peers_fenced_in) {
+    enum { ONE, BOTH, PIECES, HOW, GAP = 6, RUN = 65536 / 4096 + 1 };
+    static uint8_t buf[65536];
+    for (int how = 0; how < HOW; how++) {
+        stm_bdev *bds[NDEV] = {0};
+        stm_alloc *as[NDEV] = {0};
+        stm_pool *pool = NULL; stm_sync *s = NULL;
+        setup_mirror_pool(2, "mirror_fenced", bds, as, &pool, &s);
+        uint64_t at[2] = { 0 };
+        for (unsigned i = 0; how == PIECES &&
+                             stm_alloc_reserve(as[1], GAP, 0, &at[i & 1u]) == STM_OK; i++)
+            if ((i & 1u) != 0u) STM_ASSERT_OK(stm_alloc_free(as[1], at[1], 1));
+        for (unsigned i = 0; i < 3u; i++) STM_ASSERT_OK(stm_sync_commit(s));
+        STM_ASSERT_EQ(stm_sync_pending_free_blocks(s), 0u);
+        mm_fence w[2] = { { .a = as[0] }, { .a = as[1], .at = how != BOTH } };
+        const stm_bdev_io_observer ob[2] = { { mm_fence_in, &w[0] }, { mm_fence_in, &w[1] } };
+        for (unsigned d = 0; d < 2u; d++) stm_bdev_set_io_observer_for_test(bds[d], &ob[d]);
+        stm_bdev_inject_fail_after(bds[1], 1);
+        stm_sync_drain_begin(s);
+        STM_ASSERT_ERR(stm_sync_write_extent(s, 1, 9u, 65536u, buf, sizeof buf), STM_EIO);
+        stm_sync_drain_end(s);
+        for (unsigned d = 0; d < 2u; d++) stm_bdev_set_io_observer_for_test(bds[d], NULL);
+        /* A gap holds five blocks of data: three gaps and a piece of one. */
+        STM_ASSERT_EQ(stm_sync_drain_spent(s), how == PIECES ? 4u : 1u);
+        STM_ASSERT_EQ(stm_sync_pending_free_blocks(s),
+                      how == PIECES ? 3u * (uint64_t)GAP + 2u
+                                    : (how == BOTH ? 2u : 1u) * (uint64_t)RUN);
+        STM_ASSERT_OK(stm_sync_commit(s));
+        teardown_mirror_pool(bds, as, pool, s);
+    }
 }
 
 /* A send's hold (stm_sync_send_hold_*): a record is held if one of its

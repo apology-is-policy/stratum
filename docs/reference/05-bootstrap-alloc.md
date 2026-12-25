@@ -563,13 +563,14 @@ Operations:
   forms): the first free run of at least 2 blocks, taking up to `max`
   of it and absorbing a remainder of 1 block; `*got` says how many.
 - **Unreserve** (`stm_alloc_unreserve`, `stm_alloc_unreserve_for_drain`):
-  a reservation nothing was written to goes back free at once, not
-  PENDING. Nothing was encrypted under its (paddr, write_gen) nonce, so
-  reusing the paddr in the same generation reuses no nonce. It needs
+  a reservation that no record names goes back free at once, not
+  PENDING: one nothing was written to, or a data write's, whose nonce has
+  a serial of its own (`01-crypto.md`, `data_nonce.tla`). It needs
   refcount 1, deletes the entry and gives back what the drain had in
-  flight. A reservation that was written to is freed with
-  `stm_alloc_free` and stays PENDING until a later commit
-  (`allocator.tla`: `Unreserve`, guarded by `UnreserveChecksWritten`).
+  flight. A cold chunk's that was written to is freed with
+  `stm_alloc_free` and stays PENDING until a later commit, for its nonce
+  is (paddr, write_gen) alone (`allocator.tla`: `Unreserve`, guarded by
+  `UnreserveChecksWritten`).
 - **Pass by** (`stm_alloc_drain_pass`): from now until the next flush the
   drain's places are looked for from a mark on, behind a place that took
   no write. The first such place puts the mark right behind it; each
@@ -676,7 +677,7 @@ quorum.tla across retries.
 | Suite | Count | Coverage |
 |---|---|---|
 | `test_bootstrap` | 49 | Bootstrap-pool format (v2), open-roundtrip, node- and 8-node-unit reserve/free/commit, bitmap ping-pong, torn-write recovery (incl. a flip in the last block of the 14-block region), capacity boundaries, the widened bitmap region carrying a >32768-node pool (high-index bit round-trip), and `STM_ENOTSUPPORTED` past `STM_BOOTSTRAP_MAX_NODES`; the mount-time reconcile frees unmarked nodes, keeps marked runs whole, and keeps a pending free's node allocated for the commit that releases it (control: not freed, the node is an orphan and swept); a free taken back leaves its range allocated, and no other; a mark takes back the free of what it marks. |
-| `test_alloc` | 73 | The geometry check against `stm_alloc_create` at each rule's edge (a refused create leaves the device's bytes alone); tree insertion order, gap-scan reserve, free-then-pending, commit-sweeps-pending, refcount transitions, double-free rejected, full-tree scan, stats, accel is_allocated consistency, device_id stamping, set_device_id-refused-after-reserve, first_allocated + first_allocated_from basic cases, corrupt-tree-entry -> STM_ECORRUPT, **first_allocated_from boundary cases** (R20 P3-2 close: NULL args; `min_start_block >= 2^48` -> STM_EINVAL; empty tree; inclusive lower bound at exact start_block; cursor past end-of-range -> next entry; cursor mid-range -> next entry by start_block; PENDING-skip; cursor below first entry returns leftmost). A load replaces the content, the list and the counters of the handle, forgets the whole runs it had reserved, and changes nothing when it fails, at an entry that cannot be right too. The tree on the disk: each kind of change alone in its commit, with every entry compared after it; a flush given up leaves the tree before. |
+| `test_alloc` | 72 | The geometry check against `stm_alloc_create` at each rule's edge (a refused create leaves the device's bytes alone); tree insertion order, gap-scan reserve, free-then-pending, commit-sweeps-pending, refcount transitions, double-free rejected, full-tree scan, stats, accel is_allocated consistency, device_id stamping, set_device_id-refused-after-reserve, first_allocated + first_allocated_from basic cases, corrupt-tree-entry -> STM_ECORRUPT, **first_allocated_from boundary cases** (R20 P3-2 close: NULL args; `min_start_block >= 2^48` -> STM_EINVAL; empty tree; inclusive lower bound at exact start_block; cursor past end-of-range -> next entry; cursor mid-range -> next entry by start_block; PENDING-skip; cursor below first entry returns leftmost). A load replaces the content, the list and the counters of the handle, forgets the whole runs it had reserved, and changes nothing when it fails, at an entry that cannot be right too. The tree on the disk: each kind of change alone in its commit, with every entry compared after it; a flush given up leaves the tree before. |
 | `test_alloc_roots` | 7 | Records in memory; for every pool size, what a commit wrote the next mount reads, and no commit takes more nodes than was reckoned; only a change is written, each field counting; a device that left is gone, but not before the commit lands; a tree of another checksum, generation or key is refused and the index keeps what it held; forged records. |
 | `test_sync_multi` (indirectly) | — | Exercises `stm_alloc_set_device_id`, multi-alloc attach, roots-object load, mirror reservation across devices. |
 
