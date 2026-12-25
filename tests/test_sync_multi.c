@@ -37,6 +37,8 @@
 #include <stratum/keyfile.h>
 #include <stratum/pool.h>
 #include <stratum/scrub.h>
+#include <stratum/snapshot.h>
+#include <stratum/snapshot_testing.h>
 #include <stratum/super.h>
 #include <stratum/sync.h>
 #include <stratum/sync_testing.h>
@@ -1353,6 +1355,35 @@ STM_TEST(sync_multi_mirror_write_read_roundtrip) {
     STM_ASSERT_EQ(memcmp(readback, payload, sizeof payload), 0);
 
     teardown_mirror_pool(bds, as, pool, s);
+}
+
+/* A mirrored record that only a snapshot names has an entry for each copy, and the price
+ * of a drop counts as many as there can be: one a device. */
+STM_TEST(sync_multi_a_drop_lists_an_entry_a_copy) {
+    static uint8_t b[4096];
+    for (uint8_t mn = 2; mn <= NDEV; mn++) {
+        stm_bdev  *bds[NDEV];
+        stm_alloc *as[NDEV];
+        stm_pool  *pool = NULL;
+        stm_sync  *s    = NULL;
+        setup_mirror_pool(mn, "mirror_drops", bds, as, &pool, &s);
+        stm_snapshot_index *idx = stm_sync_snapshot_index(s);
+        uint64_t snap = 0;
+        size_t n = 0;
+        memset(b, mn, sizeof b);
+        STM_ASSERT_OK(stm_sync_write_extent(s, 1u, 7u, 0u, b, sizeof b));
+        STM_ASSERT_OK(stm_sync_commit(s));
+        STM_ASSERT_OK(stm_snapshot_create(idx, 1u, "s", 0, 0, NULL,
+                                          stm_sync_current_gen(s), &snap));
+        STM_ASSERT_OK(stm_sync_write_extent(s, 1u, 7u, 0u, b, sizeof b));
+        STM_ASSERT_OK(stm_snapshot_dead_list_count(idx, snap, &n));
+        STM_ASSERT_EQ(n, (size_t)mn);
+        stm_sync_stores z;
+        STM_ASSERT_OK(stm_sync_meta_stores(s, &z));
+        STM_ASSERT_EQ(z.copies, (uint64_t)NDEV);
+        STM_ASSERT_OK(stm_sync_commit(s));
+        teardown_mirror_pool(bds, as, pool, s);
+    }
 }
 
 /* Mirror(3): exercise all three devices. */

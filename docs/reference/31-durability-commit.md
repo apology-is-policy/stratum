@@ -170,8 +170,12 @@ not count, for it came before the op's last asking. It ends: an op waits for the
 runs freed by its first round's generation that no hold keeps
 (`stm_sync_pending_freed_by`), not for what others free later, and the sweep, which
 goes on where it last stopped, comes to each within one lap; a round that sweeps
-nothing is the last. What deleted snapshots owe is due as well (§31.2.3): each round's
-commit takes a step of it, and what the step frees is swept by the next. A reserve
+nothing is the last. What deleted snapshots owe is due as well (§31.2.3): a round
+takes a step of it, and what the step frees is swept by the next. A round whose first
+commit swept but had no room for a step commits once more, in an epoch that holds
+nothing else and so has it. What is owed keeps a round due only where one took a step: a
+step that fails with all that room will fail again, and with other ops freeing blocks
+beside it the op would commit without end. A reserve
 refused with nothing due any more met a genuinely-full pool. Wired at every data-reserve
 choke: `fs_flush_ino_locked` / `fs_flush_all_locked` (the buffer drain — covers
 buffered writes + the pre-flush of reflink/cfr/migrate/promote/truncate + the
@@ -329,9 +333,16 @@ asks for 8,192 entries, halves that while this epoch has no room for so many, an
 64 leaves it to the next commit. A step adds nothing to any store, and the reserve holds
 the least of them, so the first commit of an empty epoch always takes one. The call that
 deletes takes the first step itself. An op refused for nodes or for data goes on
-committing while something is owed (below, and §31.2.2), so an `STM_ENOSPC` still means
-that nothing is left to give. A crash finds the entries the last commit left, and the
-next mount's commits go on.
+committing while something is owed and the steps go on (below, and §31.2.2), so an
+`STM_ENOSPC` still means that nothing is left to give, or that nothing could be given: a
+step that got nowhere for an error is counted (`lists-steps-failed` in /ctl's `state`,
+`stratum_pool_lists_steps_failed_total` in the metrics) and tried again by the next
+commit. A crash finds the entries the last commit left, and the next mount's commits go
+on.
+
+A damaged node of the lists' tree is owed too, also where no snapshot is deleted: the step
+takes it out first (13-snapshot.md, "Damage"), and the reserve holds the least step from
+the moment the damage is known.
 
 An admission is made inside the op's mutation span, as it begins
 (`fs_txn_begin_claim`), or under `fs->global` EX. A commit waits out every
@@ -347,7 +358,8 @@ debt flushed and the nodes it superseded back. It asks again before it lets
 the lock go, and keeps the lock as its span: every op that may be admitted
 beside another asks inside a span, so none can take the room first. Refused
 again, it commits on while a run freed by then waits for a sweep, or a deleted
-snapshot owes something (`fs_press_sweep`): a commit that holds the reserve sweeps only what it has nodes
+snapshot owes something, and each round gave something back (`fs_press_sweep`): a commit that holds
+the reserve sweeps only what it has nodes
 for, and runs that lay together give back whole leaves of the allocator's tree.
 The op holds `fs->txn` through these rounds, so the pool's other changes wait for a
 commit a round, and there may be as many as the sweep needs to come to what was

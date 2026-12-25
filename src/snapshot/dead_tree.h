@@ -66,6 +66,7 @@ typedef struct {
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     stm_status            fail_next_put;
     stm_status            fail_next_read;
+    stm_status            fail_reads;   /* every one */
     stm_status            fail_take;
     uint64_t              fail_take_in; /* 0: none; 1: the next */
 #endif

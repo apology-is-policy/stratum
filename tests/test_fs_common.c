@@ -6,15 +6,20 @@
 #include "test_fs_common.h"
 #include "tharness.h"
 
+#include <stratum/block_inject.h>
+#include <stratum/btree_engine.h>
 #include <stratum/cdc.h>
 #include <stratum/dirent.h>
 #include <stratum/extent.h>
 #include <stratum/fs_testing.h>
 #include <stratum/inode.h>
 #include <stratum/keyfile.h>
+#include <stratum/snapshot.h>
+#include <stratum/snapshot_testing.h>
 #include <stratum/sync.h>
 #include <stratum/sync_testing.h>
 
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -76,6 +81,37 @@ void raw_claim_snapshot_delete(stm_fs *fs)
 {
     stm_sync_store_growth g = { .snapshots = 1u, .snapshot_edits = 2u };
     STM_ASSERT_OK(stm_fs_claim_raw_for_test(fs, 0, 0, 0, &g));
+}
+
+typedef struct { uint64_t *at; size_t cap, n; } nodes_read;
+
+static void saw_node(void *ctx, bool is_write, uint64_t offset, size_t len)
+{
+    nodes_read *r = ctx;
+    if (!is_write && len >= STM_BTREE_ENGINE_NODE_SIZE && r->n < r->cap)
+        r->at[r->n++] = offset;
+}
+
+size_t lists_nodes_at(stm_fs *fs, uint64_t snap, uint64_t *at, size_t cap)
+{
+    nodes_read r = { .at = at, .cap = cap };
+    const stm_bdev_io_observer o = { .fn = saw_node, .ctx = &r };
+    struct stm_bdev *d = stm_fs_bdev_for_test(fs);
+    size_t n = 0;
+    stm_bdev_set_io_observer_for_test(d, &o);
+    STM_ASSERT_OK(stm_snapshot_dead_list_count(
+        stm_sync_snapshot_index(stm_fs_sync_for_test(fs)), snap, &n));
+    stm_bdev_set_io_observer_for_test(d, NULL);
+    return r.n;
+}
+
+void flip_byte(uint64_t at)
+{
+    uint8_t c = 0;
+    int fd = open(g_tmp_path, O_RDWR);
+    STM_ASSERT_TRUE(fd >= 0 && pread(fd, &c, 1, (off_t)at) == 1);
+    c ^= 0x40u;
+    STM_ASSERT_TRUE(pwrite(fd, &c, 1, (off_t)at) == 1 && close(fd) == 0);
 }
 
 void assert_metadata_full(stm_fs *fs)

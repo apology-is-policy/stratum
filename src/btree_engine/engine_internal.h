@@ -711,7 +711,7 @@ struct stm_btree_engine {
      * its paddr is nobody's before the next mount. The owner calls one at a
      * time; serial_mu for whoever only asks. */
     bool        past;
-    bool        was_cut;                    /* by a cut no commit has written */
+    bool        was_cut;                    /* the next commit's tree is counted anew */
     paddr_vec   left_out;
 
     /* 9.8-LF-1 / 9.8-LF-2: lock-free concurrency substrate.

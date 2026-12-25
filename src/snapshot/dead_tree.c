@@ -308,6 +308,7 @@ static stm_status dt_read(stm_dead_tree *t, const uint8_t *hi, size_t hi_len,
         t->fail_next_read = STM_OK;
         return f;
     }
+    if (t->fail_reads != STM_OK) return t->fail_reads;
 #endif
     stm_status s = dt_want(t);
     dt_reading r = { .born_lo = born_lo, .at = at, .out = out, .cap = cap,

@@ -781,16 +781,15 @@ stm_status stm_snapshot_collect(stm_snapshot_index *idx, uint64_t most,
                                    &cut);
     const uint64_t cost = cut * STM_SNAP_COLLECT_PLACE;
     left -= cost < left ? cost : left;
-    bool went = cut != 0u;
+    bool went = false;
     /* One that cannot go on does not stand in the way of the others. */
     for (size_t i = 0; i < idx->slots_len && left > 0; i++) {
         const uint8_t  kind = idx->slots[i].at_kind;
         const uint64_t died = idx->slots[i].at_died, had = freed;
-        const uint64_t bad  = idx->dead.damaged;
         stm_status s = collect_slot_locked(idx, i, ops, ctx, &left, &freed);
         if (first == STM_OK) first = s;
         if (freed != had || idx->slots[i].at_kind != kind ||
-            idx->slots[i].at_died != died || idx->dead.damaged != bad)
+            idx->slots[i].at_died != died)
             went = true;
     }
     damage_told_locked(idx);
@@ -1036,6 +1035,13 @@ void stm_snapshot_lists_fail_for_test(stm_snapshot_index *idx, stm_status put,
     must_lock(&idx->lock);
     idx->dead.fail_next_put  = put;
     idx->dead.fail_next_read = read;
+    must_unlock(&idx->lock);
+}
+
+void stm_snapshot_lists_stay_unread_for_test(stm_snapshot_index *idx, stm_status why)
+{
+    must_lock(&idx->lock);
+    idx->dead.fail_reads = why;
     must_unlock(&idx->lock);
 }
 

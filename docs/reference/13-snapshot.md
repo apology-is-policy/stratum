@@ -226,7 +226,9 @@ The fs-level surface is `stm_fs_{mark,unmark}_snapshot_compromised`
   dereffed. The entry says which it is, so no tree is read for it, and no hash
   is matched by count (`cold_rollback.tla`). `stm_snapshot_rollback_measure`
   has read all of them after the first commit, and the admission has asked for
-  their room: an entry that does not read refuses the rollback there. From the
+  their room. An entry in a damaged node counts with its node as one, and goes out of
+  the tree in the second pass (Damage, below); one that cannot be read for another
+  reason refuses the rollback there. From the
   swap on nothing may fail, or a later delete would free a live block, so a
   failure in the second pass wedges.
 - **Newer snapshots** are destroyed by the rollback (ZFS semantics).
@@ -306,20 +308,29 @@ and the bitmaps are all under the uberblock. A crash finds both or neither.
 one while something is owed, `stm_fs_delete_snapshot` takes the first within the call, and
 an operation that finds no room takes more before it is refused.
 
-**Damage.** A node of the entries' tree whose bytes are not what was written goes out of the
-tree when something comes to it: a delete's step, a rollback, a drop on its way to it
-(`stm_btree_engine_cut_unreadable`). Its entries are lost, and with them only the space of
-what they name: an entry that is gone frees nothing. That holds for a rollback too, where an
-entry that stayed would free a block of the view one day. /ctl shows how many nodes went
-(`unread`). The cut is durable with the commit, and from then on the tree reads whole. Until
-something comes to it such a node stays, and a mount, which marks what the tree names before
-it sweeps, sweeps nothing (and refuses a pool whose bitmap has to be made anew).
+**Damage.** A node of the entries' tree that does not read twice in a row, for its bytes or for
+its sector (`STM_ECORRUPT`, `STM_EBADTAG`, `STM_EIO`), is damaged, and stays so for the session
+even if it reads later (24-btree-engine.md, "A tree with a node that does not read"). It goes
+out of the tree with what it holds. A drop on its way to it and a rollback take it out where
+they stand; otherwise the index owes it from the moment anybody met it
+(`stm_snapshot_index_owes`, true then without a deleted snapshot), and the next step takes out
+all that is known to be damaged before it goes on (`stm_dead_tree_mend`; each cut costs the
+step what a place does). The entries are lost, and with them only the space of what they name:
+an entry that is gone frees nothing. That holds for a rollback too, where an entry that stayed
+would free a block of the view one day. The cut is durable with the commit, and from then on
+the tree reads whole.
 
-A node that does not read for another reason (`STM_EIO`) may read the next time, so it stays:
-what comes to it fails, the delete goes on from there at a later commit, and a rollback is
-refused. No commit fails for either: a merge does without a neighbour it cannot read, and the
-debt leaves such a node out, with everything under it out of reach until it is asked again
-(24-btree-engine.md).
+A mount marks what the tree names before it sweeps. Where a node is damaged it sweeps nothing
+(and refuses a pool whose bitmap has to be made anew), but its walk has then found every
+damaged node, the first commit takes them out, and the mount after that sweeps.
+
+An entry that no drop can have written, in a node that reads, goes alone, and the next entry
+under its key takes its place. /ctl counts nodes and entries that went (`lists-unread`).
+
+Any other error (`STM_ENOMEM`, `STM_EAGAIN`) says nothing of the node: what came to it fails,
+the delete goes on from there at a later commit, and a rollback is refused. A step that gave
+nothing back for one is counted (`lists-steps-failed`). No commit fails for any of this: a merge
+does without a neighbour it cannot read, and the debt leaves a damaged node out.
 
 What a drop costs a commit in nodes is known before: `stm_snapshot_index_lists_debt` and
 `stm_snapshot_list_entry_bytes` serve the admission.

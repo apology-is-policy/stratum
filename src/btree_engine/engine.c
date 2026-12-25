@@ -1698,8 +1698,12 @@ static stm_status engine_cut(stm_btree_engine *eng, eng_cut c, uint64_t *out_cut
         }
     }
     if (c.n != 0u) eng->was_cut = true;
-    /* It went through the whole tree: what is noted still is in it no more. */
-    if (c.known && s == STM_OK && c.n < c.most) eng->left_out.n = 0;
+    if (c.known && s == STM_OK && c.n < c.most) {
+        /* It went through the whole tree: what is noted still is in it no more, or
+         * was in memory all the while and may never have been counted. */
+        if (eng->left_out.n != 0u) eng->was_cut = true;
+        eng->left_out.n = 0;
+    }
     *out_cut = c.n;
     pthread_mutex_unlock(&eng->serial_mu);
     if (leaf) eng_node_free(leaf);
@@ -3405,14 +3409,12 @@ static stm_status merge_walk(stm_btree_engine *eng, eng_merge_ctx *mc,
             uint32_t lo = side == 0 ? j : i;
             bool loaded = p->children[j].mem == NULL;
             eng_node *sib = NULL;
-            stm_status s = load_child(eng, p, j, /*use_cache=*/false, &sib,
-                                      NULL);
-            if (s == STM_ENOMEM) return s;
-            /* A merge saves room and no more: beside a node that does not read
+            /* A merge saves room and no more: beside a node that cannot be read
              * the child stays as it is, and the commit goes on. */
-            if (s != STM_OK) continue;
+            if (load_child(eng, p, j, /*use_cache=*/false, &sib, NULL) != STM_OK)
+                continue;
             if (merge_fits(p, lo)) {
-                s = merge_pair(mc, p, lo);
+                stm_status s = merge_pair(mc, p, lo);
                 if (s != STM_OK) return s;
                 merged = true;
                 i = lo;            /* the product may take another sibling */
@@ -3436,9 +3438,9 @@ static stm_status merge_collapse_root(stm_btree_engine *eng, eng_merge_ctx *mc,
             return STM_OK;
         if (rounds > ENG_MAX_DEPTH) return STM_ECORRUPT;
         eng_node *c = NULL;
-        stm_status s = load_child(eng, old, 0, /*use_cache=*/false, &c, NULL);
-        if (s != STM_OK) return s == STM_ENOMEM ? s : STM_OK;   /* as above */
-        s = paddr_vec_reserve(&mc->freed, 1u);
+        if (load_child(eng, old, 0, /*use_cache=*/false, &c, NULL) != STM_OK)
+            return STM_OK;                      /* as above */
+        stm_status s = paddr_vec_reserve(&mc->freed, 1u);
         if (s != STM_OK) return s;
         /* The new root carries the seq high water and is rewritten with
          * it, in place of the old root, which the commit would have

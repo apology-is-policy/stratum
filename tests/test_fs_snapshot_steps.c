@@ -8,6 +8,7 @@
 #include "tharness.h"
 #include "test_fs_common.h"
 #include <fcntl.h>
+#include <pthread.h>
 #include <sys/stat.h>
 
 #include <stratum/cas.h>
@@ -431,6 +432,159 @@ STM_TEST(fs_a_refused_op_has_seen_all_that_deleted_snapshots_owe) {
     }
 }
 
+/* A peer that lets go of one block each time the write is refused. */
+typedef struct {
+    stm_fs    *fs;
+    uint64_t   root;
+    pthread_t  writer;
+    unsigned   refused, gone, most;
+    stm_status why;
+} st_peer;
+
+static void *st_peer_lets_go(void *arg)
+{
+    st_peer *p = arg;
+    char nm[16];
+    const int l = snprintf(nm, sizeof nm, "v%u", p->gone);
+    p->why = stm_fs_unlink(p->fs, 1, p->root, (const uint8_t *)nm, (uint8_t)l);
+    return NULL;
+}
+
+static void st_refused(void *arg)
+{
+    st_peer *p = arg;
+    pthread_t t;
+    if (!pthread_equal(pthread_self(), p->writer)) return;
+    p->refused++;
+    if (p->gone == p->most || p->why != STM_OK) return;
+    if (pthread_create(&t, NULL, st_peer_lets_go, p) != 0) abort();
+    (void)pthread_join(t, NULL);
+    p->gone++;
+}
+
+/* A delete that no step gets on with keeps nobody waiting: a write the pool has no room
+ * for is refused after a few commits, though others go on freeing blocks beside it.
+ * Where the steps go on, the same write gets what they give back. */
+STM_TEST(fs_a_refused_write_is_answered_while_a_delete_is_held_up) {
+    enum { FILES = 600, PEER = 60, BYTES = 256 * 1024 };
+    static uint8_t chunk[1024 * 1024], b[4096];
+    memset(chunk, 0xb3, sizeof chunk);
+    memset(b, 0xb4, sizeof b);
+    for (int held = 1; held >= 0; held--) {
+        stm_fs_mount_opts mopts;
+        stm_fs *fs = st_mount("snapstep_heldup", 64u * ST_MIB, 16u * ST_MIB, &mopts);
+        if (!fs) return;
+        stm_sync *sync = stm_fs_sync_for_test(fs);
+        stm_snapshot_index *idx = stm_sync_snapshot_index(sync);
+        st_peer p = { .fs = fs, .writer = pthread_self(), .most = PEER };
+        uint64_t snap = 0, off = 0;
+        stm_fs_stats st = {0};
+        st_files(fs, 1, FILES, 0xb1);
+        STM_ASSERT_OK(stm_fs_init_dataset_root(fs, 1, 0755u, 0, 0, &p.root));
+        STM_ASSERT_OK(stm_fs_create_snapshot(fs, 1, "s", 1, &snap));
+        st_files(fs, 1, FILES, 0xb2);
+        for (unsigned i = 0; i < PEER; i++) {
+            stm_status s = STM_OK;
+            const uint64_t ino = st_name(fs, p.root, "v", i, &s);
+            STM_ASSERT_OK(s);
+            STM_ASSERT_OK(stm_fs_write(fs, 1, ino, 0, b, sizeof b));
+        }
+        STM_ASSERT_OK(stm_fs_commit(fs));
+        for (size_t n = sizeof chunk; n >= 4096u;) {
+            const stm_status s = stm_fs_write(fs, 1, 90000u, off, chunk, n);
+            if (s == STM_OK) { off += n; continue; }
+            STM_ASSERT_ERR(s, STM_ENOSPC);
+            n /= 2u;
+        }
+        stm_fs_set_lists_step_for_test(fs, STM_FS_LISTS_NO_STEP);
+        STM_ASSERT_OK(stm_fs_delete_snapshot(fs, snap, NULL));
+        for (unsigned i = 0; i < 3u; i++) STM_ASSERT_OK(stm_fs_commit(fs));
+        STM_ASSERT_EQ(stm_sync_pending_free_blocks(sync), 0u);
+        STM_ASSERT_TRUE(st_owes(fs));
+
+        stm_fs_set_lists_step_for_test(fs, 0);
+        if (held) stm_snapshot_lists_stay_unread_for_test(idx, STM_EAGAIN);
+        stm_fs_set_refused_hook_for_test(fs, st_refused, &p);
+        const stm_status s = stm_fs_write(fs, 1, 90001u, 0, chunk, BYTES);
+        stm_fs_set_refused_hook_for_test(fs, NULL, NULL);
+        STM_ASSERT_OK(stm_fs_stats_get(fs, &st));
+        stm_test_info("%s: refused %u times, %u blocks from the peer, %llu steps failed",
+                      held ? "held up" : "going on", p.refused, p.gone,
+                      (unsigned long long)st.lists.failed);
+        STM_ASSERT_OK(p.why);
+        STM_ASSERT_TRUE(p.gone >= 1u && p.refused <= 5u && !st.wedged);
+        if (held) {
+            STM_ASSERT_ERR(s, STM_ENOSPC);
+            STM_ASSERT_TRUE(st.lists.failed != 0u && st.lists.deleting == 1u);
+        } else {
+            STM_ASSERT_OK(s);
+            STM_ASSERT_EQ(st.lists.failed, 0u);
+        }
+        stm_snapshot_lists_stay_unread_for_test(idx, STM_OK);
+        (void)st_settle(fs, 32u);
+        STM_ASSERT_FALSE(st_owes(fs));
+        STM_ASSERT_OK(stm_fs_write(fs, 1, 90001u, 0, chunk, BYTES));
+        st_files_are(fs, 1, FILES, 0xb2);
+        st_done(fs);
+    }
+}
+
+/* Two leaves of the list that do not read. The mount finds both, serves, and gives
+ * nothing back it is not sure of; the next commit takes them out, and what they held
+ * is lost as room only. The mount after that has every node back that nobody names. */
+STM_TEST(fs_a_damaged_list_is_mended_by_the_next_commit) {
+    enum { FILES = 3000 };
+    stm_fs_mount_opts mopts;
+    stm_fs *fs = st_mount("snapstep_mend", 128u * ST_MIB, 32u * ST_MIB, &mopts);
+    if (!fs) return;
+    uint64_t snap = 0, clone = 0, at[16], reserve = 0, had = 0, now = 0;
+    st_files(fs, 1, FILES, 0xc1);
+    STM_ASSERT_OK(stm_fs_create_snapshot(fs, 1, "s", 1, &snap));
+    st_files(fs, 1, FILES, 0xc2);
+    fs = st_remount(fs, &mopts);
+    if (!fs) return;
+    STM_ASSERT_FALSE(st_owes(fs));
+    STM_ASSERT_TRUE(lists_nodes_at(fs, snap, at, 16u) >= 6u);
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    flip_byte(at[2] + 5000u);
+    flip_byte(at[4] + 5000u);
+    fs = NULL;
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+    if (!fs) return;
+
+    stm_fs_stats st = {0};
+    STM_ASSERT_OK(stm_fs_stats_get(fs, &st));
+    STM_ASSERT_TRUE(st.lists.unread == 0u && st.lists.deleting == 0u && st_owes(fs));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_stats_get(fs, &st));
+    STM_ASSERT_TRUE(st.lists.unread == 2u && st.lists.failed == 0u && !st.wedged);
+    STM_ASSERT_FALSE(st_owes(fs));
+    size_t left = 0;
+    STM_ASSERT_OK(stm_snapshot_dead_list_count(
+        stm_sync_snapshot_index(stm_fs_sync_for_test(fs)), snap, &left));
+    STM_ASSERT_TRUE(left != 0u && left < (size_t)FILES);
+    for (unsigned i = 0; i < 3u; i++) STM_ASSERT_OK(stm_fs_commit(fs));
+    stm_fs_deletes_reserve_for_test(fs, &reserve, &had);
+
+    fs = st_remount(fs, &mopts);
+    if (!fs) return;
+    STM_ASSERT_FALSE(st_owes(fs));
+    for (unsigned i = 0; i < 3u; i++) STM_ASSERT_OK(stm_fs_commit(fs));
+    stm_fs_deletes_reserve_for_test(fs, &reserve, &now);
+    stm_test_info("%zu of %u entries left; %llu nodes free, %llu after the next mount",
+                  left, (unsigned)FILES, (unsigned long long)had,
+                  (unsigned long long)now);
+    STM_ASSERT_TRUE(now >= had + 2u);
+    st_files_are(fs, 1, FILES, 0xc2);
+    STM_ASSERT_OK(stm_fs_create_clone(fs, 1, "c", snap, &clone));
+    st_files_are(fs, clone, FILES, 0xc1);
+    STM_ASSERT_OK(stm_fs_destroy_dataset(fs, clone, NULL));
+    STM_ASSERT_OK(stm_fs_delete_snapshot(fs, snap, NULL));
+    (void)st_settle(fs, 32u);
+    st_files_are(fs, 1, FILES, 0xc2);
+    st_done(fs);
+}
+
 /* A step is as large as its commit has room for: half of what was asked for and half
  * of that again, down to the least there is; with no room for that either it waits
  * for the next commit, and all it was about is still owed. */
@@ -561,9 +715,40 @@ STM_TEST(fs_a_node_with_no_entry_is_kept_and_counted) {
     st_done(fs);
 }
 
-/* An entry since the capture that the device does not give may name a block the
- * rollback makes live again: with its entry left, a later delete would free it. (One in
- * a damaged node goes out of the tree instead.) So the rollback is refused, and only
+/* A chunk that the store does not know, or knows fewer of, cannot come back for its
+ * entry: it is counted, once, and the delete is through. */
+STM_TEST(fs_a_chunk_that_cannot_come_back_is_counted) {
+    stm_fs_mount_opts mopts;
+    stm_fs *fs = st_mount("snapstep_nochunk", 64u * ST_MIB, 16u * ST_MIB, &mopts);
+    if (!fs) return;
+    stm_sync *sync = stm_fs_sync_for_test(fs);
+    stm_snapshot_index *idx = stm_sync_snapshot_index(sync);
+    static const uint8_t hash[STM_SNAP_HASH_LEN] = { 0x77 };
+    uint64_t snap = 0;
+    stm_snapshot_entry e;
+    bool now = true;
+    st_files(fs, 1, 4u, 0xd1);
+    STM_ASSERT_OK(stm_fs_create_snapshot(fs, 1, "s", 1, &snap));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_snapshot_lookup(idx, snap, &e));
+    raw_claim_stores(fs, 0, 1u, 0);
+    STM_ASSERT_OK(stm_snapshot_index_overwrite_cold_block(
+        idx, 1, hash, e.extent_txg - 1u, stm_sync_current_gen(sync), &now));
+    STM_ASSERT_FALSE(now);
+    STM_ASSERT_OK(stm_fs_delete_snapshot(fs, snap, NULL));
+    for (unsigned i = 0; i < 4u; i++) STM_ASSERT_OK(stm_fs_commit(fs));
+    stm_fs_stats st = {0};
+    STM_ASSERT_OK(stm_fs_stats_get(fs, &st));
+    STM_ASSERT_TRUE(st.lists.retained_blocks == 1u && st.lists.retained_nodes == 0u);
+    STM_ASSERT_TRUE(st.lists.deleting == 0u && st.lists.failed == 0u && !st.wedged);
+    STM_ASSERT_FALSE(st_owes(fs));
+    st_files_are(fs, 1, 4u, 0xd1);
+    st_done(fs);
+}
+
+/* An entry since the capture that cannot be read now, and is not damaged, may name a
+ * block the rollback makes live again: with its entry left, a later delete would free
+ * it. (One in a damaged node goes out of the tree instead.) So the rollback is refused, and only
  * what was dirty has been committed; a clone reads the snapshot. */
 STM_TEST(fs_a_rollback_is_refused_past_an_entry_that_does_not_read) {
     enum { FILES = 300 };
@@ -581,8 +766,8 @@ STM_TEST(fs_a_rollback_is_refused_past_an_entry_that_does_not_read) {
     STM_ASSERT_OK(stm_snapshot_dead_list_count(idx, s1, &before[0]));
     STM_ASSERT_OK(stm_snapshot_dead_list_count(idx, s2, &before[1]));
 
-    stm_snapshot_lists_fail_for_test(idx, STM_OK, STM_EIO);
-    STM_ASSERT_ERR(stm_fs_rollback_snapshot(fs, 1, s1, false), STM_EIO);
+    stm_snapshot_lists_fail_for_test(idx, STM_OK, STM_EAGAIN);
+    STM_ASSERT_ERR(stm_fs_rollback_snapshot(fs, 1, s1, false), STM_EAGAIN);
     stm_fs_stats st = {0};
     STM_ASSERT_OK(stm_fs_stats_get(fs, &st));
     STM_ASSERT_FALSE(st.wedged);

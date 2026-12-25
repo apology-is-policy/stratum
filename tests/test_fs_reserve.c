@@ -9,11 +9,13 @@
 #include "test_fs_common.h"
 
 #include <stratum/alloc.h>
+#include <stratum/block_inject.h>
 #include <stratum/bootstrap.h>
 #include <stratum/dataset.h>
 #include <stratum/fs.h>
 #include <stratum/fs_testing.h>
 #include <stratum/snapshot.h>
+#include <stratum/snapshot_testing.h>
 #include <stratum/sync.h>
 #include <stratum/types.h>
 
@@ -394,6 +396,90 @@ static void rsv_take_nodes(stm_fs *fs, uint64_t beside)
     }
     STM_ASSERT_TRUE(rsv_holds(fs, "nodes taken") <= beside);
     assert_metadata_full(fs);
+}
+
+typedef struct { uint64_t at; } rsv_bad;
+
+static void rsv_no_root(struct stm_bdev *d, int phase, void *arg)
+{
+    const rsv_bad *b = arg;
+    if (phase == STM_FS_MOUNT_HOOK_SYNC_OPEN)
+        stm_bdev_inject_read_range(d, b->at, b->at + 1u, -1, STM_EIO);
+}
+
+/* The reserve is asked for without the part of the lists' tree that did not read, here
+ * all of it, and the area is filled up to that. Then the device reads well again: that
+ * part stays out until a step takes it out, so what the reserve is for still fits. */
+STM_TEST(fs_the_reserve_holds_over_damage_to_the_lists) {
+    enum { FILES = 3000, AFTER = 8 };
+    static uint8_t b[4096];
+    stm_fs_mount_opts mopts;
+    stm_fs *fs = rsv_mount("rsv_damage", 8u * RSV_MIB, &mopts);
+    if (!fs) return;
+    uint64_t ds = 0, root = 0, other = 0, other_root = 0, snap = 0, ino = 0;
+    char nm[16];
+    rsv_dataset(fs, "views", &ds, &root);
+    rsv_dataset(fs, "other", &other, &other_root);
+    for (unsigned i = 0; i < AFTER; i++) {
+        (void)snprintf(nm, sizeof nm, "a%u", i);
+        STM_ASSERT_OK(rsv_file(fs, other, other_root, nm, 1, 4096u, &ino));
+    }
+    for (int round = 0; round < 2; round++) {
+        memset(b, 0x21 + round, sizeof b);
+        for (unsigned i = 0; i < FILES; i++)
+            STM_ASSERT_OK(stm_fs_write(fs, ds, 1000u + i, 0, b, sizeof b));
+        STM_ASSERT_OK(stm_fs_commit(fs));
+        if (round == 0) STM_ASSERT_OK(stm_fs_create_snapshot(fs, ds, "s", 1, &snap));
+    }
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    fs = NULL;
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+    if (!fs) return;
+    uint64_t at[4], whole = 0, holed = 0, avail = 0;
+    STM_ASSERT_EQ(lists_nodes_at(fs, snap, at, 4u), 4u);
+    stm_fs_deletes_reserve_for_test(fs, &whole, &avail);
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+
+    rsv_bad bad = { .at = at[0] + 5000u };
+    fs = NULL;
+    stm_fs_set_mount_open_hook_for_test(rsv_no_root, &bad);
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+    stm_fs_set_mount_open_hook_for_test(NULL, NULL);
+    if (!fs) return;
+    stm_snapshot_index *idx = stm_sync_snapshot_index(stm_fs_sync_for_test(fs));
+    STM_ASSERT_TRUE(stm_bdev_inject_read_range_fired(stm_fs_bdev_for_test(fs)) >= 2u);
+    STM_ASSERT_TRUE(stm_snapshot_index_owes(idx));
+    stm_fs_set_lists_step_for_test(fs, STM_FS_LISTS_NO_STEP);
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    stm_fs_deletes_reserve_for_test(fs, &holed, &avail);
+    stm_bdev_inject_read_range_clear(stm_fs_bdev_for_test(fs));
+    rsv_take_nodes(fs, 0);
+    for (unsigned i = 0; i < 3u; i++) {
+        STM_ASSERT_OK(stm_fs_commit(fs));
+        (void)rsv_holds(fs, "the bytes read again");
+    }
+    STM_ASSERT_TRUE(stm_snapshot_index_owes(idx));
+    stm_fs_set_lists_step_for_test(fs, 0);
+
+    STM_ASSERT_OK(stm_fs_delete_snapshot(fs, snap, NULL));
+    (void)rsv_holds(fs, "the snapshot marked");
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    (void)rsv_holds(fs, "a step");
+    stm_fs_stats st = {0};
+    STM_ASSERT_OK(stm_fs_stats_get(fs, &st));
+    stm_test_info("a reserve of %llu nodes, %llu without the lists; %llu went out",
+                  (unsigned long long)whole, (unsigned long long)holed,
+                  (unsigned long long)st.lists.unread);
+    STM_ASSERT_TRUE(st.lists.unread == 1u && !st.wedged);
+    for (unsigned i = 0; i < AFTER; i++) {
+        const int l = snprintf(nm, sizeof nm, "a%u", i);
+        STM_ASSERT_OK(stm_fs_unlink(fs, other, other_root, (const uint8_t *)nm,
+                                    (uint8_t)l));
+        STM_ASSERT_OK(stm_fs_commit(fs));
+        (void)rsv_holds(fs, "a file gone");
+    }
+    (void)rsv_settle(fs, 64u);
+    rsv_done(fs);
 }
 
 /* Runs another hold keeps, let go of as a reclaim begins its `at`th round. */
