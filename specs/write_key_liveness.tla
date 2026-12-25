@@ -94,8 +94,8 @@ Init ==
 \* --------------------------------------------------------------------------
 
 \* Phase 1 (locked): resolve the CURRENT key. The reservation itself is
-\* below this model's abstraction (the nonce argument is prose:
-\* allocator PENDING forbids same-gen paddr reuse).
+\* below this model's abstraction (the nonce's uniqueness is data_nonce.tla's:
+\* each sealed piece has a serial of its own).
 Resolve(w) ==
     /\ w \notin w_done
     /\ w_key[w] = 0

@@ -54,7 +54,7 @@ The inode module is the foundational Phase 8 layer:
   rollback floors that make that so are RAM only (below), so a
   rollback followed by a remount can issue a discarded `(ino, gen)`
   again. No key or nonce derives from `si_gen` today (the data AEAD
-  nonce is `(paddr, commit gen, pool_uuid)`); a key chain over
+  nonce is `(paddr, commit gen, pool_uuid, serial)`); a key chain over
   `(ino, gen)` would need the floors made durable first.
 - **NFS file handles** (P8-POSIX-7c): `name_to_handle_at` /
   `open_by_handle_at` encode `(ds, ino, gen)` and re-resolve through

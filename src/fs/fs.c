@@ -5603,8 +5603,9 @@ static bool fs_admit_left(stm_fs *fs, uint64_t left, uint64_t span)
 
 /* Whether the run that failed is worth another place at once: a device refused it where it
  * was, and the next place lies behind that one. What else fails a drain (the index, the
- * room) fails it anywhere. A refused write costs nothing but its time: its blocks are free
- * again, and the next write there has a serial of its own (extent.h).
+ * room) fails it anywhere. A refused write costs its time alone, for its blocks are free
+ * again and the next write there has a serial of its own (extent.h), but where peers fenced
+ * them in (fs_admit_left).
  *
  * A place cut out of a gap leaves one free run more, which has to fit first; where it
  * does not, the next is one that needs no cut. */

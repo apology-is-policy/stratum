@@ -1661,6 +1661,107 @@ STM_TEST(ex_reflink_rejects_whole_share_different_origin) {
     ex_test_idx_close(idx);
 }
 
+STM_TEST(ex_reflink_rejects_whole_share_different_serial) {
+    /* The sharers' ciphertext is one, so its nonce is: its serial too. */
+    stm_extent_index *idx = ex_test_idx(0);
+    uint64_t r[1] = { 0xAA };
+    stm_extent_piece pc;
+    memset(&pc, 0, sizeof pc);
+    pc.len = 4096u;
+    pc.paddrs = r;
+    pc.n_paddrs = 1u;
+    pc.serial = 7u;
+    uint64_t *dp = NULL;
+    size_t dn = 0;
+    STM_ASSERT_OK(stm_extent_overwrite_pieces(idx, 1, 1, &pc, 1u, 0, 0, &dp, &dn, NULL));
+    free(dp);
+    STM_ASSERT_ERR(stm_extent_reflink(idx, 1, 2, 0, 4096, r, 1, 0, /*serial=*/8u, 0,
+                                      1, 1, 0, 0), STM_EEXIST);
+    STM_ASSERT_OK(stm_extent_reflink(idx, 1, 2, 0, 4096, r, 1, 0, /*serial=*/7u, 0,
+                                     1, 1, 0, 0));
+    STM_ASSERT_OK(stm_extent_index_verify(idx));
+    stm_extent_record dst;
+    STM_ASSERT_OK(stm_extent_lookup_at(idx, 1, 2, 0, &dst));
+    STM_ASSERT_EQ(dst.serial, (uint64_t)7);
+    ex_test_idx_close(idx);
+}
+
+/* What a mount asks of the records of one pool: those that name a block name the same
+ * ones, and are one write in all that its nonce, key and additional data are made of; and
+ * no two of a file overlap. */
+STM_TEST(ex_validate_refuses_records_that_share_a_block_and_differ) {
+    enum { GEN, SERIAL, KEY, ORIGIN_DS, ORIGIN_INO, ORIGIN_OFF, FEWER, OTHER, SWAPPED, HOW };
+    stm_extent_index *idx = ex_test_idx(9);
+    stm_extent_record a;
+    memset(&a, 0, sizeof a);
+    a.dataset_id = a.origin_dataset_id = 1u;
+    a.ino = a.origin_ino = 1u;
+    a.len = 8192u;
+    a.kind = STM_EXTENT_KIND_HOT;
+    a.n_replicas = 2u;
+    a.paddrs[0] = 0xAA;
+    a.paddrs[1] = 0xBB;
+    a.gen = a.link_gen = 5u;
+    a.serial = 7u;
+    STM_ASSERT_OK(stm_extent_put_for_test(idx, &a));
+    for (int how = 0; how < HOW; how++) {
+        stm_extent_record b = a;
+        b.ino = 2u;
+        STM_ASSERT_OK(stm_extent_put_for_test(idx, &b));
+        STM_ASSERT_OK(stm_extent_index_verify(idx));
+        if (how == GEN) b.gen = 6u;
+        if (how == SERIAL) b.serial = 8u;
+        if (how == KEY) b.key_id = 1u;
+        if (how == ORIGIN_DS) b.origin_dataset_id = 2u;
+        if (how == ORIGIN_INO) b.origin_ino = 2u;
+        if (how == ORIGIN_OFF) b.origin_off = 4096u;
+        if (how == FEWER) { b.n_replicas = 1u; b.paddrs[1] = 0u; }
+        if (how == OTHER) b.paddrs[1] = 0xCC;
+        if (how == SWAPPED) { b.paddrs[0] = 0xBB; b.paddrs[1] = 0xAA; }
+        STM_ASSERT_OK(stm_extent_put_for_test(idx, &b));
+        STM_ASSERT_EQ(stm_extent_index_verify(idx), how == SWAPPED ? STM_OK : STM_ECORRUPT);
+        STM_ASSERT_EQ(stm_extent_index_mount_validate(idx),
+                      how == SWAPPED ? STM_OK : STM_ECORRUPT);
+    }
+    stm_extent_record c = a;                    /* of the first file, over its second half */
+    c.off = 4096u;
+    c.paddrs[0] = 0xDD;
+    c.paddrs[1] = 0xEE;
+    STM_ASSERT_OK(stm_extent_put_for_test(idx, &c));
+    STM_ASSERT_ERR(stm_extent_index_verify(idx), STM_ECORRUPT);
+    ex_test_idx_close(idx);
+}
+
+/* A record that a mount would refuse is not written: a serial past the six bytes it has, a
+ * cold record with a serial or with blocks. */
+STM_TEST(ex_put_refuses_a_serial_that_is_no_records) {
+    stm_extent_index *idx = ex_test_idx(9);
+    stm_extent_record r, now;
+    memset(&r, 0, sizeof r);
+    r.dataset_id = r.origin_dataset_id = 1u;
+    r.ino = r.origin_ino = 1u;
+    r.len = 4096u;
+    r.kind = STM_EXTENT_KIND_HOT;
+    r.n_replicas = 1u;
+    r.paddrs[0] = 0xAA;
+    r.serial = STM_EXTENT_SERIAL_MAX + 1u;
+    STM_ASSERT_ERR(stm_extent_put_for_test(idx, &r), STM_ECORRUPT);
+    r.serial = STM_EXTENT_SERIAL_MAX;
+    STM_ASSERT_OK(stm_extent_put_for_test(idx, &r));
+    STM_ASSERT_OK(stm_extent_lookup_at(idx, 1, 1, 0, &now));
+    STM_ASSERT_EQ(now.serial, (uint64_t)STM_EXTENT_SERIAL_MAX);
+    r.kind = STM_EXTENT_KIND_COLD;
+    memset(r.content_hash, 0x22, sizeof r.content_hash);
+    r.serial = 0u;
+    STM_ASSERT_ERR(stm_extent_put_for_test(idx, &r), STM_ECORRUPT);
+    r.n_replicas = 0u;
+    r.serial = 1u;
+    STM_ASSERT_ERR(stm_extent_put_for_test(idx, &r), STM_ECORRUPT);
+    r.serial = 0u;
+    STM_ASSERT_OK(stm_extent_put_for_test(idx, &r));
+    ex_test_idx_close(idx);
+}
+
 STM_TEST(ex_reflink_rejects_invalid_args) {
     stm_extent_index *idx = NULL;
     idx = ex_test_idx(0);
@@ -2472,6 +2573,8 @@ static void ex_psw_case(int pieces)
     x = c; memset(x.content_hash, 0x11, sizeof x.content_hash);
     STM_ASSERT_ERR(ex_psw_swap(idx, pieces, &x, dropped), STM_ESTALE);
     x = c; x.gen = 89;
+    STM_ASSERT_ERR(ex_psw_swap(idx, pieces, &x, dropped), STM_ESTALE);
+    x = c; x.serial = 1u;
     STM_ASSERT_ERR(ex_psw_swap(idx, pieces, &x, dropped), STM_ESTALE);
     x = c; x.link_gen = 91;
     STM_ASSERT_ERR(ex_psw_swap(idx, pieces, &x, dropped), STM_ESTALE);

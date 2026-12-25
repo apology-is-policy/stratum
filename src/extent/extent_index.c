@@ -946,6 +946,7 @@ typedef struct {
     const uint64_t  *cand_paddrs;
     size_t           n_cand;
     uint64_t         cand_gen;
+    uint64_t         cand_serial;
     uint64_t         cand_key_id;
     uint64_t         cand_origin_ds;
     uint64_t         cand_origin_ino;
@@ -1010,6 +1011,7 @@ static int ex_check_record_cb(uint64_t ds, uint64_t ino, uint64_t off,
                 }
                 if (!whole_match) gc->cohabit_ok = false;
                 else if (r->gen != gc->cand_gen) gc->cohabit_ok = false;
+                else if (r->serial != gc->cand_serial) gc->cohabit_ok = false;
                 else if (r->key_id != gc->cand_key_id) gc->cohabit_ok = false;
                 else if (r->origin_dataset_id != gc->cand_origin_ds)  gc->cohabit_ok = false;
                 else if (r->origin_ino        != gc->cand_origin_ino) gc->cohabit_ok = false;
@@ -1048,7 +1050,8 @@ static stm_status any_paddr_in_use_global_locked(stm_extent_index *idx,
 static stm_status cohabit_check_global_locked(stm_extent_index *idx,
                                               const uint64_t *paddrs,
                                               size_t n_paddrs,
-                                              uint64_t gen, uint64_t key_id,
+                                              uint64_t gen, uint64_t serial,
+                                              uint64_t key_id,
                                               uint64_t origin_ds,
                                               uint64_t origin_ino,
                                               uint64_t origin_off,
@@ -1059,6 +1062,7 @@ static stm_status cohabit_check_global_locked(stm_extent_index *idx,
     gc.cand_paddrs        = paddrs;
     gc.n_cand             = n_paddrs;
     gc.cand_gen           = gen;
+    gc.cand_serial        = serial;
     gc.cand_key_id        = key_id;
     gc.cand_origin_ds     = origin_ds;
     gc.cand_origin_ino    = origin_ino;
@@ -1971,7 +1975,7 @@ stm_status stm_extent_reflink(stm_extent_index *idx,
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     bool cohabit_ok = true;
     stm_status hs = cohabit_check_global_locked(idx, paddrs, n_paddrs,
-                                                  gen, key_id,
+                                                  gen, serial, key_id,
                                                   origin_dataset_id, origin_ino,
                                                   origin_off, &cohabit_ok);
     if (hs != STM_OK) {
@@ -2887,6 +2891,16 @@ void stm_extent_fail_next_put_for_test(stm_extent_index *idx,
     idx->put_fail_n = put_n;
     idx->put_fail = fail;
     must_unlock(&idx->lock);
+}
+
+stm_status stm_extent_put_for_test(stm_extent_index *idx,
+                                   const stm_extent_record *rec)
+{
+    if (!idx || !rec) return STM_EINVAL;
+    must_lock(&idx->lock);
+    const stm_status s = ex_engine_put(idx, rec);
+    must_unlock(&idx->lock);
+    return s;
 }
 
 void stm_extent_fail_next_count_for_test(stm_extent_index *idx,

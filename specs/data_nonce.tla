@@ -9,7 +9,9 @@
    begins again. A mount also makes a claim durable before it writes anything,
    which moves the generation past all that a write before it can have had. So
    (generation, serial) names one write, whatever the allocator hands out, and a
-   write that a device refused gives its block back at once.
+   write that a device refused may give its block back at once. (A drain's does. Any
+   other's waits for a commit, so that the next one lies elsewhere: it is as if the
+   writer held the block until then.)
 
    A cold chunk's nonce and a tree node's have no serial: theirs is the zero no
    data write takes. A chunk that was refused so waits for a commit, as does a
@@ -26,7 +28,9 @@
    Left out: replicas, which hold the same bytes; pieces of more than one block,
    whose first one names them; the keys, of which data and chunks have different
    ones: here all is sealed under one; and more than 2^48 writes in one mount,
-   which the code refuses (STM_EOVERFLOW). *)
+   which the code refuses (STM_EOVERFLOW). And a write that has answered is over: a
+   store that answers with an error and puts the bytes down later could put them on a
+   block that another write has had since. *)
 EXTENDS Naturals, FiniteSets, TLC
 
 CONSTANTS Blocks, Writers,

@@ -670,8 +670,8 @@ stages:
   re-encrypt) composes the same three helpers under its caller's single
   lock span, sequence-equivalent to the old monolith. The captured
   `write_gen` feeds the encrypt nonce, the record stamp, and the dcache
-  key — nonce-unique across a phase-straddling gen advance because the
-  allocator's PENDING discipline forbids same-gen paddr reuse. THE new
+  key; nonce-unique across a phase-straddling gen advance, for every
+  sealed piece has a serial of its own (`01-crypto.md`). THE new
   obligation the split opens: `stm_sync_keyschema_sweep` can prune the
   resolved CURRENT key mid-window (the zero-refs gate cannot see an
   un-indexed in-flight write) — closed by the epilogue's keyschema
