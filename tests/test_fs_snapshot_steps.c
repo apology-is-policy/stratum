@@ -479,8 +479,11 @@ STM_TEST(fs_a_refused_write_is_answered_while_a_delete_is_held_up) {
         st_peer p = { .fs = fs, .writer = pthread_self(), .most = PEER };
         uint64_t snap = 0, off = 0;
         stm_fs_stats st = {0};
+        stm_status named = STM_OK;
         st_files(fs, 1, FILES, 0xb1);
         STM_ASSERT_OK(stm_fs_init_dataset_root(fs, 1, 0755u, 0, 0, &p.root));
+        const uint64_t w = st_name(fs, p.root, "w", 0, &named);
+        STM_ASSERT_OK(named);
         STM_ASSERT_OK(stm_fs_create_snapshot(fs, 1, "s", 1, &snap));
         st_files(fs, 1, FILES, 0xb2);
         for (unsigned i = 0; i < PEER; i++) {
@@ -505,7 +508,7 @@ STM_TEST(fs_a_refused_write_is_answered_while_a_delete_is_held_up) {
         stm_fs_set_lists_step_for_test(fs, 0);
         if (held) stm_snapshot_lists_stay_unread_for_test(idx, STM_EAGAIN);
         stm_fs_set_refused_hook_for_test(fs, st_refused, &p);
-        const stm_status s = stm_fs_write(fs, 1, 90001u, 0, chunk, BYTES);
+        const stm_status s = stm_fs_write(fs, 1, w, 0, chunk, BYTES);
         stm_fs_set_refused_hook_for_test(fs, NULL, NULL);
         STM_ASSERT_OK(stm_fs_stats_get(fs, &st));
         stm_test_info("%s: refused %u times, %u blocks from the peer, %llu steps failed",
@@ -523,7 +526,7 @@ STM_TEST(fs_a_refused_write_is_answered_while_a_delete_is_held_up) {
         stm_snapshot_lists_stay_unread_for_test(idx, STM_OK);
         (void)st_settle(fs, 32u);
         STM_ASSERT_FALSE(st_owes(fs));
-        STM_ASSERT_OK(stm_fs_write(fs, 1, 90001u, 0, chunk, BYTES));
+        STM_ASSERT_OK(stm_fs_write(fs, 1, w, 0, chunk, BYTES));
         st_files_are(fs, 1, FILES, 0xb2);
         st_done(fs);
     }

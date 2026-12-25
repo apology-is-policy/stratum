@@ -5625,7 +5625,11 @@ STM_TEST(ctl_what_deleted_snapshots_owe_is_told)
     metrics_fixture f = make_metrics_fixture("ctl_owed", 1000);
     stm_snapshot_index *idx = stm_sync_snapshot_index(stm_fs_sync_for_test(f.fs));
     uint64_t snap = 0;
+    static uint8_t b[4096];
+    memset(b, 0x71, sizeof b);
+    STM_ASSERT_OK(stm_fs_write(f.fs, 1, 700u, 0, b, sizeof b));
     STM_ASSERT_OK(stm_fs_create_snapshot(f.fs, 1, "s", 1, &snap));
+    STM_ASSERT_OK(stm_fs_write(f.fs, 1, 700u, 0, b, sizeof b));
     stm_fs_set_lists_step_for_test(f.fs, STM_FS_LISTS_NO_STEP);
     STM_ASSERT_OK(stm_fs_delete_snapshot(f.fs, snap, NULL));
     stm_fs_set_lists_step_for_test(f.fs, 0);

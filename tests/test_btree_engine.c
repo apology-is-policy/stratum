@@ -10409,15 +10409,17 @@ STM_TEST(engine_a_root_keeps_an_only_child_that_does_not_read) {
     STM_ASSERT_OK(stm_btree_engine_debt_get(eng, &whole));
     STM_ASSERT_EQ(whole.height, 3u);
     stm_btree_engine_destroy(eng);
-    uint64_t children = 0;
+    unr_nodes child = { .n = 0 };
     for (size_t i = 1; i < l.n; i++) {              /* the root is the first */
         unr_flip(&ms, l.v[i]);
         eng = unr_open(&ms, &cx, rp, gen, rc, false);
-        if (stm_btree_engine_debt_get(eng, &d) != STM_OK) children++;
-        else                                              unr_flip(&ms, l.v[i]);
+        if (stm_btree_engine_debt_get(eng, &d) != STM_OK) child.v[child.n++] = l.v[i];
         stm_btree_engine_destroy(eng);
+        unr_flip(&ms, l.v[i]);
     }
+    const uint64_t children = child.n;
     STM_ASSERT_TRUE(children >= 2u && children == whole.internal - 1u);
+    for (size_t i = 0; i < child.n; i++) unr_flip(&ms, child.v[i]);
     eng = unr_open(&ms, &cx, rp, gen, rc, true);
     for (uint64_t left = children; left != 0u; left--) {
         STM_ASSERT_OK(stm_btree_engine_cut_unreadable(eng, "0", 1, "z", 1, 1u, &cut));
@@ -10513,12 +10515,16 @@ STM_TEST(engine_what_the_debt_left_out_stays_out_of_reach) {
             free(v);
             v = NULL;
         }
-        static const stm_status others[] = { STM_EBUSY, STM_EAGAIN, STM_ENOMEM };
+        /* A device's busy is the engine's try-again (btnode_io.c). */
+        static const struct { stm_status dev, told; } others[] = {
+            { STM_EBUSY, STM_EAGAIN }, { STM_EAGAIN, STM_EAGAIN },
+            { STM_ENOMEM, STM_ENOMEM },
+        };
         for (size_t i = 0; i < 3u; i++) {
             ms.read_skip = leg == 2 ? 1u : 0u;
             fail_reads(&ms, 1u);
-            ms.read_fail = others[i];
-            STM_ASSERT_ERR(stm_btree_engine_debt_get(eng, &d), others[i]);
+            ms.read_fail = others[i].dev;
+            STM_ASSERT_ERR(stm_btree_engine_debt_get(eng, &d), others[i].told);
             STM_ASSERT_EQ(ms.read_fail_left, 0u);
             STM_ASSERT_FALSE(stm_btree_engine_leaves_out(eng));
         }
