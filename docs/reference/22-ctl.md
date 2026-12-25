@@ -220,6 +220,7 @@ request in hand. Any other answer stops nothing:
 | Answer | Means | Asked again |
 |---|---|---|
 | EIO | the commit failed; or it went through, and some earlier write was lost to a damaged record of its file and no fsync has said so | goes through when only that loss was in the way |
+| ENOSPC | the pool, or a device under it, has no room for what is buffered | goes through once there is room |
 | EROFS | the pool is wedged: an earlier commit failed on the device, and the daemon takes no more writes | the same for ever; what is not on the disk by now is lost |
 
 A read-only daemon has nothing to save and stops. Each open is for reading or for writing, not both. The

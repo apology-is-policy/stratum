@@ -3615,7 +3615,7 @@ STM_TEST(sync_multi_a_mirrors_drain_starts_at_the_front_again) {
         /* Lost where it is written first, then refused in a trial. */
         stm_bdev_inject_write_range(bds[1], lo * 4096u,
                                     i < 2u ? (lo + 2u * (uint64_t)RUN) * 4096u : 0);
-        stm_sync_drain_begin(s);
+        stm_sync_drain_begin(s, 0u);
         const stm_status ws = stm_sync_write_extent(s, 1, 9u, 0, buf, sizeof buf);
         stm_sync_drain_end(s);
         STM_ASSERT_EQ(ws, i < 2u ? STM_EIO : STM_OK);
@@ -3649,7 +3649,7 @@ STM_TEST(sync_multi_a_drain_counts_the_pieces_it_lost) {
     for (unsigned nth = 1; nth < 4u; nth++) {
         const uint64_t before = stm_sync_pending_free_blocks(s);
         stm_bdev_inject_fail_after(bds[1], nth);
-        stm_sync_drain_begin(s);
+        stm_sync_drain_begin(s, 0u);
         STM_ASSERT_ERR(stm_sync_write_extent(s, 1, 9u, 0, buf, sizeof buf), STM_EIO);
         stm_sync_drain_end(s);
         STM_ASSERT_EQ(stm_sync_drain_spent(s), (uint64_t)nth);

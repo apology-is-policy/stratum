@@ -256,6 +256,8 @@ typedef struct {
 typedef struct {
     bool unwritable;        /* it failed on one of the file's own records */
     bool changed;           /* a piece landed, or a record was promoted */
+    bool promoted;          /* the latter */
+    uint64_t done;          /* where the pieces that landed end, or 0 */
 } fs_cover_fate;
 
 /* An inode's extent range in the durable tree: its leaves, counted up to
@@ -269,6 +271,15 @@ typedef struct {
 /* What a failed drain of the whole buffer leaves: any commit's, bytes for the next one;
  * a halt's too, which was to be the last (stm_fs_commit_all); the unmount's, nothing. */
 typedef enum { FS_DRAIN_ANY, FS_DRAIN_HALT, FS_DRAIN_UNMOUNT } fs_drain_kind;
+
+/* What a drain keeps over its runs, and a commit over all of its drains. */
+typedef struct {
+    bool       commit;      /* a commit follows it, which gives back what it lost */
+    bool       before;      /* none does, and a place was lost since the last one */
+    bool       refused;     /* a device has refused a run */
+    unsigned   waits;       /* the places whose blocks wait for a commit */
+    stm_status over;        /* what a device's refusal ended it with */
+} fs_drain_pass;
 
 struct stm_fs {
     /* P9.5-PARALLEL-3 impl-1: the big-fs-lock from PARALLEL-2 baseline
@@ -341,8 +352,7 @@ struct stm_fs {
     uint32_t werr_stderr_lines;  /* taken by stderr, with no sink */
     uint64_t held_told_gen;      /* fs_note_held */
     fs_drain_kind drain_kind;    /* what follows the drains that run now */
-    bool drain_once;             /* the drains that run now are one commit's */
-    stm_status drain_over;       /* what one of those ended with, once a device refused it */
+    fs_drain_pass *drain_commit; /* what those of one commit share, or NULL */
     uint64_t drain_left_gen;     /* fs_admit_left; under the buffer's mutex */
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     bool left_unadmitted;        /* the unmount goes on past that: no check of the stores */
@@ -580,6 +590,7 @@ struct stm_fs {
     _Atomic(stm_status) fail_drains;
     atomic_uint fail_drains_skip;    /* drain writes run before it */
     atomic_uint refuse_admits;       /* admissions to refuse, each once */
+    atomic_uint refuse_spends;       /* the same of drains that claim anew */
     atomic_uint refuse_ops;          /* ... and after the commit too */
     atomic_uint refuse_in_span;      /* ... of those made inside a span */
     atomic_uint refuse_migrate_asks; /* cold migrate gate asks to refuse */
@@ -3160,11 +3171,12 @@ static void fs_werr_event_locked(stm_fs *fs, const char *line, bool always)
     fprintf(stderr, "STRATUM-FS: %s\n", line);
 }
 
-static stm_status fs_flush_drain_cb(void *user, uint64_t ds, uint64_t ino,
-                                        uint64_t off, uint64_t len,
-                                        const void *data,
-                                        const stm_dirty_buffer_drain_view *view,
-                                        uint64_t *out_end);
+/* Write out what is buffered: an inode's, a dataset's or all of it. `follows`: the caller
+ * commits next. `all`: for the room it holds against its drain; one run that no place
+ * takes does not keep the others'. */
+typedef enum { FS_DRAIN_INO, FS_DRAIN_DATASET, FS_DRAIN_POOL } fs_drain_of;
+static stm_status fs_drain_once(stm_fs *fs, fs_drain_of of, uint64_t ds, uint64_t ino,
+                                bool follows, bool all);
 /* Start an epoch: every present dataset's engine debt as it stands,
  * no claims, and device 0's available space and stores as this commit
  * left them. A dataset whose engine is closed keeps the worst case of
@@ -3193,6 +3205,7 @@ static void fs_admit_reset(stm_fs *fs)
     stm_snapshot_index_lists_stats(stm_sync_snapshot_index(fs->sync), &lists);
     if (lists.again != fs->check_again) check_stores = false;
     fs->check_again = lists.again;
+    fs->left_unadmitted = false;
 #endif
     if (s == STM_OK) s = stm_sync_meta_stores(fs->sync, &stores);
     if (s == STM_OK) s = stm_sync_meta_free_runs(fs->sync, &runs);
@@ -3625,8 +3638,7 @@ static void fs_press_lock(stm_fs *fs)
  * a failed commit is crash-equivalent (R154) and wedges. */
 static stm_status fs_press_commit(stm_fs *fs)
 {
-    stm_status s = stm_dirty_buffer_drain_all(fs->dirty_buffer,
-                                              fs_flush_drain_cb, fs);
+    stm_status s = fs_drain_once(fs, FS_DRAIN_POOL, 0, 0, true, false);
     if (s != STM_OK) return STM_ENOSPC;
     s = fs_sync_commit(fs);
     if (s != STM_OK) {
@@ -3651,9 +3663,7 @@ static stm_status fs_press_sweep(stm_fs *fs, uint64_t *by, bool *more)
     *more = false;
     if (stm_sync_pending_freed_by(fs->sync, *by) == 0u && !fs_lists_owe(fs))
         return STM_OK;
-    if (stm_dirty_buffer_drain_all(fs->dirty_buffer, fs_flush_drain_cb, fs) !=
-        STM_OK)
-        return STM_ENOSPC;
+    if (fs_drain_once(fs, FS_DRAIN_POOL, 0, 0, true, false) != STM_OK) return STM_ENOSPC;
     const uint64_t steps = fs->lists_steps;
     if (fs_post_inode_free_reclaim_locked(fs, &swept)) {
         fs_mark_wedged_locked(fs);
@@ -4348,14 +4358,26 @@ static void fs_iou_unnote_locked(stm_fs *fs, const fs_ext_claim *x)
  * again, however many fail. What those may use of it is the entry in the
  * allocator's tree of blocks a write was tried of, which the drains after the
  * first no longer spend (sync_write_is_unsure); that one is in what the inserts
- * claimed beyond their need. Where a record changed, the next spends again, short
- * by at most what this one took. */
-static void fs_iou_unspent(stm_fs *fs, const fs_ext_claim *need, bool changed)
+ * claimed beyond their need. Where pieces landed, from `lo` on, all is admitted still
+ * but what a write of those takes; a record promoted may have taken any of it. The next
+ * spends again, short by at most what this one took. */
+static void fs_iou_unspent(stm_fs *fs, const fs_ext_claim *need, uint64_t lo,
+                           const fs_cover_fate *fate)
 {
     pthread_mutex_lock(&fs->admit_mu);
-    if (!changed) {
+    if (fate->changed && !fate->promoted) {
+        const fs_ext_claim used = fs_span_ext(need->ds, need->ino, lo, fate->done);
+        fs_ext_claim back = *need;
+        back.puts   = fs_sat_sub(back.puts, used.puts);
+        back.frag   = fs_sat_sub(back.frag, used.frag);
+        back.pieces = fs_sat_sub(back.pieces, used.pieces);
+        back.dels   = fs_sat_sub(back.dels, used.dels);
+        back.drops  = fs_sat_sub(back.drops, used.drops);
+        (void)fs_iou_note_locked(fs, &back);
+    } else if (!fate->changed) {
         (void)fs_iou_note_locked(fs, need);
-    } else {
+    }
+    if (fate->changed) {
         fs_iou *u = fs_iou_find(fs, need->ds, need->ino);
         if (u) fs_ext_add(&u->failed, need);
     }
@@ -4415,7 +4437,10 @@ static stm_status fs_iou_spend(stm_fs *fs, const fs_ext_claim *need)
     }
 #endif
     stm_status s = STM_OK;
-    if (short_of)
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (short_of && fs_take_count(&fs->refuse_spends)) s = STM_ENOSPC;
+#endif
+    if (short_of && s == STM_OK)
         s = fs_admit_claims_locked(fs, NULL, 0u, &rest, 1u, &zg, true, false);
     if (s == STM_OK && u) {
         u->c.puts   = fs_sat_sub(u->c.puts, need->puts);
@@ -4831,11 +4856,11 @@ static stm_status stm_fs_commit_inner(stm_fs *fs,
     /* CF-4 C: fs_flush_all_locked reclaims-on-ENOSPC internally (sweeps
      * deferred PENDING + re-drains), so a flush shortfall recoverable from
      * un-swept freed blocks is handled here without an extra retry. */
+    fs_drain_pass pass = { .commit = true };
     fs->drain_kind = all ? FS_DRAIN_HALT : FS_DRAIN_ANY;
-    fs->drain_once = true;
-    fs->drain_over = STM_OK;
+    fs->drain_commit = &pass;
     stm_status fr = fs_flush_all_locked(fs);
-    fs->drain_once = false;
+    fs->drain_commit = NULL;
     fs->drain_kind = FS_DRAIN_ANY;
     if (fr != STM_OK) {
         stm_rwlock_unlock(&fs->global);
@@ -5018,7 +5043,7 @@ static stm_status fs_cover_big_record_locked(stm_fs *fs, uint64_t ds,
         if (bad && fate) fate->unwritable = true;
         return pz;
     }
-    if (fate) fate->changed = true;
+    if (fate) fate->changed = fate->promoted = true;
     *promoted_at = e->off;
     *again = true;
     return STM_OK;
@@ -5080,9 +5105,12 @@ static stm_status fs_write_covering_split_locked(stm_fs *fs, uint64_t ds,
                                                 buf + (cur - a_off),
                                                 (size_t)(piece_end - cur));
         if (ws != STM_OK) return ws;
-        if (fate) fate->changed = true;
         cur = piece_end;
         *out_done = cur;
+        if (fate) {
+            fate->changed = true;
+            fate->done = cur;
+        }
     }
     return STM_OK;
 }
@@ -5151,7 +5179,7 @@ static stm_status fs_write_extent_aligned_locked(stm_fs *fs,
                                                        fs_cover_fate *fate)
 {
     *out_written = 0;
-    if (fate) *fate = (fs_cover_fate){ false, false };
+    if (fate) *fate = (fs_cover_fate){ 0 };
     if (len == 0u) return STM_OK;
     const uint64_t BLK = 4096u;
     const uint64_t BOUND = (uint64_t)STM_FS_RECORDSIZE_MAX * 4u;
@@ -5587,19 +5615,40 @@ static bool fs_admit_left(stm_fs *fs, uint64_t left, uint64_t span)
     return false;
 }
 
+/* The most blocks a place can lose: one write call's, for a recordsize, and never more
+ * than all that is buffered is charged. */
+static uint64_t fs_drain_place(stm_fs *fs)
+{
+    const uint64_t most = fs->charge_factor * ((uint64_t)STM_FS_RECORDSIZE_MAX / 4096u) + 1u;
+    const uint64_t held = stm_sync_dirty_reserved(fs->sync);
+    return held < most ? held : most;
+}
+
+/* Whether the pool can lose another place and still hold all that is buffered and the
+ * two places that the next commit loses before it asks. */
+#define FS_DRAIN_SPARE 3u
+static bool fs_drain_spare(stm_fs *fs)
+{
+    return stm_sync_dirty_fits(fs->sync, FS_DRAIN_SPARE * fs_drain_place(fs));
+}
+
 /* Whether the run that failed is worth another place at once: a device refused it
  * where it was, at the trial, and the next place lies behind that one; or at the write
  * itself, after which every place is tried first. What else fails a drain (the index,
- * the room) fails it anywhere. `waits` counts the places whose blocks wait for a
- * commit, in this drain, or in a pass that makes room, over all its runs. A second one
- * ends it, but for two. The unmount's goes on whatever it loses, since the bytes are
- * lost where it ends. A halt's failure leaves the fs serving: it goes on, also to the
- * second, only while the free blocks hold all that is buffered and FS_HALT_SPARE more
- * places of up to `need` blocks: the one it goes on to, and the two that the next
- * commit loses before it asks. A place cut out of a gap leaves one free run more, which
- * has to fit first; where it does not, the next is one that needs no cut. */
-#define FS_HALT_SPARE 3u
-static fs_drain_next fs_drain_goes_on(stm_fs *fs, unsigned *waits, uint64_t need,
+ * the room) fails it anywhere. A place whose blocks wait for a commit is lost until
+ * then, and what each drain may lose is bounded, `own` for the run:
+ *
+ *   the unmount's    nothing bounds it: the bytes are lost where it ends
+ *   a halt's         while the pool has it to spare (fs_drain_spare), since the fs
+ *                    serves on where the halt fails
+ *   a commit's       two for a run, and two for all of its runs where the pool has no
+ *                    more to spare
+ *   any other        two; since no commit gives them back, none but what the pool has to
+ *                    spare once one was lost since the last commit
+ *
+ * A place cut out of a gap leaves one free run more, which has to fit first; where it
+ * does not, the next is one that needs no cut. */
+static fs_drain_next fs_drain_goes_on(stm_fs *fs, fs_drain_pass *pass, unsigned *own,
                                       bool room)
 {
     const bool lost = stm_sync_drain_lost(fs->sync);
@@ -5612,12 +5661,16 @@ static fs_drain_next fs_drain_goes_on(stm_fs *fs, unsigned *waits, uint64_t need
     }
     if (!lost && s == STM_ENOENT) return FS_DRAIN_FAILED;
     if (stm_sync_drain_spent(fs->sync) == 0u) return FS_DRAIN_GOES_ON;
-    ++*waits;
+    ++*own;
+    pass->waits++;
     if (fs->drain_kind == FS_DRAIN_UNMOUNT) return FS_DRAIN_GOES_ON;
     if (!room) return FS_DRAIN_REFUSED;
-    return (fs->drain_kind == FS_DRAIN_HALT
-                ? stm_sync_dirty_fits(fs->sync, FS_HALT_SPARE * need) : *waits < 2u)
-               ? FS_DRAIN_GOES_ON : FS_DRAIN_REFUSED;
+    if (fs->drain_kind != FS_DRAIN_HALT) {
+        if (*own >= 2u) return FS_DRAIN_REFUSED;
+        if (pass->waits < 2u && !pass->before) return FS_DRAIN_GOES_ON;
+        if (!pass->commit && pass->waits >= 2u) return FS_DRAIN_REFUSED;
+    }
+    return fs_drain_spare(fs) ? FS_DRAIN_GOES_ON : FS_DRAIN_REFUSED;
 }
 
 /* SWISS-4q-flush drain callback: each buffered range becomes one
@@ -5631,11 +5684,9 @@ static fs_drain_next fs_drain_goes_on(stm_fs *fs, unsigned *waits, uint64_t need
  * internally; lock order fs->global → per-inode-mutex → dbuf->mu
  * → sync->lock holds. See header doctrine block lines 23-39.
  *
- * `pass` is NULL, or what a drain that makes room (fs_drain_room_once) keeps over its
- * runs: whether a device has refused one, and the places it lost. */
-typedef struct { bool refused; unsigned waits; } fs_room_pass;
-
-static stm_status fs_drain_run(stm_fs *fs, fs_room_pass *pass, uint64_t ds, uint64_t ino,
+ * `all`: a drain that makes room (fs_drain_room_once) goes on past a run no place takes. */
+static stm_status fs_drain_run(stm_fs *fs, fs_drain_pass *pass, bool all,
+                               uint64_t ds, uint64_t ino,
                                uint64_t off, uint64_t len, const void *data,
                                const stm_dirty_buffer_drain_view *view,
                                uint64_t *out_end)
@@ -5643,14 +5694,21 @@ static stm_status fs_drain_run(stm_fs *fs, fs_room_pass *pass, uint64_t ds, uint
     stm_status drc;
     bool spent = false;
     uint64_t at = off;          /* what lies before it, an earlier place holds */
-    fs_cover_fate fate = { false, false };
+    uint64_t from = 0;          /* where its cover begins */
+    fs_cover_fate fate = { 0 };
     fs_ext_claim need = { .ds = ds, .ino = ino };
     /* A commit whose drain a device has ended loses no more: a device out of room answers
      * as the pool does, so the commit tries again (fs_try_reclaiming), and each try, and
-     * each drain that makes room for one, would begin with a place of its own. */
-    if (fs->drain_once && fs->drain_over != STM_OK) {
+     * each drain that makes room for one, would begin with a place of its own. A drain
+     * that no commit follows leaves the next one its room (fs_drain_goes_on); the op it
+     * runs for is out of room, and commits for more. */
+    if (fs->drain_commit && pass->over != STM_OK) {
         stm_dirty_buffer_view_end_pass(view);
-        return fs->drain_over;
+        return pass->over;
+    }
+    if (pass->before && !fs_drain_spare(fs)) {
+        stm_dirty_buffer_view_end_pass(view);
+        return STM_ENOSPC;
     }
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     drc = atomic_load_explicit(&fs->fail_drains, memory_order_acquire);
@@ -5659,10 +5717,10 @@ static stm_status fs_drain_run(stm_fs *fs, fs_room_pass *pass, uint64_t ds, uint
     } else
 #endif
     {
-        const unsigned places = pass && pass->refused          ? 1u
+        const unsigned places = all && pass->refused           ? 1u
                               : fs->drain_kind != FS_DRAIN_ANY ? FS_LAST_DRAIN_PLACES
                                                                : FS_DRAIN_PLACES;
-        unsigned own = 0, *const waits = pass ? &pass->waits : &own;
+        unsigned own = 0;
         bool over = false;
         for (unsigned place = 1u; ; place++) {
             /* The write spends what its inserts admitted, and the blocks its
@@ -5670,15 +5728,25 @@ static stm_status fs_drain_run(stm_fs *fs, fs_room_pass *pass, uint64_t ds, uint
             uint64_t lo = 0, hi = 0;
             size_t landed = 0;
             const uint64_t left = off + len - at;
-            fate = (fs_cover_fate){ false, false };
+            fate = (fs_cover_fate){ 0 };
             spent = false;
             drc = fs_cover_span_locked(fs, ds, ino, at, left, &lo, &hi);
             if (drc != STM_OK) break;
+            from = lo;
             need = fs_span_ext(ds, ino, lo, hi);
             drc = fs_iou_spend(fs, &need);
-            if (drc != STM_OK) break;
-            spent = true;
-            stm_sync_drain_begin(fs->sync);
+            spent = drc == STM_OK;
+            if (!spent) {
+                /* The unmount's bytes are lost where it ends: it writes unadmitted. */
+                if (fs->drain_kind != FS_DRAIN_UNMOUNT) break;
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+                fs->left_unadmitted = true;
+#endif
+            }
+            /* A halt that loses a place with none to spare ends there: a bad block is
+             * not to cost it one. */
+            stm_sync_drain_begin(fs->sync, fs->drain_kind == FS_DRAIN_HALT
+                                               ? FS_DRAIN_SPARE * fs_drain_place(fs) : 0u);
             drc = fs_write_extent_aligned_locked(fs, ds, ino, at,
                                                  (const uint8_t *)data + (at - off),
                                                  (size_t)left, &landed, view,
@@ -5687,11 +5755,9 @@ static stm_status fs_drain_run(stm_fs *fs, fs_room_pass *pass, uint64_t ds, uint
             at += landed;
             const bool room = fs_admit_left(fs, stm_sync_drain_spent(fs->sync), hi - lo);
             if (drc == STM_OK) break;
-            const uint64_t blocks = (hi - lo) / 4096u;
-            const fs_drain_next next =
-                fs_drain_goes_on(fs, waits, fs->charge_factor * blocks + 1u, room);
+            const fs_drain_next next = fs_drain_goes_on(fs, pass, &own, room);
             if (next == FS_DRAIN_GOES_ON && place < places) {
-                fs_iou_unspent(fs, &need, fate.changed);
+                if (spent) fs_iou_unspent(fs, &need, from, &fate);
                 continue;
             }
             over = next != FS_DRAIN_FAILED;
@@ -5701,10 +5767,10 @@ static stm_status fs_drain_run(stm_fs *fs, fs_room_pass *pass, uint64_t ds, uint
          * follows, whatever the others' runs would do. A drain that makes room has their
          * charges to gain, and asks one place each until a second is refused. */
         if (over || (drc == STM_EIO && !fate.unwritable)) {
-            if (!pass || pass->refused || pass->waits >= 2u)
+            if (!all || pass->refused || pass->waits >= 2u)
                 stm_dirty_buffer_view_end_pass(view);
-            if (pass) pass->refused = true;
-            fs->drain_over = drc;
+            pass->refused = true;
+            pass->over = drc;
         }
     }
     /* A run whose write fails on one of its file's records (one off the
@@ -5728,38 +5794,39 @@ static stm_status fs_drain_run(stm_fs *fs, fs_room_pass *pass, uint64_t ds, uint
         return STM_OK;
     }
     if (drc != STM_OK) {
-        if (spent) fs_iou_unspent(fs, &need, fate.changed);
+        if (spent) fs_iou_unspent(fs, &need, from, &fate);
         fs_note_held(fs, ds, ino, off, len, drc);
     }
     return drc;
 }
+
+typedef struct { stm_fs *fs; fs_drain_pass *pass; bool all; } fs_drain_arg;
 
 static stm_status fs_flush_drain_cb(void *user, uint64_t ds, uint64_t ino,
                                     uint64_t off, uint64_t len, const void *data,
                                     const stm_dirty_buffer_drain_view *view,
                                     uint64_t *out_end)
 {
-    return fs_drain_run(user, NULL, ds, ino, off, len, data, view, out_end);
+    const fs_drain_arg *d = user;
+    return fs_drain_run(d->fs, d->pass, d->all, ds, ino, off, len, data, view, out_end);
 }
 
-typedef struct { stm_fs *fs; fs_room_pass pass; } fs_room_drain;
-
-static stm_status fs_room_drain_cb(void *user, uint64_t ds, uint64_t ino,
-                                   uint64_t off, uint64_t len, const void *data,
-                                   const stm_dirty_buffer_drain_view *view,
-                                   uint64_t *out_end)
+static stm_status fs_drain_once(stm_fs *fs, fs_drain_of of, uint64_t ds, uint64_t ino,
+                                bool follows, bool all)
 {
-    fs_room_drain *d = user;
-    return fs_drain_run(d->fs, &d->pass, ds, ino, off, len, data, view, out_end);
+    fs_drain_pass own = {
+        .commit = follows, .before = !follows && stm_sync_drain_lost_now(fs->sync),
+    };
+    fs_drain_arg d = { fs, fs->drain_commit ? fs->drain_commit : &own, all };
+    stm_dirty_buffer *b = fs->dirty_buffer;
+    return of == FS_DRAIN_INO ? stm_dirty_buffer_drain_ino(b, ds, ino, fs_flush_drain_cb, &d)
+         : of == FS_DRAIN_DATASET ? stm_dirty_buffer_drain_dataset(b, ds, fs_flush_drain_cb, &d)
+                                  : stm_dirty_buffer_drain_all(b, fs_flush_drain_cb, &d);
 }
 
-/* Write out what is buffered for the room it holds against its drain: one run that no
- * place takes does not keep the others'. */
-static stm_status fs_drain_room_once(stm_fs *fs, void *arg)
+static stm_status fs_drain_room_once(stm_fs *fs, bool follows)
 {
-    (void)arg;
-    fs_room_drain d = { fs, { false, 0u } };
-    return stm_dirty_buffer_drain_all(fs->dirty_buffer, fs_room_drain_cb, &d);
+    return fs_drain_once(fs, FS_DRAIN_POOL, 0, 0, follows, true);
 }
 
 /* Run `attempt`; out of room, again as long as a commit since it began may have
@@ -5783,8 +5850,7 @@ static stm_status fs_try_reclaiming(stm_fs *fs,
 static stm_status fs_drain_ino_once(stm_fs *fs, void *arg)
 {
     const uint64_t *of = arg;                       /* the dataset, the ino */
-    return stm_dirty_buffer_drain_ino(fs->dirty_buffer, of[0], of[1],
-                                      fs_flush_drain_cb, fs);
+    return fs_drain_once(fs, FS_DRAIN_INO, of[0], of[1], false, false);
 }
 
 /* Flush one inode's buffered ranges. Caller holds the outer fs lock
@@ -5809,7 +5875,7 @@ static stm_status fs_flush_ino_locked(stm_fs *fs, uint64_t ds, uint64_t ino)
 static stm_status fs_drain_all_once(stm_fs *fs, void *arg)
 {
     (void)arg;
-    return stm_dirty_buffer_drain_all(fs->dirty_buffer, fs_flush_drain_cb, fs);
+    return fs_drain_once(fs, FS_DRAIN_POOL, 0, 0, fs->drain_kind == FS_DRAIN_UNMOUNT, false);
 }
 
 /* Flush every inode's buffered ranges. Caller holds fs->global
@@ -5822,17 +5888,22 @@ static stm_status fs_flush_all_locked(stm_fs *fs)
     return fs_try_reclaiming(fs, fs_drain_all_once, NULL);
 }
 
+static stm_status fs_drain_for_room(stm_fs *fs, void *arg)
+{
+    (void)arg;
+    return fs_drain_room_once(fs, false);
+}
+
 /* The same for an op out of room, which asks again also where a run stays behind. */
 static stm_status fs_flush_room_locked(stm_fs *fs)
 {
-    return fs_try_reclaiming(fs, fs_drain_room_once, NULL);
+    return fs_try_reclaiming(fs, fs_drain_for_room, NULL);
 }
 
 static stm_status fs_drain_dataset_once(stm_fs *fs, void *arg)
 {
     const uint64_t *ds = arg;
-    return stm_dirty_buffer_drain_dataset(fs->dirty_buffer, *ds,
-                                          fs_flush_drain_cb, fs);
+    return fs_drain_once(fs, FS_DRAIN_DATASET, *ds, 0, false, false);
 }
 
 /* Flush one dataset's buffered ranges, as fs_flush_all_locked. */
@@ -7750,7 +7821,7 @@ void stm_fs_set_filled_hook_for_test(stm_fs *fs, stm_fs_pressed_hook fn,
 
 stm_status stm_fs_drain_for_test(stm_fs *fs)
 {
-    return stm_dirty_buffer_drain_all(fs->dirty_buffer, fs_flush_drain_cb, fs);
+    return fs_drain_once(fs, FS_DRAIN_POOL, 0, 0, false, false);
 }
 
 void stm_fs_refuse_span_admissions_for_test(stm_fs *fs, uint32_t n)
@@ -7792,6 +7863,11 @@ void stm_fs_set_promote_step_hook_for_test(stm_fs *fs,
 void stm_fs_fail_drains_for_test(stm_fs *fs, stm_status fail)
 {
     stm_fs_fail_drains_after_for_test(fs, fail, 0u);
+}
+
+void stm_fs_refuse_drain_claims_for_test(stm_fs *fs, uint32_t n)
+{
+    atomic_store_explicit(&fs->refuse_spends, n, memory_order_relaxed);
 }
 
 void stm_fs_refuse_admissions_for_test(stm_fs *fs, uint32_t n)
@@ -9492,7 +9568,7 @@ static bool fs_reclaim_on_enospc_locked(stm_fs *fs, fs_since since,
     const bool flush = by == FS_DUE_ALL && !fs_reclaim_due(fs, by) &&
                        stm_sync_dirty_reserved(fs->sync) != 0u;
     /* No round after one that failed: its own drain would. */
-    if (flush && fs_drain_room_once(fs, NULL) != STM_OK) return true;
+    if (flush && fs_drain_room_once(fs, false) != STM_OK) return true;
     if (!fs_reclaim_due(fs, FS_DUE_ALL)) {
 #ifdef STRATUM_BUILD_TESTING_HOOKS
         if (fs->none_due_hook) fs->none_due_hook(fs->none_due_hook_arg);
@@ -9537,7 +9613,7 @@ static bool fs_reclaim_on_enospc_locked(stm_fs *fs, fs_since since,
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     if (fs->reclaim_hook) fs->reclaim_hook(true, fs->reclaim_hook_arg);
 #endif
-    const stm_status predrain = fs_drain_room_once(fs, NULL);
+    const stm_status predrain = fs_drain_room_once(fs, true);
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     atomic_fetch_add_explicit(&fs->reclaim_drains, 1u, memory_order_relaxed);
 #endif
@@ -14526,8 +14602,7 @@ static stm_status fs_promote_ino_bounded(stm_fs *fs, uint64_t ds, uint64_t ino,
         /* The raw drain, not fs_flush_ino_locked: its reclaim on
          * STM_ENOSPC drains and commits the whole pool, which a login must
          * not do. Its ENOSPC stops the pass. */
-        rc = stm_dirty_buffer_drain_ino(fs->dirty_buffer, ds, ino,
-                                        fs_flush_drain_cb, fs);
+        rc = fs_drain_once(fs, FS_DRAIN_INO, ds, ino, false, false);
         if (rc == STM_OK) {
             fs_promote_gate_ctx g = { .fs = fs, .ds = ds, .ino = ino,
                                       .mode = FS_PROMOTE_SPAN };

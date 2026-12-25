@@ -325,27 +325,45 @@ allocator's tree for each piece of it, and so does one given back by a trial whe
 other writers have fenced it since. An insert claims a piece for each block twice,
 where its drain needs that once, which holds the generation's first loss; every later
 one is asked for (`fs_admit_left`), whatever failed after the loss, the index step too
-(`fs_what_an_index_step_loses_is_admitted`), and a refusal ends the drain. A drain ends
-with the second place whose blocks wait for a commit
-(`fs_a_drain_loses_two_runs_at_most`), and one that makes room with the second over all
-its files (`fs_a_flush_for_room_loses_two_places_at_most`), but for two.
+(`fs_what_an_index_step_loses_is_admitted`), and a refusal ends the drain. Where pieces of
+a run landed, what those cannot have used is given back too, so that the rest finds its
+claims where the metadata area has no more
+(`fs_what_a_part_left_of_its_claims_serves_the_rest`).
 
+A place whose blocks wait for a commit is lost until then, and what a drain may lose is
+bounded (`fs_drain_goes_on`). The measure is one place to spare (`fs_drain_spare`): the
+free blocks hold all that is buffered and three places more (`FS_DRAIN_SPARE`), the next
+one and the two that the next commit loses before it asks, each as long as the longest
+write of any run (`fs_drain_place`), since the next commit may lose them for another file.
+
+- A commit's drain. It loses two for a run (`fs_a_drain_loses_two_runs_at_most`), and two
+  over all its runs where the pool has none to spare
+  (`fs_a_commit_short_of_room_loses_two_places_over_its_files`).
+- A drain that no commit follows, one that makes room or that an op wants out of its way.
+  It loses two over all its files (`fs_a_flush_for_room_loses_two_places_at_most`). Nothing
+  gives them back but a commit, so once a place was lost since the last one, such a drain
+  writes only while the pool has places to spare, and answers `STM_ENOSPC` where it has
+  none; its op then commits, which is a drain of the kind above
+  (`fs_a_flush_no_commit_follows_leaves_the_next_one_its_room`).
 - A halt's. Where it fails, the daemon goes on serving, so it leaves the room behind:
-  it goes on, also to its second place, only while the free blocks hold all that is
-  buffered and three places more (`FS_HALT_SPARE`), the one it goes on to and the two
-  that the next commit loses before it asks. So a commit after one more that failed
-  finds the room for everything
-  (`fs_a_halt_that_fails_leaves_two_commits_their_room`, and with the free blocks in
+  it goes on, also to its second place, only while the pool has places to spare. So a
+  commit after one more that failed finds the room for everything
+  (`fs_a_halt_that_fails_leaves_two_commits_their_room`, with a short file and a long one
+  `fs_a_halt_that_fails_leaves_the_longest_run_its_room`, and with the free blocks in
   runs of two, where a place and the bytes take the most,
-  `fs_a_halt_that_fails_in_a_pool_of_holes_leaves_two_commits_their_room`). Nothing
-  bounds what more failed commits than that use up, two places each.
+  `fs_a_halt_that_fails_in_a_pool_of_holes_leaves_two_commits_their_room`). Where it has
+  none to spare it tries each place first, or one bad block would end it
+  (`fs_a_halt_passes_by_a_bad_block`). The spare is no reservation: what is written after
+  the failed halt may take it, and nothing bounds what more failed commits than one use
+  up, two places each.
 - The unmount's. It has nothing to save the blocks for, and where it ends the bytes are
-  lost, so it goes on whatever it loses, also past an entry that is refused
-  (`fs_the_last_drain_goes_on_past_writes_a_device_refuses`).
+  lost, so it goes on whatever it loses, also past an entry or a claim that is refused
+  (`fs_the_last_drain_goes_on_past_writes_a_device_refuses`,
+  `fs_an_unmount_goes_on_past_a_claim_that_is_refused`).
 
 A device that is out of room answers a write as the pool does, and a commit that meets
 `STM_ENOSPC` reclaims and tries again. Once a device has ended a commit's drain, its
-later tries write nothing (`drain_over`): each would lose places of its own.
+later tries write nothing (`fs_drain_pass.over`): each would lose places of its own.
 
 What can still use
 the room up is a device that takes the trial and refuses the bytes after it,
