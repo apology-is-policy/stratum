@@ -1056,6 +1056,23 @@ static void stratumd_stderr_of(failing_run *r, const char *what,
     *rc = r->rc;
 }
 
+/* Every uberblock of the pool at g_tmp_path naming `cipher`. */
+static void stamp_pool_cipher(uint8_t cipher)
+{
+    stm_bdev_open_opts bo = stm_bdev_open_opts_default();
+    stm_bdev *d = NULL;
+    STM_ASSERT_OK(stm_bdev_open(g_tmp_path, &bo, &d));
+    if (!d) return;
+    for (uint32_t li = 0; li < STM_LABELS_PER_DEVICE; li++)
+        for (uint32_t si = 0; si < STM_UB_SLOTS_PER_LABEL; si++) {
+            stm_uberblock ub;
+            if (stm_sb_label_read(d, li, si, &ub) != STM_OK) continue;
+            ub.ub_cipher = cipher;
+            STM_ASSERT_OK(stm_sb_label_write(d, li, si, &ub));
+        }
+    stm_bdev_close(d);
+}
+
 /* Every uberblock of the pool at g_tmp_path re-stamped `version` (its csum
  * recomputed), or only the newest, written again as gen 40 in gen 40's
  * slot (label 0, slot 40). */
@@ -1135,6 +1152,50 @@ STM_TEST(p9_socket_stratumd_names_another_builds_pool) {
     }
     struct stat st;
     STM_ASSERT_TRUE(lstat(fs_path, &st) != 0 && errno == ENOENT);
+    STM_ASSERT_EQ(rmdir(dir), 0);
+}
+
+/* A pool, or a key file, sealed with a cipher this build does not have is told so:
+ * neither is damaged, and no other passphrase opens the key file. 2 is what the
+ * second cipher was before its MAC changed. */
+STM_TEST(p9_socket_stratumd_names_an_unknown_cipher) {
+    char dir[256];
+    snprintf(dir, sizeof dir, "%s/stm_socktest_cipher_XXXXXX", stm_test_dir());
+    STM_ASSERT_TRUE(mkdtemp(dir) != NULL);
+    char fs_path[sizeof dir + 16], key[sizeof dir + 16];
+    snprintf(fs_path, sizeof fs_path, "%s/fs.sock", dir);
+    snprintf(key, sizeof key, "%s/key", dir);
+    static char err[65536];
+    make_tmp("9p_sock_cipher");
+    stm_fs_format_opts fopts = default_format_opts();
+    STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
+    stamp_pool_cipher(2u);
+    STM_ASSERT_OK(stm_keyfile_generate_passphrase(key, "pw", 2));
+    int fd = open(key, O_RDWR);
+    STM_ASSERT_TRUE(fd >= 0);
+    const uint8_t two = 2u;
+    STM_ASSERT_EQ(pwrite(fd, &two, 1, 20), 1);
+    close(fd);
+    for (int leg = 0; leg < 2; leg++) {
+        atomic_bool stop;
+        atomic_init(&stop, false);
+        failing_run r;
+        memset(&r.opts, 0, sizeof r.opts);
+        r.opts.fs_path      = g_tmp_path;
+        r.opts.keyfile_path = leg == 0 ? g_key_path : key;
+        if (leg == 1) {
+            r.opts.keyfile_passphrase = "pw";
+            r.opts.keyfile_passphrase_len = 2;
+        }
+        r.opts.socket_path = fs_path;
+        r.opts.stop_flag   = &stop;
+        stm_status rc = STM_OK;
+        stratumd_stderr_of(&r, leg == 0 ? "pool" : "key", &rc, err, sizeof err);
+        STM_ASSERT_EQ((int)rc, (int)STM_ENOTSUPPORTED);
+        STM_ASSERT_EQ(strstr(err, "names a cipher") != NULL, leg == 0);
+        STM_ASSERT_EQ(strstr(err, "key is sealed with a cipher") != NULL, leg == 1);
+    }
+    STM_ASSERT_EQ(unlink(key), 0);
     STM_ASSERT_EQ(rmdir(dir), 0);
 }
 

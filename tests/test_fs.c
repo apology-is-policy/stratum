@@ -13773,7 +13773,8 @@ STM_TEST(fs_format_refused_leaves_the_old_pool) {
         { 0,                 room,                        false, STM_ENOSPC, 0 },
         { 32u * M,           32u * M - M - M / 2u,        false, STM_ENOSPC, 0 },
         { TEST_DEVICE_BYTES, TEST_BOOTSTRAP_BYTES,        true,  STM_EINVAL, 0 },
-        { TEST_DEVICE_BYTES, TEST_BOOTSTRAP_BYTES,        false, STM_EINVAL, 3 },
+        { TEST_DEVICE_BYTES, TEST_BOOTSTRAP_BYTES,        false, STM_EINVAL, 2 },
+        { TEST_DEVICE_BYTES, TEST_BOOTSTRAP_BYTES,        false, STM_EINVAL, 4 },
     };
     for (size_t i = 0; i < sizeof legs / sizeof legs[0]; i++) {
         stm_fs_format_opts o = default_format_opts();

@@ -90,7 +90,9 @@ static void compute_mac(const uint8_t k_mac[32],
     blake3_hasher_update(&h, lenbuf, sizeof lenbuf);
     blake3_hasher_update(&h, pt, pt_len);
     blake3_hasher_finalize(&h, out_tag, 16);
-    /* It holds the key and the plaintext's last bytes. */
+    /* It holds the key and the plaintext's last bytes. BLAKE3's own frames, which
+     * held the same, are not reached from here: the process has the pool's key in
+     * memory anyway while the pool is mounted. */
     stm_ct_memzero(&h, sizeof h);
 }
 

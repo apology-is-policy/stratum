@@ -138,7 +138,7 @@ STM_TEST(kfp1_a_cipher_nobody_has_is_no_wrong_passphrase)
         STM_ASSERT_EQ(pwrite(fd, &mode, 1, 20), 1);
         close(fd);
         stm_hybrid_keys k = {0};
-        STM_ASSERT_EQ(stm_keyfile_load_passphrase(TMP, "pw", 2, &k), STM_EBADVERSION);
+        STM_ASSERT_EQ(stm_keyfile_load_passphrase(TMP, "pw", 2, &k), STM_ENOTSUPPORTED);
     }
     unlink(TMP);
 }
