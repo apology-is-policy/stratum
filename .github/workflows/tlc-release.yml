@@ -1,0 +1,153 @@
+# Every RELEASE cfg of specs/ to its end, on GitHub's machines (tools/tlc-release.py):
+# one too slow for a job of 6 h goes on in the next stage from TLC's checkpoint, and
+# quorum_rest.cfg is cut into pieces besides. Before a release, by hand; or on a push
+# to tlc-release/<name>, which runs what the first line of the file .tlc-release names,
+# for as many seconds a stage as its second line says (every cfg, when there is none).
+# Six stages of 5 h 33 min. At most 14 jobs at once: the account's other runs need
+# machines too.
+name: tlc-release
+
+on:
+  workflow_dispatch:
+    inputs:
+      cfgs:
+        description: RELEASE cfgs, spaces between (empty means every one)
+        default: ''
+      cap:
+        description: seconds of TLC a stage
+        default: '20000'
+  push:
+    branches: ['tlc-release/**']
+
+jobs:
+  pieces:
+    name: the pieces
+    runs-on: ubuntu-24.04
+    outputs:
+      pieces: ${{ steps.p.outputs.pieces }}
+      cfgs: ${{ steps.p.outputs.cfgs }}
+      cap: ${{ steps.p.outputs.cap }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: tla2tools v1.7.4
+        run: |
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 -o /tmp/tla2tools.jar \
+              https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
+          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  /tmp/tla2tools.jar" \
+              | sha256sum -c -
+      - id: p
+        env:
+          CFGS: ${{ inputs.cfgs }}
+          CAP: ${{ inputs.cap }}
+        run: |
+          if [ -e .tlc-release ]; then CFGS=$(sed -n 1p .tlc-release); CAP=$(sed -n 2p .tlc-release); fi
+          pieces=$(python3 tools/tlc-release.py pieces /tmp/tla2tools.jar $CFGS)
+          echo "pieces=$pieces" | tee -a "$GITHUB_OUTPUT"
+          echo "cfgs=$(echo $CFGS)" >> "$GITHUB_OUTPUT"
+          echo "cap=${CAP:-20000}" >> "$GITHUB_OUTPUT"
+
+  s1:
+    name: stage 1
+    needs: [pieces]
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/tlc-stage.yml
+    with:
+      stage: 1
+      cap: ${{ fromJSON(needs.pieces.outputs.cap) }}
+      pieces: ${{ needs.pieces.outputs.pieces }}
+
+  s2:
+    name: stage 2
+    needs: [pieces, s1]
+    if: ${{ !cancelled() && needs.s1.outputs.left != '' && needs.s1.outputs.left != '[]' }}
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/tlc-stage.yml
+    with:
+      stage: 2
+      cap: ${{ fromJSON(needs.pieces.outputs.cap) }}
+      pieces: ${{ needs.s1.outputs.left }}
+
+  s3:
+    name: stage 3
+    needs: [pieces, s2]
+    if: ${{ !cancelled() && needs.s2.outputs.left != '' && needs.s2.outputs.left != '[]' }}
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/tlc-stage.yml
+    with:
+      stage: 3
+      cap: ${{ fromJSON(needs.pieces.outputs.cap) }}
+      pieces: ${{ needs.s2.outputs.left }}
+
+  s4:
+    name: stage 4
+    needs: [pieces, s3]
+    if: ${{ !cancelled() && needs.s3.outputs.left != '' && needs.s3.outputs.left != '[]' }}
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/tlc-stage.yml
+    with:
+      stage: 4
+      cap: ${{ fromJSON(needs.pieces.outputs.cap) }}
+      pieces: ${{ needs.s3.outputs.left }}
+
+  s5:
+    name: stage 5
+    needs: [pieces, s4]
+    if: ${{ !cancelled() && needs.s4.outputs.left != '' && needs.s4.outputs.left != '[]' }}
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/tlc-stage.yml
+    with:
+      stage: 5
+      cap: ${{ fromJSON(needs.pieces.outputs.cap) }}
+      pieces: ${{ needs.s4.outputs.left }}
+
+  s6:
+    name: stage 6
+    needs: [pieces, s5]
+    if: ${{ !cancelled() && needs.s5.outputs.left != '' && needs.s5.outputs.left != '[]' }}
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/tlc-stage.yml
+    with:
+      stage: 6
+      cap: ${{ fromJSON(needs.pieces.outputs.cap) }}
+      pieces: ${{ needs.s5.outputs.left }}
+
+  sum:
+    name: every piece has its verdict
+    needs: [pieces, s1, s2, s3, s4, s5, s6]
+    if: ${{ !cancelled() && needs.pieces.result == 'success' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: tla2tools v1.7.4
+        run: |
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 -o /tmp/tla2tools.jar \
+              https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
+          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  /tmp/tla2tools.jar" \
+              | sha256sum -c -
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: said-*
+          path: said
+      - env:
+          CFGS: ${{ needs.pieces.outputs.cfgs }}
+        run: python3 tools/tlc-release.py sum /tmp/tla2tools.jar said $CFGS
