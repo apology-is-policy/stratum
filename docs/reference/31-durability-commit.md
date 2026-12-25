@@ -169,7 +169,9 @@ takes the nodes its commit has left (05-bootstrap-alloc.md), so where the metada
 area is nearly full a round is not all of them, and the op waits for no more
 rounds than it needs. With nothing pending or owed it retries only if
 another op committed since the try began (`fs_since`): of two writers refused
-together, one's reclaim makes the room of both. A commit of the op's own does
+together, one's reclaim makes the room of both. A commit that still runs has swept
+already, so nothing is pending, and counts only at its end: the op waits for it
+(`fs->txn`) before it says that nobody committed. A commit of the op's own does
 not count, for it came before the op's last asking. It ends: an op waits for the
 runs freed by its first round's generation that no hold keeps
 (`stm_sync_pending_freed_by`), not for what others free later, and the sweep, which

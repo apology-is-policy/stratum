@@ -438,6 +438,11 @@ void stm_fs_set_pressed_hook_for_test(stm_fs *fs, stm_fs_pressed_hook fn,
                                       void *arg);
 void stm_fs_set_refused_hook_for_test(stm_fs *fs, stm_fs_pressed_hook fn,
                                       void *arg);
+/* Call `fn` each time a commit has taken hold and does not count yet: what it swept
+ * is free, and the epoch is still the one before. fs->global is held, and
+ * fs->txn exclusive or fs->global so; `fn` may not call the fs. */
+void stm_fs_set_uncounted_hook_for_test(stm_fs *fs, stm_fs_pressed_hook fn,
+                                        void *arg);
 /* Call `fn` each time a read of a file with buffered bytes has read the extents
  * and is about to lay those bytes over them, fs->global and the inode's pin held
  * shared; and drain the dirty buffer from there, as another op's commit does. */
