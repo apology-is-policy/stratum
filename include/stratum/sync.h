@@ -705,6 +705,7 @@ typedef struct {
     stm_tree_image_size alloc;      /* device 0's allocator */
     stm_tree_image_size keys, repairs;
     stm_btree_engine_debt lists;    /* what only snapshots name */
+    uint64_t views;     /* snapshots, with the deleted ones that owe entries */
     uint64_t devices;   /* with an allocator: a root each */
     uint64_t clones;    /* datasets made of a snapshot */
     uint64_t most_keys; /* one dataset has */

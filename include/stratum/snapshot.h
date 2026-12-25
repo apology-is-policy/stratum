@@ -340,7 +340,8 @@ typedef struct {
                                  * since boot */
 } stm_snapshot_lists_stats;
 
-/* All zero for a NULL index. */
+/* Takes no lock, so waits for no commit; each count is right by itself, the four are
+ * not of one moment. All zero for a NULL index. */
 void stm_snapshot_index_lists_stats(const stm_snapshot_index *idx,
                                     stm_snapshot_lists_stats *out);
 
@@ -437,10 +438,12 @@ STM_MUST_USE
 stm_status stm_snapshot_count(const stm_snapshot_index *idx,
                                 size_t *out_count);
 
-/* For the admission (stm_tree_image_measure). */
+/* For the admission (stm_tree_image_measure). `views` (NULL: not asked) gets the
+ * snapshots there are, with the deleted ones that still owe entries: the records
+ * are one more once there has been an entry, the root of their tree. */
 STM_MUST_USE
 stm_status stm_snapshot_index_measure(stm_snapshot_index *idx,
-                                      stm_tree_image_size *out);
+                                      stm_tree_image_size *out, uint64_t *views);
 
 /* The same for the tree of what only snapshots name: what the next commit writes
  * of it already, and the leaf bytes one more entry takes at most. */

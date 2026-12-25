@@ -240,7 +240,11 @@ unsigned stm_test_failures(void);
 /* Property-based helpers.                                                    */
 /* ------------------------------------------------------------------------- */
 
-/* Deterministic PRNG (splitmix64). Seeded per test via STM_PROP_SEED. */
+/* The first of the seeds a randomized test goes through: 1, or STM_TEST_SEED, with
+ * which a loop of runs asks something new each time. */
+uint64_t stm_test_seed     (void);
+
+/* Deterministic PRNG (splitmix64), seeded by the test. */
 uint64_t stm_prop_rand     (void);
 void     stm_prop_seed     (uint64_t seed);
 void     stm_prop_fill     (void *buf, size_t n);

@@ -26,6 +26,7 @@
 #include "dead_tree.h"
 
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -80,10 +81,14 @@ struct stm_snapshot_index {
     size_t          slots_len;
     size_t          slots_cap;
     uint64_t        next_id;       /* monotonic; starts at 1 */
-    uint64_t        retained_blocks;  /* no entry could be made; RAM only */
-    uint64_t        retained_nodes;
-    uint64_t        unread;        /* the dead tree's nodes a step passed over */
     uint64_t        current_txg;
+
+    /* Written under the lock, read by stats without it: a commit holds the lock
+     * over its writes, and stats wait for no commit. */
+    _Atomic uint64_t owing;             /* slots with an `at_kind` */
+    _Atomic uint64_t retained_blocks;   /* no entry could be made; RAM only */
+    _Atomic uint64_t retained_nodes;
+    _Atomic uint64_t unread;            /* the dead tree's nodes a step passed over */
 
     /* ----- Persistence (P6-persist), mirrors stm_dataset_index. ----- */
     stm_bdev       *bdev;
@@ -568,10 +573,8 @@ bool stm_snapshot_index_outside_view(const stm_snapshot_index *idx,
 void stm_snapshot_index_note_retained(stm_snapshot_index *idx, bool node)
 {
     if (!idx) return;
-    must_lock(&idx->lock);
-    if (node) idx->retained_nodes++;
-    else idx->retained_blocks++;
-    must_unlock(&idx->lock);
+    atomic_fetch_add_explicit(node ? &idx->retained_nodes : &idx->retained_blocks,
+                              1u, memory_order_relaxed);
 }
 
 void stm_snapshot_index_lists_stats(const stm_snapshot_index *idx,
@@ -580,14 +583,25 @@ void stm_snapshot_index_lists_stats(const stm_snapshot_index *idx,
     if (!out) return;
     memset(out, 0, sizeof *out);
     if (!idx) return;
-    pthread_mutex_t *lock = snap_lock(idx);
-    must_lock(lock);
-    for (size_t i = 0; i < idx->slots_len; i++)
-        out->deleting += idx->slots[i].at_kind != 0;
-    out->retained_blocks = idx->retained_blocks;
-    out->retained_nodes  = idx->retained_nodes;
-    out->unread          = idx->unread;
-    must_unlock(lock);
+    out->deleting        = atomic_load_explicit(&idx->owing, memory_order_relaxed);
+    out->retained_blocks = atomic_load_explicit(&idx->retained_blocks,
+                                                memory_order_relaxed);
+    out->retained_nodes  = atomic_load_explicit(&idx->retained_nodes,
+                                                memory_order_relaxed);
+    out->unread          = atomic_load_explicit(&idx->unread, memory_order_relaxed);
+}
+
+/* What slot `i` owes from here on; kind 0: nothing any more. */
+static void owes_locked(stm_snapshot_index *idx, size_t i, uint8_t kind, uint64_t died)
+{
+    snapshot_slot *s = &idx->slots[i];
+    if ((s->at_kind != 0) != (kind != 0)) {
+        const uint64_t n = atomic_load_explicit(&idx->owing, memory_order_relaxed);
+        atomic_store_explicit(&idx->owing, kind != 0 ? n + 1u : n - 1u,
+                              memory_order_relaxed);
+    }
+    s->at_kind = kind;
+    s->at_died = died;
 }
 
 /* ---- Delete, and what it gives back. ---- */
@@ -641,8 +655,7 @@ stm_status stm_snapshot_delete(stm_snapshot_index *idx, uint64_t snapshot_id)
     stm_status st = delete_refused_locked(idx, snapshot_id, &s);
     if (st == STM_OK) {
         slot_absent_locked(idx, s);
-        idx->slots[s].at_kind = STM_DEAD_NODE;
-        idx->slots[s].at_died = idx->slots[s].e.extent_txg;
+        owes_locked(idx, s, STM_DEAD_NODE, idx->slots[s].e.extent_txg);
     }
     must_unlock(&idx->lock);
     return st;
@@ -700,10 +713,9 @@ static stm_dead_range owed_locked(const stm_snapshot_index *idx, size_t i)
 static void owes_from_locked(stm_snapshot_index *idx, size_t i, uint8_t kind,
                              uint64_t died)
 {
-    snapshot_slot *s = &idx->slots[i];
+    const snapshot_slot *s = &idx->slots[i];
     if (s->at_kind == kind && s->at_died == died) return;
-    s->at_kind = kind;
-    s->at_died = died;
+    owes_locked(idx, i, kind, died);
     sp_touch_locked(idx, s->e.snapshot_id);
 }
 
@@ -718,10 +730,12 @@ static stm_status collect_slot_locked(stm_snapshot_index *idx, size_t i,
         stm_dead_entry batch[SP_BATCH];
         size_t n = 0, took = 0;
         const uint64_t most = 1u + *left / STM_SNAP_COLLECT_PLACE;
-        uint64_t seeks = most;
+        uint64_t seeks = most, unread = 0;
         stm_status s = stm_dead_tree_read(&idx->dead, &r, &at, &seeks,
-                                          &idx->unread, batch,
+                                          &unread, batch,
                                           *left < SP_BATCH ? *left : SP_BATCH, &n);
+        if (unread != 0)
+            atomic_fetch_add_explicit(&idx->unread, unread, memory_order_relaxed);
         if (s != STM_OK) return s;
         while (took < n) {
             s = stm_dead_tree_take(&idx->dead, &batch[took]);
@@ -766,14 +780,7 @@ stm_status stm_snapshot_collect(stm_snapshot_index *idx, uint64_t most,
 
 bool stm_snapshot_index_owes(const stm_snapshot_index *idx)
 {
-    if (!idx) return false;
-    pthread_mutex_t *lock = snap_lock(idx);
-    must_lock(lock);
-    bool owes = false;
-    for (size_t i = 0; i < idx->slots_len && !owes; i++)
-        owes = idx->slots[i].at_kind != 0;
-    must_unlock(lock);
-    return owes;
+    return idx && atomic_load_explicit(&idx->owing, memory_order_relaxed) != 0;
 }
 
 /* ---- Rollback. ---- */
@@ -1773,6 +1780,9 @@ stm_status stm_snapshot_index_load(stm_snapshot_index *idx,
     idx->slots     = lc.shadow_slots;
     idx->slots_len = lc.shadow_len;
     idx->slots_cap = lc.shadow_cap;
+    uint64_t owing = 0;
+    for (size_t i = 0; i < idx->slots_len; i++) owing += idx->slots[i].at_kind != 0;
+    atomic_store_explicit(&idx->owing, owing, memory_order_relaxed);
 
     idx->dead_root = lc.dead_root;
     stm_dead_tree_load(&idx->dead, &lc.dead_root);
@@ -1812,9 +1822,13 @@ stm_status stm_snapshot_index_check(stm_snapshot_index *idx, bool *out_same) {
 }
 
 stm_status stm_snapshot_index_measure(stm_snapshot_index *idx,
-                                      stm_tree_image_size *out) {
+                                      stm_tree_image_size *out, uint64_t *views) {
     if (!idx || !out) return STM_EINVAL;
     must_lock(&idx->lock);
+    uint64_t n = 0;
+    for (size_t i = 0; i < idx->slots_len; i++)
+        n += idx->slots[i].present || idx->slots[i].at_kind != 0;
+    if (views) *views = n;
     stm_status s = sp_bound_locked(idx)
                  ? stm_tree_image_measure(&idx->image, SP_VAL_MAX, out)
                  : STM_EINVAL;

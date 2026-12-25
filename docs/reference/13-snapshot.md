@@ -255,7 +255,9 @@ the generation it was **born** in; and the one it **died** in. A snapshot captur
 names it for ever exactly when `born < T <= died`. So the entry says by itself who may
 hold it, and it stays where it is from the drop to the day nothing names it
 (`dead_tree.tla`). All entries of the pool are in one engine tree
-(`src/snapshot/dead_tree.h`), of any length, whose root is in the snapshots' tree.
+(`src/snapshot/dead_tree.h`), of any length, whose root is in the snapshots' tree. A
+pool that never had an entry has no such tree; from the first one on it stays, one empty
+leaf when nothing is in it.
 
 ```c
 stm_status stm_snapshot_index_overwrite_block           (idx, dataset_id, paddr,

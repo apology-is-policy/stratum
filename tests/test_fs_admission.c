@@ -1118,11 +1118,11 @@ STM_TEST(fs_each_op_that_grows_the_metadata_floors_its_commit) {
     STM_ASSERT_OK(stm_fs_commit(fs));
     STM_ASSERT_EQ(stm_fs_floored_commits_for_test(fs), n + 2u);
     n += 2u;
-    /* Its lists move to the older one, whose record grows. */
+    /* Its delete marks a record and takes entries away: no floor, whichever
+     * snapshots there are before it. */
     STM_ASSERT_OK(stm_fs_delete_snapshot(fs, s0, NULL));
     STM_ASSERT_OK(stm_fs_commit(fs));
-    STM_ASSERT_EQ(stm_fs_floored_commits_for_test(fs), n + 1u);
-    n++;
+    STM_ASSERT_EQ(stm_fs_floored_commits_for_test(fs), n);
 
     STM_ASSERT_OK(stm_fs_create_file(fs, ds, root, (const uint8_t *)"x", 1,
                                      0100644u, 0, 0, &f));
@@ -1468,6 +1468,7 @@ STM_TEST(fs_admission_wants_the_trees_the_stores_and_the_reserve_after) {
     for (size_t i = 0; i < sizeof frag / sizeof frag[0]; i++) {
         stm_sync_store_growth all = made;
         all.data_pieces = frag[i] < runs ? frag[i] : runs;
+        all.tree_drops  = 2u * NODES;   /* a node written takes the place of two */
         stm_sync_store_price p;
         stm_sync_meta_price(&z, &all, &p);
         STM_ASSERT_TRUE(i != 1u || p.writes > wrote);
@@ -1549,9 +1550,9 @@ STM_TEST(fs_a_store_grows_by_what_is_made_and_not_by_what_goes) {
     /* What goes from a dataset's tree or its data has an entry of the lists as long
      * as there is a snapshot, or one comes with the claim: the more go, the more
      * nodes. With none it only goes. */
-    STM_ASSERT_EQ(z.snapshots.records, 1u);
+    STM_ASSERT_EQ(z.views, 1u);
     stm_sync_stores bare = z;
-    bare.snapshots.records = 0;
+    bare.views = 0;
     for (unsigned k = 0; k < 2u; k++) {
         uint64_t w = 0, more = 0;
         for (uint64_t n = 1; n <= 1000000u; n *= 10u) {
@@ -1570,8 +1571,9 @@ STM_TEST(fs_a_store_grows_by_what_is_made_and_not_by_what_goes) {
         }
     }
     /* A chunk without a reference leaves with the next commit, whoever asks for it:
-     * it costs the index and the allocator what the drop of its record would. */
-    stm_sync_stores u = z, v = z;
+     * it costs the index and the allocator what the drop of its record would where
+     * no snapshot is, which would want an entry. */
+    stm_sync_stores u = bare, v = bare;
     u.cas.records = v.cas.records = u.alloc.records = v.alloc.records = 100000u;
     u.cas.debt.leaves = v.cas.debt.leaves = 700u;
     u.alloc.debt.leaves = v.alloc.debt.leaves = 900u;
@@ -1587,6 +1589,13 @@ STM_TEST(fs_a_store_grows_by_what_is_made_and_not_by_what_goes) {
     stm_sync_meta_price(&u, NULL, &q);
     STM_ASSERT_TRUE(p.writes >= p0.writes + 2u * 50u);
     STM_ASSERT_EQ(q.writes, p.writes);
+    /* The reserve has a step of what a deleted snapshot owes while there is one; the
+     * other record of their tree, its entries' root, is none. */
+    STM_ASSERT_TRUE(v.snapshots.records != 0u && v.views == 0u);
+    u = v;
+    u.views = 1u;
+    STM_ASSERT_TRUE(stm_fs_deletes_reserve_over_for_test(fs, &u) >
+                    stm_fs_deletes_reserve_over_for_test(fs, &v));
 
     /* The repair log is written once more whole, with the nodes it has yet to get. */
     u = v = z;

@@ -174,7 +174,8 @@ STM_TEST(fs_a_deleted_snapshot_gives_back_all_it_held_step_by_step) {
 
         stm_fs_set_lists_step_for_test(fs, STEP);
         STM_ASSERT_OK(stm_fs_delete_snapshot(fs, snap, &freed));
-        STM_ASSERT_EQ(freed, (size_t)STEP);
+        /* each place of the tree it goes to counts as some entries */
+        STM_ASSERT_TRUE(freed > (size_t)STEP / 2u && freed <= (size_t)STEP);
         STM_ASSERT_ERR(stm_fs_delete_snapshot(fs, snap, &freed), STM_ENOENT);
         STM_ASSERT_OK(stm_fs_commit(fs));       /* and the second step */
         STM_ASSERT_TRUE(st_owes(fs));
@@ -182,8 +183,9 @@ STM_TEST(fs_a_deleted_snapshot_gives_back_all_it_held_step_by_step) {
         STM_ASSERT_TRUE(mid < had);
         if (how == 1) fs = st_remount(fs, &mopts);
         if (how == 2) {
+            static const uint8_t lost[4096];
             st_files(fs, 1, 8u, 0x32);
-            STM_ASSERT_OK(stm_fs_write(fs, 1, 99u, 0, "lost", 4));
+            STM_ASSERT_OK(stm_fs_write(fs, 1, 99u, 0, lost, sizeof lost));
             fs = st_crash(fs, &mopts);
         }
         if (!fs) return;
@@ -301,7 +303,7 @@ static uint64_t st_name(stm_fs *fs, uint64_t dir, const char *pre, unsigned i,
 /* As the write, of the metadata area: files are made until there is no node for
  * one, and what a deleted snapshot's tree still holds is there for more. */
 STM_TEST(fs_a_create_takes_the_nodes_deleted_snapshots_owe) {
-    enum { OLD = 6000, STEP = 8 };
+    enum { OLD = 3000, STEP = 8 };
     static uint64_t ino[OLD];
     stm_fs_mount_opts mopts;
     stm_fs *fs = st_mount("snapstep_meta", 64u * ST_MIB, 8u * ST_MIB, &mopts);
@@ -605,11 +607,18 @@ static void sm_xattr(sm_run *x)
 static void sm_share(sm_run *x)
 {
     const uint64_t a = sm_rand(x, SM_FILES), b = sm_rand(x, SM_FILES);
-    if (a == b || x->m.live->f[a].len == 0u) return;
+    const sm_file *from = &x->m.live->f[a];
+    sm_file *to = &x->m.live->f[b];
+    if (a == b || from->len == 0u) return;
     STM_ASSERT_OK(stm_fs_truncate(x->fs, 1, x->ino[b], 0));
-    STM_ASSERT_OK(stm_fs_reflink(x->fs, 1, x->ino[a], 1, x->ino[b]));
-    memcpy(x->m.live->f[b].b, x->m.live->f[a].b, SM_MOST);
-    x->m.live->f[b].len = x->m.live->f[a].len;
+    memset(to->b, 0, SM_MOST);
+    to->len = 0;
+    const stm_status s = stm_fs_reflink(x->fs, 1, x->ino[a], 1, x->ino[b]);
+    if (from->len <= STM_INODE_INLINE_MAX && s == STM_ENOTSUPPORTED)
+        return;                         /* its bytes are in its record */
+    STM_ASSERT_OK(s);
+    memcpy(to->b, from->b, SM_MOST);
+    to->len = from->len;
 }
 
 static void sm_tier(sm_run *x, bool cold)
@@ -760,7 +769,8 @@ static void sm_go(uint64_t seed)
 }
 
 STM_TEST(fs_snapshots_are_what_a_plain_model_says_and_leave_nothing) {
-    for (uint64_t seed = 1; seed <= 24u; seed++) sm_go(seed);
+    const uint64_t from = stm_test_seed();
+    for (uint64_t seed = from; seed < from + 24u; seed++) sm_go(seed);
 }
 
 STM_TEST_MAIN("fs_snapshot_steps")

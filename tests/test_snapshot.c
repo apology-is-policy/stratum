@@ -736,17 +736,27 @@ static stm_snapshot_index *spp_index(stm_bdev *d, stm_bootstrap *b)
     return idx;
 }
 
-/* A commit of the index alone, with every record compared after it. */
-static stm_status spp_commit(stm_snapshot_index *idx, uint64_t gen,
-                             uint64_t *paddr, uint8_t csum[32])
+/* A commit of the index alone, with every record compared after it. A commit
+ * that finds nothing changed leaves the root as it was, with its older
+ * generation: whoever loads it again needs `*root` whole. */
+static stm_status spp_commit_root(stm_snapshot_index *idx, uint64_t gen,
+                                  stm_tree_image_root *root)
 {
-    stm_tree_image_root root;
-    stm_status s = stm_snapshot_index_flush(idx, gen, &root);
+    stm_status s = stm_snapshot_index_flush(idx, gen, root);
     if (s == STM_OK) s = stm_snapshot_index_finalize(idx);
     if (s != STM_OK) return s;
     bool same = false;
     STM_ASSERT_OK(stm_snapshot_index_check(idx, &same));
     STM_ASSERT_TRUE(same);
+    return STM_OK;
+}
+
+static stm_status spp_commit(stm_snapshot_index *idx, uint64_t gen,
+                             uint64_t *paddr, uint8_t csum[32])
+{
+    stm_tree_image_root root;
+    stm_status s = spp_commit_root(idx, gen, &root);
+    if (s != STM_OK) return s;
     *paddr = root.paddr;
     memcpy(csum, root.csum, 32);
     return STM_OK;
@@ -861,7 +871,7 @@ STM_TEST(snap_create_captures_root_triple) {
     STM_ASSERT_OK(stm_snapshot_create(idx, /*ds*/1, "withroot",
                                          /*paddr*/0xC0FFEEull,
                                          /*root_gen*/777ull, csum,
-                                         /*extent_txg*/0, &s));
+                                         /*extent_txg*/1, &s));
     stm_snapshot_entry e;
     STM_ASSERT_OK(stm_snapshot_lookup(idx, s, &e));
     STM_ASSERT_EQ(e.tree_root_paddr, (uint64_t)0xC0FFEEull);
@@ -1675,11 +1685,11 @@ static void lm_run(uint64_t seed)
     memset(&m, 0, sizeof m);
     sl_fix f = sl_open("model");
     uint64_t r = seed * UINT64_C(0x9E3779B97F4A7C15) | 1u, gen = 3u, next = 1u;
-    uint64_t root = 0, root_gen = 1u, disk_next = 1u;
-    uint8_t cs[32];
+    uint64_t disk_next = 1u;
+    stm_tree_image_root root;
     char name[24];
-    STM_ASSERT_OK(spp_commit(f.idx, root_gen, &root, cs));
-    STM_ASSERT_OK(stm_bootstrap_commit(f.b, root_gen));
+    STM_ASSERT_OK(spp_commit_root(f.idx, 1u, &root));
+    STM_ASSERT_OK(stm_bootstrap_commit(f.b, 1u));
     disk = m;
     for (unsigned op = 0; op < 900u; op++) {
         const uint64_t what = lm_rand(&r, 100u);
@@ -1703,9 +1713,8 @@ static void lm_run(uint64_t seed)
                                                &LM_OPS, &m, NULL));
         } else if (what < 80u || (what < 86u && m.ns < (unsigned)LM_SNAPS)) {
             /* A commit, and maybe a capture upon it. */
-            STM_ASSERT_OK(spp_commit(f.idx, gen, &root, cs));
+            STM_ASSERT_OK(spp_commit_root(f.idx, gen, &root));
             STM_ASSERT_OK(stm_bootstrap_commit(f.b, gen));
-            root_gen = gen;
             gen += 2u;
             disk = m;
             disk_next = next;
@@ -1733,7 +1742,7 @@ static void lm_run(uint64_t seed)
             stm_bdev_close(f.d);
             spp_reopen(&f.d, &f.b);
             f.idx = spp_index(f.d, f.b);
-            STM_ASSERT_OK(spp_load(f.idx, root, root_gen, cs));
+            STM_ASSERT_OK(stm_snapshot_index_load(f.idx, &root));
             STM_ASSERT_OK(stm_snapshot_index_verify(f.idx));
             m = disk;
             m.wrong = wrong;
@@ -1759,7 +1768,8 @@ static void lm_run(uint64_t seed)
 }
 
 STM_TEST(snap_lists_are_what_a_plain_model_says) {
-    for (uint64_t seed = 1; seed <= 24u; seed++) lm_run(seed);
+    const uint64_t from = stm_test_seed();
+    for (uint64_t seed = from; seed < from + 24u; seed++) lm_run(seed);
 }
 
 /* The capture's own gen is the boundary: strictly below it is in the view. */
@@ -1895,12 +1905,12 @@ STM_TEST(snapshot_persist_all_over_the_tree_there_is) {
         STM_ASSERT_OK(stm_snapshot_create(idx, 1, nm, 0, 0, NULL, 10u + i, &id[i]));
     }
     stm_tree_image_fail_alloc_for_test(-1);
-    STM_ASSERT_OK(stm_snapshot_index_measure(idx, &z));
+    STM_ASSERT_OK(stm_snapshot_index_measure(idx, &z, NULL));
     STM_ASSERT_TRUE(z.all);
     STM_ASSERT_OK(spp_commit(idx, 2u, &paddr, cs));
     STM_ASSERT_OK(stm_snapshot_index_check(idx, &same));
     STM_ASSERT_TRUE(same);
-    STM_ASSERT_OK(stm_snapshot_index_measure(idx, &z));
+    STM_ASSERT_OK(stm_snapshot_index_measure(idx, &z, NULL));
     STM_ASSERT_TRUE(!z.all && z.records == (uint64_t)(FIRST + MORE - 1));
     stm_snapshot_index_close(idx);
     stm_bootstrap_close(b);
@@ -2050,7 +2060,7 @@ STM_TEST(snapshot_lists_cost_what_was_asked_for) {
         const uint64_t n = round % 4u == 3u ? 1u : 1u + 157u * round;
         stm_tree_image_size z, now;
         stm_btree_engine_debt lists;
-        STM_ASSERT_OK(stm_snapshot_index_measure(idx, &z));
+        STM_ASSERT_OK(stm_snapshot_index_measure(idx, &z, NULL));
         STM_ASSERT_TRUE(z.due == 0u && !z.all);
         STM_ASSERT_OK(stm_snapshot_index_lists_debt(idx, &lists));
         (void)stm_snapshot_lists_reserves_for_test(idx);
@@ -2062,11 +2072,27 @@ STM_TEST(snapshot_lists_cost_what_was_asked_for) {
         STM_ASSERT_OK(spp_commit(idx, 4u + 2u * round, &paddr, cs));
         const uint64_t took = stm_snapshot_lists_reserves_for_test(idx);
         STM_ASSERT_TRUE(took != 0u && took <= stm_btree_engine_commit_bound(&lists, &c));
-        STM_ASSERT_OK(stm_snapshot_index_measure(idx, &now));
+        STM_ASSERT_OK(stm_snapshot_index_measure(idx, &now, NULL));
         STM_ASSERT_EQ(now.last_keys, 1u);
         STM_ASSERT_TRUE(now.last_nodes != 0u &&
                         now.last_nodes <= stm_tree_image_size_bound(&z, &one));
     }
+    /* A deleted one counts until it owes nothing, and then the root alone is left. */
+    stm_tree_image_size z;
+    uint64_t views = 9u;
+    STM_ASSERT_OK(stm_snapshot_index_measure(idx, &z, &views));
+    STM_ASSERT_TRUE(views == 1u && z.records == 2u);
+    STM_ASSERT_OK(stm_snapshot_delete(idx, a));
+    t_given back = {0};
+    STM_ASSERT_OK(stm_snapshot_collect(idx, 1u, &T_GIVEN_OPS, &back, NULL));
+    STM_ASSERT_TRUE(stm_snapshot_index_owes(idx));
+    STM_ASSERT_OK(stm_snapshot_index_measure(idx, &z, &views));
+    STM_ASSERT_EQ(views, 1u);
+    t_snap_collect_all(idx, &back);
+    t_given_free(&back);
+    STM_ASSERT_OK(spp_commit(idx, 100u, &paddr, cs));
+    STM_ASSERT_OK(stm_snapshot_index_measure(idx, &z, &views));
+    STM_ASSERT_TRUE(views == 0u && z.records == 1u);
     stm_snapshot_index_close(idx);
     stm_ebr_drain();
     stm_bootstrap_close(b);

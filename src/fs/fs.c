@@ -990,7 +990,7 @@ static uint64_t fs_admit_reserve(const stm_fs *fs, const stm_sync_stores *z)
 {
     uint64_t worst = fs_admit_res_most(fs);
     worst = fs_sat_add(worst, fs_delete_stores_price(z, worst));
-    if (z->snapshots.records != 0u) {
+    if (z->views != 0u) {
         const stm_sync_store_growth g = fs_lists_step_growth(FS_LISTS_STEP_LEAST);
         stm_sync_store_price p;
         stm_sync_meta_price(z, &fs_snap_delete_growth, &p);

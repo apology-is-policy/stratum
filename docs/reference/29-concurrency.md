@@ -239,7 +239,7 @@ stops answering, holds up the commit and not the report of it. The sync
 copies its info under `info_lock` where it changes (create, open, a
 commit's publish), the allocator its counters under `pub_lock` at every
 release of `alloc->lock`; the attach table's slots, the dataset count and
-the snapshot lists' flag are atomics. A commit's changes show as each
+the snapshot lists' four counts are atomics. A commit's changes show as each
 module releases them: the space figures move when the allocator's own part
 returns, its sweep done, and the sync's gen and roots at the publish, once
 the uberblocks are written. A scrub's status is copied out the same way, since a step holds

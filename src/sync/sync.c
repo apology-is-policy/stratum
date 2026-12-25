@@ -15734,7 +15734,7 @@ stm_status stm_sync_meta_stores(stm_sync *s, stm_sync_stores *out)
         rc = stm_dataset_index_measure(s->dataset_idx, &out->datasets);
     out->clones = stm_dataset_index_clones(s->dataset_idx);
     if (rc == STM_OK && s->snap_idx)
-        rc = stm_snapshot_index_measure(s->snap_idx, &out->snapshots);
+        rc = stm_snapshot_index_measure(s->snap_idx, &out->snapshots, &out->views);
     if (rc == STM_OK && s->snap_idx) {
         rc = stm_snapshot_index_lists_debt(s->snap_idx, &out->lists);
         /* A tree that does not read takes no entry either. */
@@ -15781,19 +15781,43 @@ enum { STORE_ROOTS, STORE_DATASETS, STORE_SNAPSHOTS, STORE_CAS, STORE_ALLOC,
 /* What only snapshots name: the entries made of what the datasets' trees and the
  * data let go, and those that go. Every entry of one commit died in its
  * generation, later than any there is, so those of one kind and dataset come to
- * one place of the tree. */
+ * one place of the tree. A tree no commit has written yet is written whole,
+ * whatever goes from it. */
 static stm_btree_engine_claim sync_lists_claim(const stm_sync_stores *z,
                                                const stm_sync_store_growth *g)
 {
-    stm_btree_engine_claim c = { .dels = g->list_takes };
-    if (z->snapshots.records != 0u || g->snapshots != 0u)
+    stm_btree_engine_claim c = { .dels = z->lists.fresh ? 0 : g->list_takes };
+    if (z->views != 0u || g->snapshots != 0u)
         c.puts = sync_sat_add(g->data_drops, g->tree_drops);
     const uint64_t each = stm_snapshot_list_entry_bytes();
     c.put_bytes = c.puts > UINT64_MAX / each ? UINT64_MAX : c.puts * each;
     const uint64_t ends = g->trees > UINT64_MAX / 3u ? UINT64_MAX : 3u * g->trees;
     c.reach = sync_sat_add(sync_min(c.puts, ends),
-                           sync_min(g->list_takes, g->list_leaves));
+                           sync_min(c.dels, g->list_leaves));
     return c;
+}
+
+/* Whether the claim's commit writes the lists' tree, and with it its root's record
+ * among the snapshots. Unlike a dataset's, a tree that never had an entry is not
+ * written empty. */
+static bool sync_lists_move(const stm_sync_stores *z, const stm_btree_engine_claim *c)
+{
+    const stm_btree_engine_debt *d = &z->lists;
+    return (d->n_put | d->n_del | d->msgs | c->puts | c->dels) != 0u;
+}
+
+/* The nodes it writes of that tree, and the tree after it. */
+static uint64_t sync_lists_price(const stm_sync_stores *z,
+                                 const stm_sync_store_growth *g,
+                                 stm_btree_engine_debt *after)
+{
+    const stm_btree_engine_claim c = sync_lists_claim(z, g);
+    if (!sync_lists_move(z, &c)) {
+        if (after) *after = z->lists;
+        return 0;
+    }
+    if (after) stm_btree_engine_debt_after(&z->lists, &c, after);
+    return stm_btree_engine_commit_bound(&z->lists, &c);
 }
 
 /* What `g`, and the commit itself, change in each store that `z` measures. */
@@ -15813,11 +15837,12 @@ static void sync_store_claims(const stm_sync_stores *z,
     c[STORE_DATASETS]  = (stm_tree_image_claim){
         .adds = g->datasets, .edits = sync_sat_add(g->trees, g->dataset_edits),
     };
-    /* With them goes the root of the tree of what only they name. */
+    const stm_btree_engine_claim lc = sync_lists_claim(z, g);
+    const bool lists = sync_lists_move(z, &lc);
     is[STORE_SNAPSHOTS] = &z->snapshots;
     c[STORE_SNAPSHOTS]  = (stm_tree_image_claim){
-        .adds  = sync_sat_add(g->snapshots, 1u),
-        .edits = g->snapshot_edits,
+        .adds  = sync_sat_add(g->snapshots, lists && z->lists.fresh ? 1u : 0u),
+        .edits = sync_sat_add(g->snapshot_edits, lists && !z->lists.fresh ? 1u : 0u),
     };
     /* A chunk that loses its last reference leaves in the same commit, and
      * its blocks are freed. */
@@ -15877,14 +15902,13 @@ void stm_sync_meta_price(const stm_sync_stores *z, const stm_sync_store_growth *
     }
     out->after.unref   = 0;
     out->after.clones  = sync_sat_add(z->clones, g->clones);
+    out->after.views   = sync_sat_add(z->views, g->snapshots);
     /* A dataset comes with a key; any other may be the same one's. */
     out->after.most_keys = sync_sat_add(
         z->most_keys != 0u ? z->most_keys : sync_min(g->datasets, 1u),
         g->keys > g->datasets ? g->keys - g->datasets : 0u);
-    const stm_btree_engine_claim lc = sync_lists_claim(z, g);
     out->writes = sync_sat_add(out->writes,
-                               stm_btree_engine_commit_bound(&z->lists, &lc));
-    stm_btree_engine_debt_after(&z->lists, &lc, &out->after.lists);
+                               sync_lists_price(z, g, &out->after.lists));
     out->grows = sync_sat_add(out->grows, sync_sat_add(
         out->after.lists.leaves - z->lists.leaves,
         out->after.lists.internal - z->lists.internal));
@@ -15926,8 +15950,7 @@ bool stm_sync_stores_kept_for_test(const stm_sync_stores *z,
                        (unsigned long long)nodes);
         return false;
     }
-    const stm_btree_engine_claim lc = sync_lists_claim(z, g);
-    const uint64_t lists = stm_btree_engine_commit_bound(&z->lists, &lc);
+    const uint64_t lists = sync_lists_price(z, g, NULL);
     if (now->lists_last > lists) {
         (void)snprintf(why, len, "snapshot lists: %llu nodes of %llu",
                        (unsigned long long)now->lists_last,
