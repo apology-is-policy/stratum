@@ -43,7 +43,7 @@ never looked up again.
 #define STM_DCACHE_BYTES_MAX    (128u * 1024u * 1024u)  /* 128 MiB ceiling */
 
 struct sync_dcache_entry {
-    uint8_t  key[STM_CAS_HASH_LEN];   /* COLD: content_hash; HOT: paddr0||gen||0 */
+    uint8_t  key[STM_CAS_HASH_LEN];   /* COLD: content_hash; HOT: paddr0||gen||serial||0 */
     uint8_t  kind_tag;                /* STM_EXTENT_KIND_* — disambiguates key space */
     size_t   len;
     _Atomic uint64_t lru_tick;        /* advisory LRU; relaxed */
@@ -141,7 +141,7 @@ lookup + AEAD decrypt; on a miss, decrypt as before, then
 `dcache_insert(...content_hash, COLD, cpbuf, rec.len)` caches the whole
 plaintext before the scratch is zeroed + freed.
 
-**HOT branch:** identical shape with the `(paddrs[0], gen)` key. The probe
+**HOT branch:** identical shape with the `(paddrs[0], gen, serial)` key. The probe
 sits before the DEK resolution + AEAD decrypt; the insert sits after, before
 `pbuf` is zeroed + freed.
 
@@ -202,11 +202,10 @@ not the reinstalled one.
 **I-dcache-1 — no stale plaintext is ever served.** The key is injective on
 *live* plaintexts:
 
-- HOT: `(paddrs[0], gen)` is the AEAD-nonce identity. Stratum is copy-on-write
-  with a strictly-monotonic per-commit `gen`, so an overwrite writes a **new**
-  `(paddr|gen)`, and a freed paddr is reused only at a strictly-greater `gen`.
-  Two distinct live plaintexts therefore never share a key (a shared key would
-  also be a reused AEAD nonce, which the FS forbids). A CoW leaves the old
+- HOT: `(paddrs[0], gen, serial)` is the AEAD-nonce identity
+  (`01-crypto.md`): the serial names the write, so an overwrite has a key of its
+  own wherever its blocks lie. Two distinct plaintexts therefore never share a
+  key (a shared key would also be a reused AEAD nonce). A CoW leaves the old
   entry resident-but-**unreferenced** — its key is never looked up again, so it
   is never served; it ages out via LRU or is freed at drain.
 - COLD: the key is `content_hash`, content-addressed — identical content has
@@ -215,8 +214,8 @@ not the reinstalled one.
   construction.
 
 The `kind_tag` partitions the two key spaces, so a HOT key
-(`paddr||gen||zeros`) can never alias a COLD `content_hash`. The `len` is part
-of the lookup match (`sync.c:5722`); since a `content_hash` / `(paddr,gen)` has
+(`paddr||gen||serial||zeros`) can never alias a COLD `content_hash`. The `len` is
+part of the lookup match; since a `content_hash` / `(paddr, gen, serial)` has
 exactly one length, the len-match is belt-and-suspenders, not load-bearing.
 
 **I-dcache-2 — memory safety (RC-1: concurrent).** `slice_off < rec.len ==

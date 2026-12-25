@@ -13910,9 +13910,8 @@ static void promote_unreserve_locked(stm_sync *s, sync_promote_job *j)
     j->n_parts = 0;
 }
 
-/* The parts' blocks freed after a write may have reached them (PENDING
- * until the gen commits, sync_write_reserve_rollback). With or without
- * s->lock. */
+/* The parts' blocks go back, written to or not (sync_write_reserve_rollback).
+ * With or without s->lock. */
 static void promote_rollback(stm_sync *s, sync_promote_job *j)
 {
     for (size_t k = j->n_parts; k-- != 0u;)
