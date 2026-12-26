@@ -3729,43 +3729,82 @@ static int ex_validate_collect_cb(uint64_t ds, uint64_t ino, uint64_t off,
     return 0;
 }
 
-static stm_status ex_validate_cross_records(const ex_validate_ctx *m) {
-    /* O(N²·K²) pairwise — fine for any plausible mount.
-     * Production-grade per-file trees revisits with sorted-merge. */
-    for (size_t i = 0; i < m->n; i++) {
-        const stm_extent_record *a = &m->records[i];
-        for (size_t j = i + 1; j < m->n; j++) {
-            const stm_extent_record *b = &m->records[j];
-            if (a->dataset_id == b->dataset_id && a->ino == b->ino) {
-                if (ranges_overlap(a->off, a->len, b->off, b->len)) {
-                    return STM_ECORRUPT;
-                }
-            }
-            bool any_share = false;
-            for (uint8_t ai = 0; ai < a->n_replicas && !any_share; ai++) {
-                for (uint8_t bi = 0; bi < b->n_replicas; bi++) {
-                    if (a->paddrs[ai] == b->paddrs[bi]) { any_share = true; break; }
-                }
-            }
-            if (!any_share) continue;
-            if (a->n_replicas != b->n_replicas) return STM_ECORRUPT;
-            for (uint8_t ai = 0; ai < a->n_replicas; ai++) {
-                bool found = false;
-                for (uint8_t bi = 0; bi < b->n_replicas; bi++) {
-                    if (a->paddrs[ai] == b->paddrs[bi]) { found = true; break; }
-                }
-                if (!found) return STM_ECORRUPT;
-            }
-            if (a->paddrs[0]  != b->paddrs[0])  return STM_ECORRUPT; /* in the nonce */
-            if (a->gen        != b->gen)        return STM_ECORRUPT;
-            if (a->serial     != b->serial)     return STM_ECORRUPT;
-            if (a->key_id     != b->key_id)     return STM_ECORRUPT;
-            if (a->origin_dataset_id != b->origin_dataset_id) return STM_ECORRUPT;
-            if (a->origin_ino        != b->origin_ino)        return STM_ECORRUPT;
-            if (a->origin_off        != b->origin_off)        return STM_ECORRUPT;
-        }
+/* By file, and by place in it. */
+static int ex_by_place(const void *x, const void *y) {
+    const stm_extent_record *a = *(const stm_extent_record *const *)x;
+    const stm_extent_record *b = *(const stm_extent_record *const *)y;
+    if (a->dataset_id != b->dataset_id) return a->dataset_id < b->dataset_id ? -1 : 1;
+    if (a->ino != b->ino) return a->ino < b->ino ? -1 : 1;
+    return a->off < b->off ? -1 : a->off > b->off;
+}
+
+/* A block, and a record that names it. */
+typedef struct {
+    uint64_t                 paddr;
+    const stm_extent_record *rec;
+} ex_named_block;
+
+static int ex_by_block(const void *x, const void *y) {
+    const ex_named_block *a = x, *b = y;
+    return a->paddr < b->paddr ? -1 : a->paddr > b->paddr;
+}
+
+/* Whether two records are the same write: the same blocks, the first of them in the
+ * nonce, and the same of all else that its nonce, key and additional data are made of.
+ * A record names no block twice (ex_decode_value), so of as many blocks each found in
+ * the other's is enough; and what holds of (a, b) and (a, c) holds of (b, c). */
+static bool ex_same_write(const stm_extent_record *a, const stm_extent_record *b) {
+    if (a->n_replicas != b->n_replicas || a->paddrs[0] != b->paddrs[0]) return false;
+    for (uint8_t i = 0; i < a->n_replicas; i++) {
+        bool found = false;
+        for (uint8_t j = 0; j < b->n_replicas && !found; j++)
+            found = a->paddrs[i] == b->paddrs[j];
+        if (!found) return false;
     }
-    return STM_OK;
+    return a->gen == b->gen && a->serial == b->serial && a->key_id == b->key_id
+        && a->origin_dataset_id == b->origin_dataset_id
+        && a->origin_ino == b->origin_ino && a->origin_off == b->origin_off;
+}
+
+/* No two extents of a file overlap, and records that name a block are one write. Sorted,
+ * so that what may clash lies side by side: every mount asks it of every record. */
+static stm_status ex_validate_cross_records(const ex_validate_ctx *m) {
+    /* Neither array is larger than the records', which are there. */
+    _Static_assert(sizeof(ex_named_block) * STM_EXTENT_MAX_REPLICAS <= sizeof(stm_extent_record),
+                   "the sizes below cannot wrap");
+    if (m->n < 2u) return STM_OK;
+    const stm_extent_record **files = malloc(m->n * sizeof *files);
+    if (!files) return STM_ENOMEM;
+    size_t blocks = 0;
+    for (size_t i = 0; i < m->n; i++) {
+        files[i] = &m->records[i];
+        blocks += m->records[i].n_replicas;
+    }
+    qsort(files, m->n, sizeof *files, ex_by_place);
+    stm_status s = STM_OK;
+    /* Of a file's extents in order, one that overlaps any overlaps its neighbour. */
+    for (size_t i = 1; i < m->n && s == STM_OK; i++) {
+        const stm_extent_record *a = files[i - 1u], *b = files[i];
+        if (a->dataset_id == b->dataset_id && a->ino == b->ino &&
+            ranges_overlap(a->off, a->len, b->off, b->len))
+            s = STM_ECORRUPT;
+    }
+    free(files);
+    if (s != STM_OK || blocks < 2u) return s;
+
+    ex_named_block *named = malloc(blocks * sizeof *named);
+    if (!named) return STM_ENOMEM;
+    size_t k = 0;
+    for (size_t i = 0; i < m->n; i++)
+        for (uint8_t r = 0; r < m->records[i].n_replicas; r++)
+            named[k++] = (ex_named_block){ m->records[i].paddrs[r], &m->records[i] };
+    qsort(named, k, sizeof *named, ex_by_block);
+    for (size_t i = 1; i < k && s == STM_OK; i++)
+        if (named[i].paddr == named[i - 1u].paddr &&
+            !ex_same_write(named[i - 1u].rec, named[i].rec))
+            s = STM_ECORRUPT;
+    free(named);
+    return s;
 }
 
 /* The mount's answer to a dataset whose tree failed its walk: the pool

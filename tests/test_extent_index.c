@@ -1752,6 +1752,103 @@ STM_TEST(ex_validate_refuses_records_that_share_a_block_and_differ) {
     ex_test_idx_close(idx);
 }
 
+/* What the check answers, asked of every two records. */
+static bool ex_clash_of_any_two(const stm_extent_record *r, size_t n) {
+    for (size_t i = 0; i < n; i++)
+        for (size_t j = 0; j < n; j++) {
+            const stm_extent_record *a = &r[i], *b = &r[j];
+            if (i == j) continue;
+            if (a->dataset_id == b->dataset_id && a->ino == b->ino &&
+                a->off < b->off + b->len && b->off < a->off + a->len) return true;
+            unsigned shared = 0;
+            for (unsigned x = 0; x < a->n_replicas; x++)
+                for (unsigned y = 0; y < b->n_replicas; y++)
+                    shared += a->paddrs[x] == b->paddrs[y];
+            if (shared == 0) continue;
+            if (shared != a->n_replicas || shared != b->n_replicas ||
+                a->paddrs[0] != b->paddrs[0] || a->gen != b->gen || a->serial != b->serial ||
+                a->key_id != b->key_id || a->origin_dataset_id != b->origin_dataset_id ||
+                a->origin_ino != b->origin_ino || a->origin_off != b->origin_off) return true;
+        }
+    return false;
+}
+
+/* The mount's check sorts, and looks at neighbours only: it answers as the comparison of
+ * all pairs does, over files, places and blocks from so few that they often meet. */
+STM_TEST(ex_validate_answers_as_all_pairs_do) {
+    enum { SETS = 3000, MOST = 7 };
+    stm_extent_index *idx = ex_test_idx(9);
+    uint64_t x = 0x9E3779B97F4A7C15ull;
+    unsigned clashes = 0, whole = 0, shared = 0;
+#define DRAW(n) (x ^= x << 13, x ^= x >> 7, x ^= x << 17, (unsigned)((x >> 32) % (n)))
+    for (unsigned set = 0; set < SETS; set++) {
+        stm_extent_record r[MOST];
+        size_t n = 0;
+        memset(r, 0, sizeof r);
+        const unsigned want = 2u + DRAW(MOST - 1u);
+        for (unsigned i = 0; i < want; i++) {
+            stm_extent_record *a = &r[n];
+            const bool link = n != 0 && DRAW(2) == 0;
+            if (link) {                         /* the same write, in another file or place */
+                *a = r[DRAW(n)];
+                if (DRAW(12) == 0) a->gen ^= 1u;
+                if (DRAW(12) == 0) a->serial++;
+                if (DRAW(12) == 0) a->origin_off += 4096u;
+                if (DRAW(12) == 0) a->key_id ^= 1u;
+                if (DRAW(12) == 0) a->origin_ino++;
+                if (DRAW(12) == 0) a->origin_dataset_id++;
+                if (DRAW(12) == 0) a->paddrs[a->n_replicas - 1u] = 100u + DRAW(40);
+                if (DRAW(12) == 0 && a->n_replicas > 1u) {
+                    const uint64_t first = a->paddrs[0];
+                    a->paddrs[0] = a->paddrs[1];
+                    a->paddrs[1] = first;
+                }
+                if (DRAW(12) == 0 && a->n_replicas > 1u) a->paddrs[--a->n_replicas] = 0;
+            } else {
+                a->kind = STM_EXTENT_KIND_HOT;
+                a->n_replicas = (uint8_t)(1u + DRAW(3));
+                for (unsigned k = 0; k < a->n_replicas; k++) a->paddrs[k] = 100u + DRAW(40);
+                a->gen = a->link_gen = 4u + DRAW(2);
+                a->serial = DRAW(3);
+                a->origin_dataset_id = a->origin_ino = 1u;
+            }
+            a->dataset_id = 1u + DRAW(2);
+            a->ino = 1u + DRAW(3);
+            a->off = 4096u * DRAW(12);
+            a->len = 4096u * (1u + DRAW(4));
+            bool ok = true;                     /* one a decoder refuses, or in another's place */
+            for (unsigned k = 0; k < a->n_replicas; k++)
+                for (unsigned l = 0; l < k; l++) ok = ok && a->paddrs[k] != a->paddrs[l];
+            for (size_t j = 0; j < n; j++)
+                ok = ok && !(r[j].dataset_id == a->dataset_id && r[j].ino == a->ino && r[j].off == a->off);
+            if (!ok) { memset(a, 0, sizeof *a); continue; }
+            STM_ASSERT_OK(stm_extent_put_for_test(idx, a));
+            shared += link;
+            n++;
+        }
+        const bool clash = ex_clash_of_any_two(r, n);
+        const stm_status s = stm_extent_index_verify(idx);
+        if (s != (clash ? STM_ECORRUPT : STM_OK)) {
+            fprintf(stderr, "set %u of %zu records: the check says %d, all pairs %s\n",
+                    set, n, (int)s, clash ? "clash" : "do not clash");
+            STM_ASSERT_TRUE(false);
+        }
+        clashes += clash;
+        whole += !clash;
+        for (size_t j = 0; j < n; j++) {
+            uint64_t *gone = NULL;
+            size_t many = 0;
+            STM_ASSERT_OK(stm_extent_delete_file(idx, r[j].dataset_id, r[j].ino, &gone, &many));
+            free(gone);
+        }
+        STM_ASSERT_OK(stm_extent_index_verify(idx));
+    }
+#undef DRAW
+    /* Both answers were given often, and by sets with links in them. */
+    STM_ASSERT_TRUE(clashes > SETS / 5u && whole > SETS / 5u && shared > SETS);
+    ex_test_idx_close(idx);
+}
+
 /* A record that a mount would refuse is not written: a serial past the six bytes it has, a
  * cold record with a serial or with blocks. */
 STM_TEST(ex_put_refuses_a_serial_that_is_no_records) {
