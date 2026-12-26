@@ -255,7 +255,7 @@ space -- instead of 444 eagerly.
 - **INV-3 (loop-freedom).** Reclaim-on-ENOSPC ends: an op waits for what was due by
   its first round's generation, a round at a time, and for nothing freed later
   (reference 31.2.2). A retry still refused with nothing due returns STM_ENOSPC (a
-  genuinely-full pool).
+  pool that is full, or a device that is).
 - **INV-4 (wedge correctness).** A failed reclaim commit is crash-equivalent
   (CF-4 B/R154: the engine three-phase abort drops the in-memory tree) ->
   the fs wedges, deferred past the fs->global unlock

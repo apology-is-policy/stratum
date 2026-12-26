@@ -447,6 +447,21 @@ uint64_t stm_cas_unreferenced(const stm_cas_index *idx) {
     return n;
 }
 
+uint64_t stm_cas_unreferenced_before(const stm_cas_index *idx, uint64_t gen) {
+    if (!idx) return 0;
+    uint64_t n = 0;
+    pthread_mutex_t *lock = cas_lock(idx);
+    must_lock(lock);
+    size_t left = idx->n_unref;
+    for (size_t i = 0; left != 0u && i < idx->n_records; i++) {
+        if (idx->records[i].refcount != 0u) continue;
+        left--;
+        if (idx->records[i].gen < gen) n++;
+    }
+    must_unlock(lock);
+    return n;
+}
+
 /* =========================================================================
  * Persistence (P7-CAS, v18).
  * ========================================================================= */

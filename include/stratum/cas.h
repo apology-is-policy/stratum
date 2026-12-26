@@ -328,6 +328,9 @@ stm_status stm_cas_count(const stm_cas_index *idx, size_t *out_count);
 /* How many of them have no reference left. Their blocks are neither free nor
  * pending: the next commit's sweep takes the entries out and frees them. */
 uint64_t stm_cas_unreferenced(const stm_cas_index *idx);
+/* Of those, the ones stored before generation `gen`. A walk of the index where there
+ * are any. */
+uint64_t stm_cas_unreferenced_before(const stm_cas_index *idx, uint64_t gen);
 
 /* ========================================================================= */
 /* Persistence (P7-CAS, v18).                                                  */

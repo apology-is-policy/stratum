@@ -545,9 +545,9 @@ stm_status stm_alloc_stats_get(const stm_alloc *a, stm_alloc_stats *out);
 /* O(1) total blocks currently on the PENDING free-list (refcount=0,
  * awaiting a commit whose committed_gen exceeds their free_gen), read
  * under a->lock: it waits out a commit under way, unlike
- * stm_alloc_stats_get. The reclaim-on-ENOSPC gate (CF-4 C): non-zero
- * means an allocation that hit ENOSPC may be able to recover space by
- * committing to sweep the PENDING list. Returns 0 for a NULL alloc. */
+ * stm_alloc_stats_get. Held blocks and reservations given up are in it;
+ * what a refused reserve commits for is asked by stm_alloc_pending_freed_by
+ * and _named_by. Returns 0 for a NULL alloc. */
 uint64_t stm_alloc_pending_blocks(const stm_alloc *a);
 
 /* O(1) free data-block count: total - allocated - pending, read under

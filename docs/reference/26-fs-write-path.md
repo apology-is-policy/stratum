@@ -292,11 +292,28 @@ no matter of the place, so the pieces of such a write are free at once, but for 
 that a peer has fenced in meanwhile. It answers `STM_ENOSPC`, as the pool does. The op
 commits for blocks that a record had named, as for a full pool: they have their room on
 the device, and an overwrite there lives on what the last one freed
-(`fs_on_a_full_host_an_overwrite_lives_on_what_it_frees`). What it may have left waiting
-itself is no reason to (`fs_reclaim_due`), a place given up or a chunk that no record
-refers to: the commit would write to the full device for nothing, and one that fails
-wedges the fs (`fs_what_a_full_host_refuses_brings_on_no_commit`,
+(`fs_on_a_full_host_an_overwrite_lives_on_what_it_frees`). So do the chunks of a cold file
+that was deleted or written over, which the last commit had still found referred to
+(`fs_on_a_full_host_a_write_finds_the_room_of_a_cold_file`), and what deleted snapshots
+owe. What it may have left waiting itself is no reason to (`fs_reclaim_due`), a place given
+up or a chunk of this generation that no record refers to: the commit would write to the
+full device for nothing (`fs_what_a_full_host_refuses_brings_on_no_commit`,
 `fs_what_a_migrate_stored_on_a_full_host_brings_on_no_commit`).
+
+The limits of this. A commit writes metadata, and where that needs a hole on the full
+device it fails, which wedges the fs until the next mount: that holds for the commits
+named here as for any other. And refused tries bring one on after all where enough of
+them follow each other with no commit between, by either of two ways:
+
+- The chunk that a refused migrate had room for in the pool waits for a commit, as does a
+  piece of a write that a peer had fenced in. When they fill the pool it is the pool that
+  refuses, and the op commits for them: the 54th migrate of 1 MiB in a pool of 64 MiB with
+  8 MiB of metadata.
+- What an op may write of metadata is admitted before it tries, and stays admitted until
+  the next commit, also when the try was refused. When the metadata area has no room for
+  one more, the op commits (`fs_press_commit`). With nothing else to write that commit
+  writes nothing; with one file created before, it was the 956th write of 1 MiB there, and
+  the 2,253rd with 16 MiB of metadata.
 
 All of this takes a write that has answered to be over. A store that answers with an
 error and puts the bytes down later (a network's, below the device) could put them on

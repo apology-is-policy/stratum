@@ -2515,7 +2515,8 @@ static void fo_peer_behind(void *ctx, bool is_write, uint64_t offset, size_t len
 
 /* On a host that is full, a write past the buffer, a truncate and a migrate are refused, and
  * that is all: what they leave waiting brings on no commit, which would write to the device
- * that has no room, fail, and wedge the fs. So however often each is tried. */
+ * that has no room, fail, and wedge the fs. So each time, as long as what waits and what
+ * was admitted leave the pool room (docs/reference/26 has the numbers). */
 STM_TEST(fs_what_a_full_host_refuses_brings_on_no_commit) {
     enum { MIB = 1024 * 1024, KEEP = MIB / 2 + 100 };
     fo x = fo_up_sized("fo_full_host", 8u * (uint64_t)MIB, 64u * (uint64_t)MIB);
@@ -2689,6 +2690,59 @@ STM_TEST(fs_on_a_full_host_an_overwrite_lives_on_what_it_frees) {
     free(got);
     free(b);
     fo_down(&x);
+}
+
+/* So do the chunks of a cold file, which the host has room for as well: one that was deleted,
+ * and one that was written over. */
+STM_TEST(fs_on_a_full_host_a_write_finds_the_room_of_a_cold_file) {
+    enum { MIB = 1024 * 1024, RUN = MIB / 4096 + 1 };
+    for (unsigned over = 0; over < 2u; over++) {
+        fo x = fo_up_sized("fo_full_cold", 8u * (uint64_t)MIB, 64u * (uint64_t)MIB);
+        stm_sync *s = stm_fs_sync_for_test(x.fs);
+        stm_cas_index *cas = stm_sync_cas_index(s);
+        uint8_t *b = malloc(MIB), *got = malloc(MIB);
+        STM_ASSERT_TRUE(b != NULL && got != NULL);
+        uint32_t z = 7u;
+        for (size_t i = 0; i < (size_t)MIB; i++) {
+            z = z * 1664525u + 1013904223u;
+            b[i] = (uint8_t)(z >> 24);
+        }
+        uint64_t cold = 0, mine = 0;
+        size_t r = 0;
+        STM_ASSERT_OK(fo_create(&x, x.root, "cold", &cold));
+        STM_ASSERT_OK(fo_create(&x, x.root, "mine", &mine));
+        STM_ASSERT_OK(stm_fs_write(x.fs, x.ds, cold, 0, b, MIB));
+        STM_ASSERT_OK(stm_fs_migrate_to_cold(x.fs, x.ds, cold));
+        for (unsigned i = 0; i < 3u; i++) STM_ASSERT_OK(stm_fs_commit(x.fs));
+        STM_ASSERT_OK(stm_fs_write(x.fs, x.ds, mine, 0, b, MIB));
+        for (unsigned i = 0; i < 3u; i++) STM_ASSERT_OK(stm_fs_commit(x.fs));
+        const uint64_t gap = fo_next_gap(&x, RUN);
+        fo_host h = { (gap + (over ? (uint64_t)RUN : 0u)) * 4096u, 0 };
+        const stm_bdev_io_observer ob = { fo_no_more_than, &h };
+        g_fo_trial_dev = stm_fs_bdev_for_test(x.fs);
+        stm_bdev_set_io_observer_for_test(g_fo_trial_dev, &ob);
+        const uint64_t f = over ? cold : mine;
+        if (over) STM_ASSERT_OK(stm_fs_write(x.fs, x.ds, cold, 0, b, MIB));
+        else STM_ASSERT_OK(stm_fs_unlink(x.fs, x.ds, x.root, FO_NAME("cold")));
+        STM_ASSERT_EQ(h.refused, 0u);
+        STM_ASSERT_EQ(stm_sync_pending_free_blocks(s), 0u);
+        STM_ASSERT_TRUE(stm_cas_unreferenced(cas) != 0u);
+        memset(b, 0x5c, MIB);
+        STM_ASSERT_OK(stm_fs_write(x.fs, x.ds, f, 0, b, MIB));
+        STM_ASSERT_TRUE(h.refused != 0u);
+        STM_ASSERT_EQ(stm_cas_unreferenced(cas), 0u);
+        stm_bdev_set_io_observer_for_test(g_fo_trial_dev, NULL);
+        stm_bdev_inject_writes_thin(g_fo_trial_dev, false);
+        fo_remount(&x);
+        for (size_t o = 0; o < (size_t)MIB; o += r) {
+            STM_ASSERT_OK(stm_fs_read(x.fs, x.ds, f, o, got + o, (size_t)MIB - o, &r));
+            STM_ASSERT_TRUE(r != 0u);
+        }
+        STM_ASSERT_TRUE(memcmp(got, b, MIB) == 0);
+        free(got);
+        free(b);
+        fo_down(&x);
+    }
 }
 
 /* The places that a device refused are room once a commit has swept them: a write that the

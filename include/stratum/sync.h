@@ -635,10 +635,10 @@ STM_MUST_USE
 stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes);
 
 /* CF-4 C: total PENDING free blocks across every attached device
- * allocator that no hold keeps (stm_alloc_pending_unheld_blocks). The
- * reclaim-on-ENOSPC gate: a reserve that returned STM_ENOSPC may recover
- * space by committing to sweep the PENDING list iff this is non-zero, so a
- * send's held runs do not buy commits per refused reserve. Counter reads
+ * allocator that no hold keeps (stm_alloc_pending_unheld_blocks): what
+ * commits can give back of them, so a send's held runs are not in it. What
+ * a refused reserve commits for is asked by generation, with the two below
+ * (fs_reclaim_due). Counter reads
  * while nothing is held; with a hold, a walk of
  * each PENDING list, no tree scan. Caller holds fs->global (which
  * stabilizes the attached-alloc set); this takes s->lock + each
