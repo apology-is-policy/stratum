@@ -168,16 +168,16 @@ durable yet, the one after it. The caller then tries the reserve again
 takes the nodes its commit has left (05-bootstrap-alloc.md), so where the metadata
 area is nearly full a round is not all of them, and the op waits for no more
 rounds than it needs. Due are blocks that are pending
-(`stm_sync_pending_free_blocks`), what deleted snapshots owe, and cold chunks
-without a reference (`stm_cas_unreferenced`): a deleted cold file's blocks are
+(`stm_sync_pending_freed_by`), what deleted snapshots owe, and cold chunks
+without a reference (`stm_cas_unreferenced_before`): a deleted cold file's blocks are
 neither free nor pending until a commit's sweep takes the chunks out of the CAS
 index, so a round's first commit makes them pending and its second frees them.
 Of what is pending, the reservations given up (`stm_alloc_free_unnamed`), as where a
 device refused the place, are room to a try that the pool refused
-(`fs_the_places_a_device_refused_are_room_to_a_full_pool`). Neither they nor chunks
-without a reference are due to a try that a device had no room for: it may have left them
-itself, and would bring on commits into that device (`stm_sync_pending_named_by`,
-26-fs-write-path.md).
+(`fs_the_places_a_device_refused_are_room_to_a_full_pool`). Neither they nor this
+generation's chunks without a reference are due to a try that a device had no room for: it
+may have left them itself, and would bring on commits into that device
+(`stm_sync_pending_named_by`, 26-fs-write-path.md).
 With none of it due, the room may be held by what peers have buffered: an
 overwrite's old blocks are in use until its bytes are written out, and a small write
 into a hole is charged more blocks than its drain takes. So an op writes the buffer
@@ -203,7 +203,8 @@ commit swept but had no room for a step commits once more, in an epoch that hold
 nothing else and so has it. What is owed keeps a round due only where one took a step: a
 step that fails with all that room will fail again, and with other ops freeing blocks
 beside it the op would commit without end. A reserve
-refused with nothing due any more met a genuinely-full pool. Wired at every data-reserve
+refused with nothing due any more met a pool that is full, or a device that is (26,
+"A device can also have no room itself"). Wired at every data-reserve
 choke: `fs_flush_ino_locked` / `fs_flush_all_locked` (the buffer drain — covers
 buffered writes + the pre-flush of reflink/cfr/migrate/promote/truncate + the
 commit flush), the direct `stm_fs_write` paths, the inline→extent transitions,

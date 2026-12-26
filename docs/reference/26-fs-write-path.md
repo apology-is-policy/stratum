@@ -292,11 +292,19 @@ no matter of the place, so the pieces of such a write are free at once, but for 
 that a peer has fenced in meanwhile. It answers `STM_ENOSPC`, as the pool does. The op
 commits for blocks that a record had named, as for a full pool: they have their room on
 the device, and an overwrite there lives on what the last one freed
-(`fs_on_a_full_host_an_overwrite_lives_on_what_it_frees`). What it may have left waiting
-itself is no reason to (`fs_reclaim_due`), a place given up or a chunk that no record
-refers to: the commit would write to the full device for nothing, and one that fails
-wedges the fs (`fs_what_a_full_host_refuses_brings_on_no_commit`,
+(`fs_on_a_full_host_an_overwrite_lives_on_what_it_frees`). So do the chunks of a cold file
+that was deleted or written over, which the last commit had still found referred to
+(`fs_on_a_full_host_a_write_finds_the_room_of_a_cold_file`), and what deleted snapshots
+owe. What it may have left waiting itself is no reason to (`fs_reclaim_due`), a place given
+up or a chunk of this generation that no record refers to: the commit would write to the
+full device for nothing (`fs_what_a_full_host_refuses_brings_on_no_commit`,
 `fs_what_a_migrate_stored_on_a_full_host_brings_on_no_commit`).
+
+Two limits. A commit writes metadata, and where that needs a hole on the full device it
+fails, which wedges the fs until the next mount: that holds for the commits named here as
+for any other. And places given up wait for a commit, so with none between, enough refused
+tries use up the pool with them (in a pool of 64 MiB about 50 of 1 MiB). Then it is the
+pool that refuses, and the op commits for them.
 
 All of this takes a write that has answered to be over. A store that answers with an
 error and puts the bytes down later (a network's, below the device) could put them on

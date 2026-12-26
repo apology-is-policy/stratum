@@ -64,6 +64,8 @@ stm_status stm_cas_iter  (const stm_cas_index *idx,
 stm_status stm_cas_count (const stm_cas_index *idx, size_t *out_count);
 uint64_t   stm_cas_unreferenced(const stm_cas_index *idx);  /* of them, those the
                                                   sweep would take: refcount 0 */
+uint64_t   stm_cas_unreferenced_before(const stm_cas_index *idx, uint64_t gen);
+                                               /* of those, stored before gen */
 
 /* Persistence. */
 stm_status stm_cas_index_set_storage(stm_cas_index *idx,

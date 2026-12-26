@@ -9450,15 +9450,18 @@ static bool fs_post_inode_free_reclaim_locked(stm_fs *fs, uint64_t *swept)
  *
  * To a try that a device had no room for (`full`) all that is worth a commit which a
  * record had named: such blocks have their room on the device, and an overwrite there
- * lives on what the last one freed. A reservation given up is not, nor a chunk without a
- * reference: the try may have left them there itself. The commit would write to the full
- * device for them, and one that fails wedges the fs. */
+ * lives on what the last one freed. A chunk without a reference is of that kind where it
+ * is older than this generation: every commit takes out those it finds, so the last one
+ * found it referred to. A reservation given up is not, nor a chunk of this generation: the
+ * try may have left them there itself. The commit would write to the full device for
+ * them, and one that fails wedges the fs, as one for the others still can. */
 static bool fs_reclaim_due(stm_fs *fs, uint64_t by, bool full)
 {
     const uint64_t waits = full ? stm_sync_pending_named_by(fs->sync, by)
                                 : stm_sync_pending_freed_by(fs->sync, by);
+    const uint64_t before = full ? stm_sync_current_gen(fs->sync) : UINT64_MAX;
     return waits != 0u || fs_lists_owe(fs) ||
-           (!full && stm_cas_unreferenced(stm_sync_cas_index(fs->sync)) != 0u);
+           stm_cas_unreferenced_before(stm_sync_cas_index(fs->sync), before) != 0u;
 }
 
 /* CF-4 C: the reclaim-on-ENOSPC backstop (cf-4c-design.md §4.2). A data-

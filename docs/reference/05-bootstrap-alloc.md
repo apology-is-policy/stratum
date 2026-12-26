@@ -175,8 +175,8 @@ its free and the first after its last hold goes; a crash drops every hold.
 - The serial tells a replaced allocator (a device removed and attached
   again) from the one a hold was taken on.
 - `stm_alloc_pending_unheld_blocks` is what commits can
-  sweep; the reclaim-on-ENOSPC gate (`stm_sync_pending_free_blocks`)
-  counts it, so held blocks do not buy commits per refused reserve.
+  sweep; the reclaim-on-ENOSPC gate (`fs_reclaim_due`) counts by the same
+  test, so held blocks do not buy commits per refused reserve.
 
 The send's use (`stm_sync_send_hold_begin` / `_pin` / `_settle` /
 `_end`, sync.h): every attached allocator's barrier before the send
