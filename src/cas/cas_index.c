@@ -701,7 +701,8 @@ static int cas_paddr_cmp(const void *a, const void *b) {
     return (x > y) - (x < y);
 }
 
-/* No block is a replica twice (CASReplicasDisjoint). */
+/* No block is the first of two replicas (CASReplicasDisjoint). Whole runs of blocks, hot
+ * ones among them, the mount compares after this (stm_extent_index_mount_validate). */
 static stm_status cas_validate_shadow(const cas_load_ctx *lc) {
     if (lc->shadow_len == 0) return STM_OK;
     uint64_t *v = malloc(lc->shadow_len * STM_CAS_MAX_REPLICAS * sizeof *v);

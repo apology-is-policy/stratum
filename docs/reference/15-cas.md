@@ -279,6 +279,8 @@ cas.tla::HotColdReplicasDisjoint
                                    CASReplicasDisjoint (cross-CAS-entry
                                    paddr distinctness); the hot/cold
                                    boundary is at the sync layer.
+                                   Asked of the whole pool at each
+                                   mount (sync_name_chunks).
 ```
 
 The migration path's missing invariant enforcement at the cas_index
@@ -331,7 +333,14 @@ HotColdReplicasDisjoint is enforced at the sync-layer caller via
 `stm_alloc_reserve` rather than inside `stm_cas_insert`. The
 allocator's freshness guarantee (no paddr already in use) gives us
 disjointness vs the extent_idx's HOT replicas without an explicit
-cross-index runtime check.
+cross-index check at the write.
+
+**At a mount** the two indices are compared: `sync_name_chunks` gives
+each replica of each chunk, `length` bytes and their tag from its first
+block on, to `stm_extent_index_mount_validate`, and a block that a chunk
+has in common with a hot extent or with another chunk refuses the pool
+with STM_ECORRUPT (14-extent.md). The load's own check asks for equal
+first blocks among the chunks only.
 
 ## Auto-rehydrate on write
 

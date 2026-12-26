@@ -3800,6 +3800,24 @@ static stm_status ex_validate_keep(ex_validate_ctx *m, const ex_run *run) {
     return STM_OK;
 }
 
+/* How many blocks have the bytes and their tag. The cipher is not known here: the shortest
+ * tag. */
+static uint32_t ex_run_blocks(uint64_t len) {
+    return (uint32_t)((len + STM_AEAD_TAG_LEN_XCHACHA20_SIV + STM_UB_SIZE - 1u) / STM_UB_SIZE);
+}
+
+/* A run that no extent record has: a write of its own, so its number here is in the place of
+ * the digest. */
+static stm_status ex_validate_other(void *to, uint64_t paddr, uint64_t len) {
+    ex_validate_ctx *m = to;
+    if (m->err != STM_OK) return m->err;
+    if (len > UINT32_MAX) return m->err = STM_ECORRUPT;     /* no write is that long */
+    ex_run run = { .paddr = paddr, .nblocks = ex_run_blocks(len) };
+    const uint64_t nth = m->n;
+    memcpy(run.write, &nth, sizeof nth);
+    return m->err = ex_validate_keep(m, &run);
+}
+
 static int ex_validate_record_cb(uint64_t ds, uint64_t ino, uint64_t off,
                                  const stm_extent_record *r, void *ctx_) {
     ex_validate_ctx *m = ctx_;
@@ -3816,9 +3834,7 @@ static int ex_validate_record_cb(uint64_t ds, uint64_t ino, uint64_t off,
     m->now.end = off + r->len;
     if (r->gen > m->now.max_write_gen) m->now.max_write_gen = r->gen;
     if (r->n_replicas == 0) return 0;
-    /* A run has the bytes and their tag. The cipher is not known here: the shortest tag. */
-    ex_run run = { .nblocks = (uint32_t)((r->len + STM_AEAD_TAG_LEN_XCHACHA20_SIV
-                                          + STM_UB_SIZE - 1u) / STM_UB_SIZE) };
+    ex_run run = { .nblocks = ex_run_blocks(r->len) };
     ex_write_digest(r, run.write);
     for (uint8_t i = 0; i < r->n_replicas; i++) {
         run.paddr = r->paddrs[i];
@@ -3903,15 +3919,26 @@ static stm_status ex_validate_damaged_cb(uint64_t ds, stm_status why,
     return STM_OK;
 }
 
-stm_status stm_extent_index_mount_validate(stm_extent_index *idx) {
+stm_status stm_extent_index_mount_validate(stm_extent_index *idx,
+                                           stm_extent_others_fn others,
+                                           void *others_ctx) {
     if (!idx) return STM_EINVAL;
+    ex_validate_ctx m = { .err = STM_OK };
+    /* Before the lock: they have locks of their own. */
+    if (others) {
+        const stm_status os = others(others_ctx, ex_validate_other, &m);
+        if (os != STM_OK || m.err != STM_OK) {
+            ex_validate_free(&m);
+            return os != STM_OK ? os : m.err;
+        }
+    }
     must_lock(&idx->lock);
     if (idx->ds_idx == NULL) {
+        ex_validate_free(&m);
         must_unlock(&idx->lock);
         return STM_EINVAL;
     }
 
-    ex_validate_ctx m = { .err = STM_OK };
     ex_validate_damage_ctx dmg = { .ds_idx = idx->ds_idx, .m = &m };
     stm_status ws = ex_global_walk_damage_locked(idx, ex_validate_record_cb,
                                                  &m,

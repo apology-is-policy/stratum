@@ -12,6 +12,7 @@
 #include <stratum/block_inject.h>
 #include <stratum/bootstrap.h>
 #include <stratum/btree_engine.h>
+#include <stratum/cas.h>
 #include <stratum/dataset.h>
 #include <stratum/extent.h>
 #include <stratum/extent_testing.h>
@@ -949,5 +950,76 @@ static void dmg_one_block_in_two_files(int moved)
 STM_TEST(fs_two_files_on_blocks_of_their_own_mount) { dmg_one_block_in_two_files(DMG_NOT_MOVED); }
 STM_TEST(fs_two_files_on_one_first_block_do_not_mount) { dmg_one_block_in_two_files(DMG_ON_THE_FIRST); }
 STM_TEST(fs_two_files_whose_runs_overlap_do_not_mount) { dmg_one_block_in_two_files(DMG_ON_THE_SECOND); }
+
+/* A chunk of cold data has blocks as a file has them. A file's record is moved on to one of
+ * a chunk's, or a second chunk has one of them in its second replica. */
+enum { DMG_CHUNKS_APART, DMG_FILE_ON_ITS_FIRST, DMG_FILE_ON_ITS_SECOND, DMG_CHUNK_ON_ITS_SECOND };
+
+static void dmg_one_block_in_a_chunk_too(int how)
+{
+    static uint8_t cold[8192], hot[4096];
+    dmg_pool_ids id;
+    dmg_build("fs_chunk", 0, &id);
+    stm_status ms = STM_OK;
+    stm_fs *fs = dmg_mount(false, &ms);
+    STM_ASSERT_OK(ms);
+    if (!fs) return;
+    memset(cold, 'C', sizeof cold);
+    memset(hot, 'H', sizeof hot);
+    STM_ASSERT_OK(stm_fs_write(fs, id.b, id.fc, 0, cold, sizeof cold));
+    STM_ASSERT_OK(stm_fs_write(fs, id.b, id.fd, 0, hot, sizeof hot));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+
+    stm_sync *sync = stm_fs_sync_for_test(fs);
+    stm_extent_index *idx = stm_sync_extent_index(sync);
+    stm_cas_index *cas = stm_sync_cas_index(sync);
+    raw_claim(fs, id.b, 8u, 8u);
+    raw_claim_stores(fs, 8u, 8u, 0u);
+    STM_ASSERT_OK(stm_sync_migrate_to_cold(sync, id.b, id.fc));
+    stm_extent_record c, h;
+    stm_cas_record chunk;
+    STM_ASSERT_OK(stm_extent_lookup_at(idx, id.b, id.fc, 0, &c));
+    STM_ASSERT_EQ(c.kind, STM_EXTENT_KIND_COLD);
+    STM_ASSERT_OK(stm_cas_lookup(cas, c.content_hash, &chunk));
+    STM_ASSERT_EQ(chunk.length, (uint64_t)sizeof cold);
+    STM_ASSERT_EQ(chunk.n_replicas, 1u);
+
+    STM_ASSERT_OK(stm_extent_lookup_at(idx, id.b, id.fd, 0, &h));
+    if (how == DMG_FILE_ON_ITS_FIRST) h.paddrs[0] = chunk.paddrs[0];
+    if (how == DMG_FILE_ON_ITS_SECOND) h.paddrs[0] = chunk.paddrs[0] + 1u;
+    raw_claim(fs, id.b, 4u, 4u);
+    STM_ASSERT_OK(stm_extent_put_for_test(idx, &h));
+    /* Of the last blocks of the device, which nothing has. Where all are apart the second
+     * chunk begins right behind the first one's 8192 bytes and their tag. */
+    const uint64_t end = TEST_DEVICE_BYTES / 4096u;
+    uint64_t second[2] = { stm_paddr_make(0, end - 1000u), stm_paddr_make(0, end - 990u) };
+    if (how == DMG_CHUNK_ON_ITS_SECOND) second[1] = chunk.paddrs[0] + 1u;
+    if (how == DMG_CHUNKS_APART) second[0] = chunk.paddrs[0] + 3u;
+    uint8_t hash[STM_CAS_HASH_LEN];
+    memset(hash, 0x5A, sizeof hash);
+    raw_claim_stores(fs, 4u, 0u, 0u);
+    STM_ASSERT_OK(stm_cas_insert(cas, hash, second, 2u, 4096u, chunk.gen));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+
+    for (int read_only = 0; read_only < 2; read_only++) {
+        fs = dmg_mount(read_only != 0, &ms);
+        STM_ASSERT_EQ(ms, how == DMG_CHUNKS_APART ? STM_OK : STM_ECORRUPT);
+        STM_ASSERT((fs != NULL) == (how == DMG_CHUNKS_APART));
+        if (!fs) continue;
+        STM_ASSERT_EQ(stm_fs_damaged_count(fs), 0u);
+        STM_ASSERT(dmg_reads(fs, id.b, id.fc, cold, 64));
+        STM_ASSERT(dmg_reads(fs, id.b, id.fd, hot, 64));
+        STM_ASSERT_OK(stm_cas_lookup(stm_sync_cas_index(stm_fs_sync_for_test(fs)), hash, &chunk));
+        STM_ASSERT_OK(stm_fs_unmount(fs));
+    }
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
+STM_TEST(fs_a_file_and_chunks_on_blocks_of_their_own_mount) { dmg_one_block_in_a_chunk_too(DMG_CHUNKS_APART); }
+STM_TEST(fs_a_file_on_a_chunks_first_block_does_not_mount) { dmg_one_block_in_a_chunk_too(DMG_FILE_ON_ITS_FIRST); }
+STM_TEST(fs_a_file_on_a_chunks_second_block_does_not_mount) { dmg_one_block_in_a_chunk_too(DMG_FILE_ON_ITS_SECOND); }
+STM_TEST(fs_two_chunks_whose_runs_overlap_do_not_mount) { dmg_one_block_in_a_chunk_too(DMG_CHUNK_ON_ITS_SECOND); }
 
 STM_TEST_MAIN("fs_damage")

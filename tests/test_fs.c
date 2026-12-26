@@ -3803,8 +3803,8 @@ STM_TEST(fs_cas_index_persists_across_mount) {
     h1[0] = 0xA1; h1[STM_CAS_HASH_LEN - 1] = 0x5E;
     h2[0] = 0xB2; h2[STM_CAS_HASH_LEN - 1] = 0x4D;
     /* Use paddrs in a high range so they don't collide with the
-     * bootstrap pool's reserved region. */
-    uint64_t p1[2] = { 0x10000u, 0x10001u };
+     * bootstrap pool's reserved region. A replica of h1 has two blocks. */
+    uint64_t p1[2] = { 0x10000u, 0x10002u };
     uint64_t p2[1] = { 0x20000u };
     raw_claim_stores(fs, 1, 0, 0);
     STM_ASSERT_OK(stm_cas_insert(cas, h1, p1, 2, /*length=*/4096,
@@ -3831,7 +3831,7 @@ STM_TEST(fs_cas_index_persists_across_mount) {
     STM_ASSERT_EQ(r1.length,     (uint64_t)4096);
     STM_ASSERT_EQ(r1.n_replicas, (uint8_t)2);
     STM_ASSERT_EQ(r1.paddrs[0],  (uint64_t)0x10000);
-    STM_ASSERT_EQ(r1.paddrs[1],  (uint64_t)0x10001);
+    STM_ASSERT_EQ(r1.paddrs[1],  (uint64_t)0x10002);
 
     STM_ASSERT_OK(stm_cas_lookup(cas, h2, &r2));
     STM_ASSERT_EQ(r2.refcount,   1u);

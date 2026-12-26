@@ -4561,6 +4561,29 @@ static bool sync_pool_is_ub_roster(const stm_uberblock *ub, stm_pool *p)
     return true;
 }
 
+/* The content index as the mount's check of all records asks it
+ * (stm_extent_others_fn): each replica of each chunk is a run of blocks. */
+typedef struct {
+    stm_extent_run_fn name;
+    void             *to;
+    stm_status        err;
+} sync_chunk_names;
+
+static bool sync_name_chunk(const stm_cas_record *r, void *ctx)
+{
+    sync_chunk_names *c = ctx;
+    for (uint8_t i = 0; c->err == STM_OK && i < r->n_replicas; i++)
+        c->err = c->name(c->to, r->paddrs[i], r->length);
+    return c->err == STM_OK;
+}
+
+static stm_status sync_name_chunks(void *cas_idx, stm_extent_run_fn name, void *to)
+{
+    sync_chunk_names c = { .name = name, .to = to, .err = STM_OK };
+    const stm_status s = stm_cas_iter(cas_idx, sync_name_chunk, &c);
+    return s != STM_OK ? s : c.err;
+}
+
 /* stm_sync_open_ex, and with `dead` stm_sync_open_dead up to its claim:
  * the slots of `dead` FAULTED, the session writable. */
 static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
@@ -4983,20 +5006,6 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
                                                     s2->dataset_idx);
         if (ei != STM_OK) { stm_sync_close(s2); return ei; }
 
-        /* 9.7-impl-1c-v: max(write_gen) is now reconstructed by
-         * walking every PRESENT dataset's engine via the dedicated
-         * mount validator. This MUST run AFTER s2->dataset_idx has
-         * opened every slot's engine (which happens lazily on first
-         * stm_dataset_index_get_engine OR via dataset_index_load
-         * for stored entries). For freshly-formatted pools and pools
-         * with no extents the walk is a no-op; for hydrated pools the
-         * walk raises s2->extent_idx->current_txg to the persisted
-         * max so post-mount writes pass BirthTxgBound. */
-        /* (ca): a dataset whose own tree fails this walk is marked
-         * DAMAGED and the pool mounts without it. */
-        stm_status mv = stm_extent_index_mount_validate(s2->extent_idx);
-        if (mv != STM_OK) { stm_sync_close(s2); return mv; }
-
         /* 9.7-impl-1c-vi: the pool-global ub_extent_root mirror is
          * RETIRED; per-dataset records are transitively covered by
          * main_csum. */
@@ -5028,6 +5037,23 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
         if (casi == STM_OK)
             casi = stm_cas_index_load(s2->cas_idx, &s2->cas_index_root);
         if (casi != STM_OK) { stm_sync_close(s2); return casi; }
+
+        /* 9.7-impl-1c-v: max(write_gen) is now reconstructed by
+         * walking every PRESENT dataset's engine via the dedicated
+         * mount validator. This MUST run AFTER s2->dataset_idx has
+         * opened every slot's engine (which happens lazily on first
+         * stm_dataset_index_get_engine OR via dataset_index_load
+         * for stored entries). For freshly-formatted pools and pools
+         * with no extents the walk is a no-op; for hydrated pools the
+         * walk raises s2->extent_idx->current_txg to the persisted
+         * max so post-mount writes pass BirthTxgBound. */
+        /* (ca): a dataset whose own tree fails this walk is marked
+         * DAMAGED and the pool mounts without it. */
+        /* After the content index, whose chunks' blocks are in it too. */
+        stm_status mv = stm_extent_index_mount_validate(s2->extent_idx,
+                                                        sync_name_chunks,
+                                                        s2->cas_idx);
+        if (mv != STM_OK) { stm_sync_close(s2); return mv; }
 
         /* 9.7-impl-1c-ii / iii / iv (vi closes): the inode, dirent,
          * and xattr indices have no pool-global engine. Each module

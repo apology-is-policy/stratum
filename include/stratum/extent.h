@@ -1371,6 +1371,16 @@ stm_status stm_extent_index_attach_dataset_index(stm_extent_index *idx,
                                                 stm_dataset_index *ds_idx);
 
 /*
+ * The pool's data blocks that no extent record names: the chunks of COLD
+ * data, which the content index has. An stm_extent_others_fn calls `name`,
+ * with `to`, once for each replica of each: its first block, and the bytes in
+ * it without their tag. It stops at an answer that is not STM_OK and gives
+ * that back.
+ */
+typedef stm_status (*stm_extent_run_fn)(void *to, uint64_t paddr, uint64_t len);
+typedef stm_status (*stm_extent_others_fn)(void *ctx, stm_extent_run_fn name, void *to);
+
+/*
  * 9.7-impl-1c-v: mount-time validator. After every PRESENT dataset's
  * engine has been opened and the per-dataset slot triples loaded, the
  * sync layer calls this to perform the cross-pool sweep that
@@ -1381,8 +1391,9 @@ stm_status stm_extent_index_attach_dataset_index(stm_extent_index *idx,
  *   - NoOverlapWithinIno across every (ds, ino);
  *   - no block in the runs of two HOT records, unless both name one write
  *     (SharedReplicasAreCohabit): the same blocks, length, gen, serial, key
- *     and origin. The blocks of COLD data are not in this: a COLD record
- *     names none, and the content index asks about its own;
+ *     and origin. A COLD record names no block. Those of its data are in
+ *     this through `others` (NULL for none): each run that it names is a
+ *     write of its own, which has a block in common with no other;
  *   - Length / origin / off+len-overflow per-record invariants from
  *     ex_decode_value.
  *
@@ -1399,11 +1410,15 @@ stm_status stm_extent_index_attach_dataset_index(stm_extent_index *idx,
  * STM_ECORRUPT when records of trees that walked whole break a
  * cross-pool invariant (neither tree can be blamed, so the pool is
  * refused); STM_ENOMEM when there is no memory for the check, which holds
- * 24 bytes for each replica of each HOT record; a mark's own failure
- * (STM_ENOMEM, STM_EBUSY); any other walk status; STM_EINVAL pre-attach.
+ * 24 bytes for each replica of each HOT record and for each run of `others`;
+ * a mark's own failure (STM_ENOMEM, STM_EBUSY); what `others` answers; any
+ * other walk status; STM_EINVAL pre-attach. `others` runs first, without the
+ * index's lock.
  */
 STM_MUST_USE
-stm_status stm_extent_index_mount_validate(stm_extent_index *idx);
+stm_status stm_extent_index_mount_validate(stm_extent_index *idx,
+                                           stm_extent_others_fn others,
+                                           void *others_ctx);
 
 /*
  * Re-verify on a live index. Same shape as mount_validate but used as

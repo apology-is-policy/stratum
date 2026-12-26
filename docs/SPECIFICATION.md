@@ -339,9 +339,9 @@ every tree of every dataset and every snapshot is read, Merkle-checked and decry
 crash. This is what makes crash recovery simple, and it makes mount **O(all metadata nodes)**. Shared subtrees are
 read again per snapshot; there is no deduplication of the walk.
 
-Of the live trees it also asks that no two extents of a file overlap and that no block belongs to two writes of hot data.
-A block that hot data and a cold chunk both name is not noticed. For the check it holds 24 bytes in RAM for each run of
-blocks that a record names: 48 MB for two million files of one extent, checked in 0.5 s (*measured*, M2), and at most some
+Of the live trees it also asks that no two extents of a file overlap, and of them and the cold chunks that no block
+belongs to two writes. A block of hot data that only a snapshot still names is not in this. For the check it holds 24 bytes in RAM for
+each run of blocks that a record or a chunk names: 48 MB for two million files of one extent, checked in 0.5 s (*measured*, M2), and at most some
 380 MB for the 2 GiB of metadata of a 64 GiB volume without replicas or clones (*derived*: 121 records to a node). A clone's
 records are asked about again: as much once more for each.
 

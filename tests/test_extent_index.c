@@ -1756,7 +1756,7 @@ STM_TEST(ex_validate_refuses_records_that_share_a_block_and_differ) {
         }
         STM_ASSERT_OK(stm_extent_put_for_test(idx, &b));
         STM_ASSERT_ERR(stm_extent_index_verify(idx), STM_ECORRUPT);
-        STM_ASSERT_ERR(stm_extent_index_mount_validate(idx), STM_ECORRUPT);
+        STM_ASSERT_ERR(stm_extent_index_mount_validate(idx, NULL, NULL), STM_ECORRUPT);
     }
     stm_extent_record c = a;                    /* whole again, and one record more */
     c.ino = 2u;
@@ -1771,7 +1771,8 @@ STM_TEST(ex_validate_refuses_records_that_share_a_block_and_differ) {
     ex_test_idx_close(idx);
 }
 
-/* What the check answers, asked of every two runs of blocks and every two records. */
+/* What the check answers, asked of every two runs of blocks and every two records. Those
+ * from `extents` on are in no tree: each of their runs is a write of its own. */
 static bool ex_same_write_by_hand(const stm_extent_record *a, const stm_extent_record *b) {
     unsigned shared = 0;
     for (unsigned x = 0; x < a->n_replicas; x++)
@@ -1783,17 +1784,18 @@ static bool ex_same_write_by_hand(const stm_extent_record *a, const stm_extent_r
         && a->origin_ino == b->origin_ino && a->origin_off == b->origin_off;
 }
 
-static bool ex_clash_of_any_two(const stm_extent_record *r, size_t n) {
+static bool ex_clash_of_any_two(const stm_extent_record *r, size_t n, size_t extents) {
     for (size_t i = 0; i < n; i++)
         for (size_t j = 0; j < n; j++) {
             const stm_extent_record *a = &r[i], *b = &r[j];
-            if (i != j && a->dataset_id == b->dataset_id && a->ino == b->ino &&
+            const bool other = i >= extents || j >= extents;
+            if (i != j && !other && a->dataset_id == b->dataset_id && a->ino == b->ino &&
                 a->off < b->off + b->len && b->off < a->off + a->len) return true;
             for (unsigned x = 0; x < a->n_replicas; x++)
                 for (unsigned y = 0; y < b->n_replicas; y++) {
                     const uint64_t p = a->paddrs[x], q = b->paddrs[y];
                     if ((i == j && x == y) || p > q || q - p > (a->len + 16u - 1u) / 4096u) continue;
-                    if (p != q || !ex_same_write_by_hand(a, b)) return true;
+                    if (p != q || other || !ex_same_write_by_hand(a, b)) return true;
                 }
         }
     return false;
@@ -1813,14 +1815,35 @@ static uint64_t ex_draw_block(uint64_t *x) {
     return block | (uint64_t)ex_draw(x, 3) << 48;
 }
 
+/* Who has the blocks of `n` records at `r` that are in no tree. */
+typedef struct {
+    const stm_extent_record *r;
+    size_t                   n;
+    const stm_extent_index  *idx;       /* asked something meanwhile, where it is one */
+    bool                     deaf;      /* goes on, whatever it is told */
+    stm_status               end;
+} ex_others;
+
+static stm_status ex_name_others(void *ctx, stm_extent_run_fn name, void *to) {
+    const ex_others *o = ctx;
+    uint64_t txg = 0;
+    if (o->idx) STM_ASSERT_OK(stm_extent_index_current_txg(o->idx, &txg));
+    for (size_t i = 0; i < o->n; i++)
+        for (unsigned k = 0; k < o->r[i].n_replicas; k++) {
+            const stm_status s = name(to, o->r[i].paddrs[k], o->r[i].len);
+            if (s != STM_OK && !o->deaf) return s;
+        }
+    return o->end;
+}
+
 /* The mount's check looks at neighbours only: it answers as the comparison of all pairs
- * does, over files, places and blocks that often meet, some of them past 32 bits, and with
- * its runs of blocks in parts of any size. */
+ * does, over files, places and blocks that often meet, some of them past 32 bits, with some
+ * of the records in no tree, and with its runs of blocks in parts of any size. */
 STM_TEST(ex_validate_answers_as_all_pairs_do) {
     enum { SETS = 3000, MOST = 9 };
     stm_extent_index *idx = ex_test_idx(9);
     uint64_t x = 0x9E3779B97F4A7C15ull;
-    unsigned clashes = 0, whole = 0, shared = 0;
+    unsigned clashes = 0, whole = 0, shared = 0, by_others = 0;
 #define DRAW(n) ex_draw(&x, (n))
     for (unsigned set = 0; set < SETS; set++) {
         stm_extent_record r[MOST];
@@ -1877,23 +1900,28 @@ STM_TEST(ex_validate_answers_as_all_pairs_do) {
             for (unsigned j = 0; j < n; j++)
                 ok = ok && !(r[j].dataset_id == a->dataset_id && r[j].ino == a->ino && r[j].off == a->off);
             if (!ok) { memset(a, 0, sizeof *a); continue; }
-            STM_ASSERT_OK(stm_extent_put_for_test(idx, a));
             shared += link;
             n++;
         }
-        const bool clash = ex_clash_of_any_two(r, n);
+        const unsigned extents = n - DRAW(3) % n;
+        for (unsigned i = 0; i < extents; i++) STM_ASSERT_OK(stm_extent_put_for_test(idx, &r[i]));
+        ex_others o = { .r = r + extents, .n = n - extents };
+        const bool clash = ex_clash_of_any_two(r, extents, extents);
+        const bool clash_at_mount = ex_clash_of_any_two(r, n, extents);
         const size_t part = DRAW(6);
         stm_extent_set_check_part_for_test(part);
         const stm_status s = stm_extent_index_verify(idx);
-        const stm_status at_mount = stm_extent_index_mount_validate(idx);
-        if (s != (clash ? STM_ECORRUPT : STM_OK) || at_mount != s) {
-            fprintf(stderr, "set %u of %u records, parts of %zu: the check says %d, at a mount %d, all pairs %s\n",
-                    set, n, part, (int)s, (int)at_mount, clash ? "clash" : "do not clash");
+        const stm_status at_mount = stm_extent_index_mount_validate(idx, ex_name_others, &o);
+        if (s != (clash ? STM_ECORRUPT : STM_OK) || at_mount != (clash_at_mount ? STM_ECORRUPT : STM_OK)) {
+            fprintf(stderr, "set %u of %u extents and %u others, parts of %zu: the check says %d, at a mount %d, all pairs %s and %s\n",
+                    set, extents, n - extents, part, (int)s, (int)at_mount,
+                    clash ? "clash" : "do not clash", clash_at_mount ? "clash" : "do not clash");
             STM_ASSERT_TRUE(false);
         }
+        by_others += clash_at_mount && !clash;
         clashes += clash;
         whole += !clash;
-        for (size_t j = 0; j < n; j++) {
+        for (size_t j = 0; j < extents; j++) {
             uint64_t *gone = NULL;
             size_t many = 0;
             STM_ASSERT_OK(stm_extent_delete_file(idx, r[j].dataset_id, r[j].ino, &gone, &many));
@@ -1904,7 +1932,7 @@ STM_TEST(ex_validate_answers_as_all_pairs_do) {
 #undef DRAW
     stm_extent_set_check_part_for_test(0);
     /* Both answers were given often, and by sets with links in them. */
-    STM_ASSERT_TRUE(clashes > SETS / 5u && whole > SETS / 5u && shared > SETS);
+    STM_ASSERT_TRUE(clashes > SETS / 5u && whole > SETS / 5u && shared > SETS && by_others > SETS / 10u);
     ex_test_idx_close(idx);
 }
 
@@ -1930,30 +1958,77 @@ STM_TEST(ex_validate_without_memory_says_so) {
         const stm_extent_record r = ex_lone(1u + i % 2u, 1u + i, 0u, 100u + 2u * i, 5u);
         STM_ASSERT_OK(stm_extent_put_for_test(idx, &r));
     }
+    stm_extent_record more[8];
+    for (uint64_t i = 0; i < 8u; i++) more[i] = ex_lone(9u, 1u, 0u, 200u + 2u * i, 5u);
     stm_extent_set_check_part_for_test(2u);     /* 20 parts, and room for 16 and then 32 of them */
-    unsigned refused = 0;
-    for (unsigned nth = 1;; nth++) {
-        stm_extent_refuse_check_memory_for_test(nth);
-        const stm_status s = nth % 2u ? stm_extent_index_verify(idx) : stm_extent_index_mount_validate(idx);
-        stm_extent_refuse_check_memory_for_test(0);
-        if (s == STM_OK) break;
-        STM_ASSERT_ERR(s, STM_ENOMEM);
-        STM_ASSERT_OK(stm_extent_index_verify(idx));
-        refused++;
+    for (int how = 0; how < 3; how++) {         /* the last with somebody who does not listen */
+        ex_others o = { .r = more, .n = 8u, .deaf = how == 2 };
+        unsigned refused = 0;
+        for (unsigned nth = 1;; nth++) {
+            stm_extent_refuse_check_memory_for_test(nth);
+            const stm_status s = how == 0 ? stm_extent_index_verify(idx)
+                                          : stm_extent_index_mount_validate(idx, ex_name_others, &o);
+            stm_extent_refuse_check_memory_for_test(0);
+            if (s == STM_OK) break;
+            STM_ASSERT_ERR(s, STM_ENOMEM);
+            STM_ASSERT_OK(stm_extent_index_verify(idx));
+            refused++;
+        }
+        STM_ASSERT_EQ(refused, (how == 0 ? 20u : 24u) + 2u + 1u);
     }
-    STM_ASSERT_EQ(refused, 20u + 2u + 1u);
     stm_extent_set_check_part_for_test(0);
     ex_test_idx_close(idx);
+}
+
+/* A run that no extent record has may touch another and has no block in common with any. */
+STM_TEST(ex_validate_asks_the_blocks_of_others_too) {
+    const uint64_t device = 1ull << 48;
+    const struct { uint64_t block[2], len[2]; stm_status want; } of[] = {
+        { {  98u, 103u }, { 4096u, 4096u }, STM_OK },   /* up to the file's three, and on from them */
+        { {  99u,   0u }, { 4096u,    0u }, STM_ECORRUPT },
+        { { 100u,   0u }, { 8192u,    0u }, STM_ECORRUPT },
+        { { 102u,   0u }, { 4096u,    0u }, STM_ECORRUPT },         /* where the tag is */
+        { { 100u | device, 0u }, { 8192u, 0u }, STM_OK },
+        { { 300u, 302u }, { 8176u, 4096u }, STM_OK },
+        { { 300u, 302u }, { 8192u, 4096u }, STM_ECORRUPT },         /* of each other */
+        { { 300u, 300u }, { 4096u, 4096u }, STM_ECORRUPT },
+        { { 300u,   0u }, { UINT32_MAX, 0u }, STM_OK },
+        { { 300u,   0u }, { 1ull << 32, 0u }, STM_ECORRUPT },       /* no write is that long */
+    };
+    for (size_t i = 0; i < sizeof of / sizeof of[0]; i++) {
+        stm_extent_index *idx = ex_test_idx(5);
+        stm_extent_record a = ex_lone(1u, 1u, 0u, 100u, 7u), named[2];
+        a.len = 8192u;
+        STM_ASSERT_OK(stm_extent_put_for_test(idx, &a));
+        for (int k = 0; k < 2; k++) {
+            named[k] = ex_lone(1u, 2u, 0u, of[i].block[k], 5u);
+            named[k].len = of[i].len[k];
+        }
+        ex_others o = { .r = named, .n = of[i].block[1] ? 2u : 1u, .idx = idx, .end = STM_EIO };
+        uint64_t txg = 0;
+        const stm_status early = of[i].len[0] > UINT32_MAX ? STM_ECORRUPT : STM_EIO;
+        STM_ASSERT_ERR(stm_extent_index_mount_validate(idx, ex_name_others, &o), early);
+        o.end = STM_OK;
+        STM_ASSERT_EQ(stm_extent_index_mount_validate(idx, ex_name_others, &o), of[i].want);
+        STM_ASSERT_OK(stm_extent_index_current_txg(idx, &txg));
+        STM_ASSERT_EQ(txg, of[i].want == STM_OK ? (uint64_t)7 : (uint64_t)5);
+        STM_ASSERT_OK(stm_extent_index_mount_validate(idx, NULL, NULL));
+        ex_test_idx_close(idx);
+    }
 }
 
 /* A tree that does not read to its end is left out with all that its first records said: a
  * clash in one of its files, a block that another tree has, a generation. */
 STM_TEST(ex_validate_leaves_out_what_a_damaged_tree_said) {
-    for (int leg = 0; leg < 5; leg++) {
+    for (int leg = 0; leg < 7; leg++) {
         stm_extent_index *idx = ex_test_idx(5);
         const bool damaged = leg != 0, late_is_there = leg == 2 || leg == 4;
         /* At its fourth record, or before its first: what the tree before it said stays. */
-        const unsigned fails_at = leg < 3 ? 4u : 1u;
+        const unsigned fails_at = leg < 3 || leg > 4 ? 4u : 1u;
+        /* What is in no tree stays too: on a block of the damaged tree's, or of another's. */
+        const stm_extent_record named = ex_lone(9u, 1u, 0u, leg == 5 ? 140u : 111u, 5u);
+        ex_others o = { .r = &named, .n = leg > 4 ? 1u : 0u };
+        const bool clash = !damaged || late_is_there || leg == 6;
         const stm_extent_record rs[] = {
             ex_lone(2u, 1u, 0u, 100u, 6u),      ex_lone(2u, 2u, 0u, 110u, 5u),
             ex_lone(3u, 1u, 0u, 101u, 9u),      ex_lone(3u, 2u, 0u, 120u, 5u),
@@ -1973,10 +2048,10 @@ STM_TEST(ex_validate_leaves_out_what_a_damaged_tree_said) {
         if (leg == 3) STM_ASSERT_OK(stm_extent_put_for_test(idx, &cold));
         stm_extent_set_check_part_for_test(2u);
         if (damaged) stm_extent_fail_walk_at_for_test(3u, fails_at, STM_ECORRUPT);
-        STM_ASSERT_EQ(stm_extent_index_mount_validate(idx),
-                      damaged && !late_is_there ? STM_OK : STM_ECORRUPT);
+        STM_ASSERT_EQ(stm_extent_index_mount_validate(idx, ex_name_others, &o),
+                      clash ? STM_ECORRUPT : STM_OK);
         STM_ASSERT_EQ(stm_dataset_index_damaged(ex_g_fx_ds_idx, 3u), damaged);
-        if (damaged && !late_is_there) {
+        if (!clash) {
             uint64_t txg = 0;
             STM_ASSERT_OK(stm_extent_index_current_txg(idx, &txg));
             STM_ASSERT_EQ(txg, leg == 3 ? (uint64_t)8 : (uint64_t)7);

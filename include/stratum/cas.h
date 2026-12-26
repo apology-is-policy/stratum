@@ -188,7 +188,8 @@ stm_status stm_cas_index_advance_txg(stm_cas_index *idx,
  * pool BEFORE invoking us. The allocator's freshness guarantee (no
  * paddr already in use anywhere on the volume) gives us
  * HotColdReplicasDisjoint by composition without an explicit cross-
- * index runtime check. A buggy migration impl that reused a hot
+ * index check here; a mount asks it of the whole pool
+ * (stm_extent_index_mount_validate). A buggy migration impl that reused a hot
  * extent's paddrs as CAS replicas without re-encrypting on fresh
  * paddrs would violate AEAD nonce uniqueness; the spec-level buggy
  * demo `cas_migrate_reuses_hot_paddr_buggy.cfg` fires
