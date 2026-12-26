@@ -274,7 +274,14 @@ Four source files under `src/block/`:
   registered; no op uses them yet. No SQPOLL.
 - `bdev_thylacine.c` -- the Thylacine backend, built there in place of
   `posix.c`: an async op runs at its submit, its callback called before
-  the submit returns.
+  the submit returns. It drives a virtio-mmio disk itself. The path names
+  the disk's slot, `/dev/virtio-blk/<slot>` (0 to 31), or as
+  `/dev/virtio-blk` the disk in the highest slot; any other path is
+  `STM_EINVAL`, a slot without a disk `STM_ENODEV`. It claims the one page
+  of the slot (8 slots a page), and claims are exclusive: two processes
+  each serve a disk when the disks are in slots of different pages. A
+  disk that takes no writes (`VIRTIO_BLK_F_RO`) opens read-only, or not at
+  all (`STM_EROFS`). Close resets the device and gives everything back.
 
 The vtable has one entry per operation — `open`, `close`, `caps`,
 `read`, `write`, `fsync`, `fdatasync`, `discard`, `resize`,

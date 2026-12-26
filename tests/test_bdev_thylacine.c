@@ -8,8 +8,12 @@
  * below, and syscall() is the fake kernel. Everything else is the
  * driver's own code.
  *
- * The fake answers one virtio-mmio slot (31) as a version-2 block device
- * offering VIRTIO_BLK_F_FLUSH, and completes a request the way QEMU does
+ * The fake answers one virtio-mmio slot (31, unless a test says another) as
+ * a version-2 block device offering VIRTIO_BLK_F_FLUSH. Any other slot in
+ * `K.disks` shows a disk that nobody may start. The fake kernel gives each page
+ * of the bank to one holder, and counts what is held: a register that is
+ * touched while its page is not mapped fails the test, as it faults on
+ * Thylacine. The device completes a request the way QEMU does
  * (virtio_blk_req_complete, then virtio_notify): the status byte and the
  * used element, then used.idx, then the interrupt status bit, with one
  * edge for the kernel to count when the bit goes from clear to set
@@ -48,6 +52,10 @@ static _Alignas(4096) uint8_t g_data[1u << 20];
 #define __NR_irq_wait    5
 #define __NR_dma_create  6
 #define __NR_dma_map     7
+#undef  __NR_close
+#define __NR_close       11
+#undef  __NR_munmap
+#define __NR_munmap      38
 
 /* What the device does with a request while the driver waits on it. */
 typedef enum {
@@ -90,7 +98,47 @@ static struct {
     uint32_t notifies;
 } F;
 
-#define FAKE_SLOT_OFF (31u * 0x200u)
+/* The fake kernel: what the driver holds of it. */
+enum { FAKE_BANK = 0x0a000000, FAKE_HANDLE = 100, FAKE_HANDLES = 16 };
+typedef enum { H_NONE, H_MMIO, H_IRQ, H_DMA } fake_kind;
+static struct {
+    uint32_t slot;              /* the device's */
+    uint32_t disks;             /* slots that show a disk, a bit each */
+    uint32_t anothers;          /* pages of the bank that another process has */
+    bool     no_writes;         /* the device offers VIRTIO_BLK_F_RO */
+    bool     deaf;              /* the device does not answer a reset */
+    uint32_t fail_at;           /* the n-th call that takes something fails; 0 = none */
+    uint32_t takes;
+    uint32_t claims;            /* pages claimed since the open */
+    uint32_t strays;            /* registers of a page that is not mapped */
+    uint32_t early;             /* a DMA page given back before the device was reset */
+    struct { fake_kind kind; uint64_t arg, va, size; } h[FAKE_HANDLES];
+} K;
+
+static bool fake_mapped(uint64_t va)
+{
+    for (uint32_t i = 0; i < FAKE_HANDLES; i++)
+        if (K.h[i].va && va >= K.h[i].va && va < K.h[i].va + K.h[i].size) return true;
+    return false;
+}
+
+/* Handles and mappings that the driver holds. */
+static uint32_t fake_held(void)
+{
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < FAKE_HANDLES; i++)
+        n += (K.h[i].kind != H_NONE) + (K.h[i].va != 0);
+    return n;
+}
+
+/* The pages of the bank that it holds, a bit each. */
+static uint32_t fake_pages(void)
+{
+    uint32_t pages = 0;
+    for (uint32_t i = 0; i < FAKE_HANDLES; i++)
+        if (K.h[i].kind == H_MMIO) pages |= 1u << ((K.h[i].arg - FAKE_BANK) / 0x1000u);
+    return pages;
+}
 
 static void fake_irq(uint32_t bits, bool edge)
 {
@@ -117,7 +165,8 @@ static uint32_t fake_reg_read(uint32_t off)
     case 0x000: return 0x74726976u;                 /* "virt" */
     case 0x004: return 2u;                          /* version */
     case 0x008: return 2u;                          /* block device */
-    case 0x010: return F.feat_sel == 0 ? (1u << 9) : 1u; /* FLUSH; VERSION_1 */
+    case 0x010:                                     /* FLUSH, RO; VERSION_1 */
+        return F.feat_sel == 0 ? (1u << 9) | (K.no_writes ? 1u << 5 : 0u) : 1u;
     case 0x034: return 256u;                        /* QUEUE_NUM_MAX */
     case 0x060: {
         uint32_t v = F.isr;
@@ -149,7 +198,7 @@ static void fake_reg_write(uint32_t off, uint32_t v)
     case 0x070:
         if (v == 0) {
             if (F.inflight) { fake_complete(true); F.drained++; }
-            F.status = 0;
+            F.status = K.deaf ? 1u : 0u;
             F.isr = 0;
             F.used = 0;
         } else {
@@ -160,16 +209,17 @@ static void fake_reg_write(uint32_t off, uint32_t v)
     }
 }
 
-/* 1: a register of the fake's slot (*off set); 0: another slot of the
- * bank (reads 0, writes dropped); -1: memory (the ring, the data). */
+/* 1: a register of the fake's slot; 0: of another slot of the bank, which reads
+ * 0 but for what names a disk, and drops writes; -1: memory (the ring, the
+ * data). */
 static int fake_reg(uint64_t addr, uint32_t *off)
 {
     uint64_t base = (uint64_t)(uintptr_t)g_mmio;
     if (addr < base || addr >= base + sizeof g_mmio) return -1;
-    uint64_t o = addr - base;
-    if (o < FAKE_SLOT_OFF || o >= FAKE_SLOT_OFF + 0x200u) return 0;
-    *off = (uint32_t)(o - FAKE_SLOT_OFF);
-    return 1;
+    if (!fake_mapped(addr)) K.strays++;
+    uint32_t o = (uint32_t)(addr - base);
+    *off = o % 0x200u;
+    return o / 0x200u == K.slot ? 1 : 0;
 }
 
 static inline uint32_t mmio_read32(uint64_t addr)
@@ -177,7 +227,9 @@ static inline uint32_t mmio_read32(uint64_t addr)
     uint32_t off = 0;
     int w = fake_reg(addr, &off);
     if (w < 0) return *(volatile uint32_t *)(uintptr_t)addr;
-    return w ? fake_reg_read(off) : 0u;
+    if (w == 0 && !(K.disks >> ((addr - (uint64_t)(uintptr_t)g_mmio) / 0x200u) & 1u))
+        return 0u;
+    return w || off <= 0x008 ? fake_reg_read(off) : 0u;
 }
 static inline void mmio_write32(uint64_t addr, uint32_t val)
 {
@@ -210,8 +262,6 @@ static inline void virtio_rmb(void)
 {
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
 }
-
-static uint32_t g_dma_maps;
 
 static void fake_device_acts(void)
 {
@@ -263,15 +313,83 @@ static void fake_device_acts(void)
     }
 }
 
+/* A new handle, or -1 where the script says so or another has the page. */
+static long fake_take(fake_kind kind, uint64_t arg, uint64_t size)
+{
+    if (++K.takes == K.fail_at) return -1;
+    if (kind == H_MMIO) {
+        uint32_t page = 1u << ((arg - FAKE_BANK) / 0x1000u);
+        if ((K.anothers | fake_pages()) & page) return -1;
+        K.claims++;
+    }
+    for (uint32_t i = 0; i < FAKE_HANDLES; i++)
+        if (K.h[i].kind == H_NONE && K.h[i].va == 0) {
+            K.h[i].kind = kind;
+            K.h[i].arg = arg;
+            K.h[i].size = size;
+            return FAKE_HANDLE + (long)i;
+        }
+    return -1;
+}
+
+static long fake_map(long h, uint64_t va)
+{
+    if (++K.takes == K.fail_at) return -1;
+    if (h < FAKE_HANDLE || h >= FAKE_HANDLE + FAKE_HANDLES || fake_mapped(va)) return -1;
+    K.h[h - FAKE_HANDLE].va = va;
+    return K.h[h - FAKE_HANDLE].kind == H_DMA ? 0x40000000L + (h - FAKE_HANDLE) * 0x100000L : 0;
+}
+
+/* The status register once the driver has given a DMA page back: 0, or the
+ * device may write into what is somebody else's by now. */
+static void fake_dma_goes(uint32_t i)
+{
+    if (K.h[i].kind == H_DMA && F.status != 0) K.early++;
+}
+
 static long fake_syscall(long nr, ...)
 {
+    va_list ap;
+    va_start(ap, nr);
+    uint64_t a = 0, b = 0;
     switch (nr) {
-    case __NR_mmio_create: return 100;
-    case __NR_mmio_map:    return 0;
-    case __NR_irq_create:  return 200;
-    case __NR_dma_create:  return 300 + (long)g_dma_maps;
-    case __NR_dma_map:
-        return 0x40000000L + (long)(g_dma_maps++) * 0x100000L;
+    case __NR_irq_create: case __NR_dma_create:
+        a = nr == __NR_irq_create ? (uint64_t)va_arg(ap, long) : va_arg(ap, uint64_t);
+        break;
+    case __NR_mmio_create: case __NR_munmap:
+        a = va_arg(ap, uint64_t);
+        b = va_arg(ap, uint64_t);
+        break;
+    case __NR_mmio_map: case __NR_dma_map:
+        a = (uint64_t)va_arg(ap, long);
+        b = va_arg(ap, uint64_t);
+        break;
+    case __NR_close:
+        a = (uint64_t)va_arg(ap, long);
+        break;
+    default: break;
+    }
+    va_end(ap);
+    switch (nr) {
+    case __NR_mmio_create: return fake_take(H_MMIO, a, b);
+    case __NR_irq_create:  return fake_take(H_IRQ, a, 0);
+    case __NR_dma_create:  return fake_take(H_DMA, 0, a);
+    case __NR_mmio_map:
+    case __NR_dma_map:     return fake_map((long)a, b);
+    case __NR_close:
+        a -= FAKE_HANDLE;
+        if (a >= FAKE_HANDLES || K.h[a].kind == H_NONE) return -9;
+        fake_dma_goes((uint32_t)a);
+        K.h[a].kind = H_NONE;
+        return 0;
+    case __NR_munmap:
+        for (uint32_t i = 0; i < FAKE_HANDLES; i++)
+            if (K.h[i].va == a && K.h[i].size == b) {
+                fake_dma_goes(i);
+                K.h[i].va = 0;
+                return 0;
+            }
+        return -1;
     case __NR_irq_wait: {
         if (F.inflight && F.mode[F.nreq] == F_WAIT_FAILS && !F.wait_failed) {
             F.wait_failed = true;
@@ -300,15 +418,28 @@ stm_status stm_bdev_open_thylacine(const char *path,
 
 /* ------------------------------------------------------------------------- */
 
-static stm_bdev *fake_open(void)
+/* A machine with these disks, of which the device is the one in `slot`. */
+static void fake_machine(uint32_t slot, uint32_t disks)
 {
     memset(&F, 0, sizeof F);
+    memset(&K, 0, sizeof K);
     memset(g_ring, 0, sizeof g_ring);
-    g_dma_maps = 0;
+    K.slot = slot;
+    K.disks = disks | 1u << slot;
+}
+
+static stm_bdev *fake_opened(const char *path, const stm_bdev_open_opts *opts)
+{
     stm_bdev *bd = NULL;
-    STM_ASSERT_OK(stm_bdev_open_thylacine("/dev/fake", NULL, &bd));
+    STM_ASSERT_OK(stm_bdev_open_thylacine(path, opts, &bd));
     STM_ASSERT_EQ(pthread_mutex_init(&bd->flush_lock, NULL), 0);   /* stm_bdev_open's */
     return bd;
+}
+
+static stm_bdev *fake_open(void)
+{
+    fake_machine(31, 0);
+    return fake_opened("/dev/virtio-blk", NULL);
 }
 
 /* Request n (1-based, counted by QUEUE_NOTIFY from the open) does `m`. */
@@ -623,6 +754,123 @@ STM_TEST(bdev_thylacine_a_read_past_the_end_fails_eio_with_no_request) {
     STM_ASSERT_EQ(F.notifies, before);
     STM_ASSERT_OK(stm_bdev_read(bd, size - sizeof g_buf, g_buf, sizeof g_buf));
     STM_ASSERT_EQ(F.notifies, before + 1u);
+    stm_bdev_close(bd);
+}
+
+/* The page of the disk's slot, two DMA buffers and an interrupt: handles and
+ * mappings. */
+#define FAKE_ALL 7u
+
+STM_TEST(bdev_thylacine_holds_the_page_of_its_disk_alone) {
+    static const struct { const char *path; uint32_t slot, disks, page, claims; } way[] = {
+        { "/dev/virtio-blk",    31, 1u << 30,             3, 1 },
+        { NULL,                 24, 1u << 2,              3, 1 },
+        /* Two pages without a disk are looked at, and given back. */
+        { "/dev/virtio-blk",    10, 1u << 9 | 1u << 1,    1, 3 },
+        { "/dev/virtio-blk",     0, 0,                    0, 4 },
+        /* A slot by its name: no other page is ever claimed. */
+        { "/dev/virtio-blk/9",   9, 1u << 31 | 1u << 10,  1, 1 },
+        { "/dev/virtio-blk/0",   0, 1u << 31,             0, 1 },
+        { "/dev/virtio-blk/31", 31, 1u << 9,              3, 1 },
+    };
+    for (size_t i = 0; i < sizeof way / sizeof way[0]; i++) {
+        fake_machine(way[i].slot, way[i].disks);
+        stm_bdev *bd = fake_opened(way[i].path, NULL);
+        STM_ASSERT_EQ(fake_pages(), 1u << way[i].page);
+        STM_ASSERT_EQ(K.claims, way[i].claims);
+        STM_ASSERT_EQ(fake_held(), FAKE_ALL);
+        STM_ASSERT_OK(stm_bdev_write(bd, 0, g_buf, sizeof g_buf));
+        STM_ASSERT_EQ(F.notifies, 1u);
+        stm_bdev_close(bd);
+        STM_ASSERT_EQ(fake_held(), 0u);
+        STM_ASSERT_EQ(K.early, 0u);
+        STM_ASSERT_EQ(K.strays, 0u);
+    }
+}
+
+STM_TEST(bdev_thylacine_a_page_that_another_has_ends_the_search) {
+    stm_bdev *bd = NULL;
+    fake_machine(9, 0);
+    K.anothers = 1u << 3;
+    STM_ASSERT_ERR(stm_bdev_open_thylacine("/dev/virtio-blk", NULL, &bd), STM_EBACKEND);
+    STM_ASSERT_EQ(fake_held(), 0u);
+    /* The disk's own name does not need that page. */
+    bd = fake_opened("/dev/virtio-blk/9", NULL);
+    STM_ASSERT_EQ(fake_pages(), 1u << 1);
+    stm_bdev_close(bd);
+    /* It does need its own. */
+    K.anothers = 1u << 1;
+    STM_ASSERT_ERR(stm_bdev_open_thylacine("/dev/virtio-blk/9", NULL, &bd), STM_EBACKEND);
+    STM_ASSERT_EQ(fake_held(), 0u);
+    STM_ASSERT_EQ(K.strays, 0u);
+}
+
+STM_TEST(bdev_thylacine_a_path_names_a_slot_or_nothing) {
+    static const char *const none[] = {
+        "", "/dev/fake", "/dev/virtio-bl", "/dev/virtio-blk0", "/dev/virtio-blk/", "/dev/virtio-blk/x",
+        "/dev/virtio-blk/32", "/dev/virtio-blk/310", "/dev/virtio-blk/4294967305", "/dev/virtio-blk/09",
+        "/dev/virtio-blk/9 ", "/dev/virtio-blk/9/", "/dev/virtio-blk/-1", "/dev/virtio-blk/+9",
+    };
+    stm_bdev *bd = NULL;
+    for (size_t i = 0; i < sizeof none / sizeof none[0]; i++) {
+        fake_machine(9, 1u << 31 | 1u << 2);
+        STM_ASSERT_ERR(stm_bdev_open_thylacine(none[i], NULL, &bd), STM_EINVAL);
+        STM_ASSERT_EQ(K.takes, 0u);
+    }
+    /* A slot without a disk is no reason to take another one, above it or
+     * below. */
+    STM_ASSERT_ERR(stm_bdev_open_thylacine("/dev/virtio-blk/8", NULL, &bd), STM_ENODEV);
+    STM_ASSERT_EQ(K.claims, 1u);
+    STM_ASSERT_EQ(fake_held(), 0u);
+    /* A machine without any. */
+    K.slot = 32;
+    K.disks = 0;
+    STM_ASSERT_ERR(stm_bdev_open_thylacine("/dev/virtio-blk", NULL, &bd), STM_ENODEV);
+    STM_ASSERT_EQ(fake_held(), 0u);
+}
+
+STM_TEST(bdev_thylacine_an_open_that_fails_keeps_nothing) {
+    stm_bdev *bd = NULL;
+    fake_machine(31, 0);
+    stm_bdev_close(fake_opened("/dev/virtio-blk", NULL));
+    uint32_t takes = K.takes;
+    STM_ASSERT_EQ(takes, FAKE_ALL);
+    for (uint32_t n = 1; n <= takes; n++) {
+        fake_machine(31, 0);
+        K.fail_at = n;
+        STM_ASSERT_ERR(stm_bdev_open_thylacine("/dev/virtio-blk", NULL, &bd), STM_EBACKEND);
+        STM_ASSERT_EQ(K.takes, n);
+        STM_ASSERT_EQ(fake_held(), 0u);
+        STM_ASSERT_EQ(K.early, 0u);
+    }
+}
+
+STM_TEST(bdev_thylacine_a_device_that_does_not_reset_keeps_its_pages) {
+    stm_bdev *bd = fake_open();
+    K.deaf = true;
+    stm_bdev_close(bd);
+    STM_ASSERT_EQ(fake_held(), FAKE_ALL);
+    STM_ASSERT_EQ(K.early, 0u);
+}
+
+STM_TEST(bdev_thylacine_a_disk_that_takes_no_writes) {
+    stm_bdev *bd = NULL;
+    fake_machine(31, 0);
+    K.no_writes = true;
+    STM_ASSERT_ERR(stm_bdev_open_thylacine("/dev/virtio-blk", NULL, &bd), STM_EROFS);
+    STM_ASSERT_EQ(fake_held(), 0u);
+    STM_ASSERT_EQ(K.early, 0u);
+    stm_bdev_open_opts opts = stm_bdev_open_opts_default();
+    opts.read_only = true;
+    bd = fake_opened("/dev/virtio-blk", &opts);
+    STM_ASSERT_TRUE(stm_bdev_is_read_only(bd));
+    STM_ASSERT_OK(stm_bdev_read(bd, 0, g_buf, sizeof g_buf));
+    STM_ASSERT_ERR(stm_bdev_write(bd, 0, g_buf, sizeof g_buf), STM_EROFS);
+    stm_bdev_close(bd);
+    /* And one that takes them, for a reader. */
+    K.no_writes = false;
+    bd = fake_opened("/dev/virtio-blk", &opts);
+    STM_ASSERT_TRUE(stm_bdev_is_read_only(bd));
     stm_bdev_close(bd);
 }
 
