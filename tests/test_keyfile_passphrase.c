@@ -126,6 +126,23 @@ STM_TEST(kfp1_tampered_ciphertext_returns_ebadtag)
     unlink(TMP);
 }
 
+/* A cipher this build does not have is told apart from a wrong passphrase: 2 was
+ * XChaCha20-SIV with another MAC, and 4 is none yet. */
+STM_TEST(kfp1_a_cipher_nobody_has_is_no_wrong_passphrase)
+{
+    for (uint8_t mode = 2; mode <= 4; mode += 2) {
+        unlink(TMP);
+        STM_ASSERT_OK(stm_keyfile_generate_passphrase(TMP, "pw", 2));
+        int fd = open(TMP, O_RDWR);
+        STM_ASSERT(fd >= 0);
+        STM_ASSERT_EQ(pwrite(fd, &mode, 1, 20), 1);
+        close(fd);
+        stm_hybrid_keys k = {0};
+        STM_ASSERT_EQ(stm_keyfile_load_passphrase(TMP, "pw", 2, &k), STM_ENOTSUPPORTED);
+    }
+    unlink(TMP);
+}
+
 /* A link at a key's name would hand the key to whoever planted it. */
 STM_TEST(keyfile_generate_refuses_a_link_at_its_name)
 {

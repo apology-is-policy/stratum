@@ -113,7 +113,7 @@ slot while every record copy survives (they share each label).
 | 72 | 8 | `ub_roster_hash` | le64 truncation of BLAKE3 over `ub_roster[2048]`. |
 | 80 | 2 | `ub_device_count` | Roster size. |
 | 82 | 2 | `ub_device_id` | This device's slot in the roster. |
-| 84 | 1 | `ub_cipher` | v39: the `stm_aead_mode` all of the pool is sealed in, chosen when it is made (`01-crypto.md`). An open refuses 0 as damage and an unknown one as not supported. |
+| 84 | 1 | `ub_cipher` | v39: the `stm_aead_mode` all of the pool is sealed in, chosen when it is made (`01-crypto.md`). An open refuses 0 as damage and an unknown one as not supported, 2 among them (XChaCha20-SIV with another MAC). |
 | 96 | 64 | `ub_main_root` | v9+: bptr to the dataset-index tree (`STM_BPTR_KIND_DATASET`). |
 | 160 | 64 | `ub_alloc_root` | v7+: points at alloc-roots object (`STM_BPTR_KIND_ALLOC_ROOTS`). |
 | 224 | 64 | `ub_snap_root` | v9+: bptr to the snapshot-index tree (`STM_BPTR_KIND_SNAP`). |

@@ -436,7 +436,7 @@ static stm_status load_sealed(int fd, const char *passphrase, size_t pass_len,
     if (mode != STM_AEAD_AEGIS256 && mode != STM_AEAD_XCHACHA20_SIV) {
         stm_ct_memzero(buf, total);
         free(buf);
-        return STM_EBADVERSION;
+        return STM_ENOTSUPPORTED;
     }
     size_t key_len = stm_aead_key_len(mode);
     size_t tag_len = stm_aead_tag_len(mode);

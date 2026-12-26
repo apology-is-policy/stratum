@@ -435,10 +435,10 @@ over ciphertext in a filesystem with no plaintext metadata trees, rather than th
 | Purpose | Primitive | Parameters |
 |---|---|---|
 | Metadata nodes, data extents, CAS chunks | AEGIS-256 (libsodium 1.0.19 or later) | 32-byte key, 32-byte nonce, 32-byte tag |
-| The same, in a pool made for a machine without AES instructions | XChaCha20 with an HMAC-SHA256 synthetic IV, over libsodium | Two subkeys by HKDF-SHA256 of a 32-byte key, 32-byte nonce, 16-byte tag |
+| The same, in a pool made for a machine without AES instructions | XChaCha20 (libsodium) with a keyed BLAKE3 synthetic IV | Two subkeys by HKDF-SHA256 of a 32-byte key, 32-byte nonce, 16-byte tag |
 | Key wrap | X25519 + ML-KEM-768, HKDF-SHA256, XChaCha20-Poly1305 | 1,192-byte blob per 32-byte key |
 | Passphrase | Argon2id | t=2, 64 MiB, p=1, the only preset used |
-| Hashes | BLAKE3-256 | Vendored, unkeyed |
+| Hashes | BLAKE3-256 | Vendored; keyed only as the MAC above |
 
 **One cipher a pool.** `stratum-mkfs --cipher aegis256|xchacha20-siv|auto` chooses it for good; `auto`, the default, looks at the machine that
 makes the pool. The uberblock names it, a mount refuses a name it does not know, and `/ctl`'s `state` shows it. A dataset cannot have another. The

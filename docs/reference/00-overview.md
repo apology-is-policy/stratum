@@ -194,7 +194,7 @@ v34, the current one alone).
 | 38 -> 39 | The numbers in the keys of the datasets' trees (an inode's, a directory's, a hash probe, a file offset) are big-endian, as `25-metakey.md` has always said and the four encoders did not do: keys sort as their numbers do, so a file's records and neighbouring files lie side by side, and a lookup at an offset, a write or a page of a listing reads only what is there (`14-extent.md`, `17-dirent.md`). The uberblock names the pool's cipher (`ub_cipher`, one byte of the room at 84), AEGIS-256 or XChaCha20-SIV, chosen when the pool is made (`01-crypto.md`). No upgrade path (vote 68). |
 | 39 -> 40 | Votes 53 and 55: what only snapshots name has a tree of its own, one entry a block, node or cold reference with the generations it was born and died in, in place of three lists of at most 256 in each snapshot's record. A snapshot's record ends with its name and says how far a deleted one has given back; key 0 of the snapshots' tree is the new tree's root (`13-snapshot.md`). A HOT extent's value has its write's serial in bytes 2 to 7, zero until then, and the nonce has it too (`01-crypto.md`). No upgrade path (vote 68). |
 
-Current: `STM_UB_VERSION == 39`, `STM_UB_VERSION_MIN_COMPAT == 39` (see `include/stratum/super.h`).
+Current: `STM_UB_VERSION == 40`, `STM_UB_VERSION_MIN_COMPAT == 40` (see `include/stratum/super.h`).
 
 ### Merkle-rooted integrity
 

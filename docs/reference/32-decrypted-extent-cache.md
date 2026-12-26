@@ -305,8 +305,8 @@ host-CPU-bound, the *ratios* are the portable signal):
 |---|---|---|---|---|
 | **AEGIS-256** enc (production cipher, AES-accel) | 5073 | 8827 | 8835 | 8843 |
 | **AEGIS-256** dec | 6096 | 7751 | 7897 | 7824 |
-| **XChaCha20-SIV** enc (fallback, no-AES) | 199 | 209 | 210 | 203 |
-| **XChaCha20-SIV** dec | 193 | 208 | 209 | 203 |
+| **XChaCha20-SIV** enc (fallback, no-AES; measured with keyed BLAKE3) | 299 | 371 | 382 | 383 |
+| **XChaCha20-SIV** dec | 294 | 375 | 383 | 383 |
 | **BLAKE3-256** (Merkle / CAS hash, NEON) | 1808 | 1888 | 1898 | 1907 |
 | **xxHash3-64** (unencrypted-volume csum) | 38033 | 36766 | 38531 | 38427 |
 
@@ -355,9 +355,9 @@ cache eliminates `(N−1)/N` of the decrypt work.
   values are unchanged — validated by the full suite passing with NEON (existing
   pools stay valid). A remaining lever: x86 SIMD (SSE/AVX) is still off (no
   on-target need; would want the BLAKE3 runtime-dispatch wiring).
-- **The XChaCha20-SIV fallback is ~40× slower than AEGIS-256** (~200 MB/s). It
+- **The XChaCha20-SIV fallback is ~20× slower than AEGIS-256** (~380 MiB/s). It
   is the cipher of a pool made for hardware *without* AES acceleration, where
-  AEGIS-256 is about ten times slower than it (a Raspberry Pi 400: 7 against 77
+  AEGIS-256 is about 18 times slower than it (a Raspberry Pi 400: 7 against 130
   MiB/s for a node). The data path there is bound by the AEAD.
 - **The dcache is per-`stm_sync` (per-pool), 2048 entries / 128 MiB linked**
   (CF-5a sizing; the pre-CF-5a 16/64 MiB was slot-bound for a whole-build

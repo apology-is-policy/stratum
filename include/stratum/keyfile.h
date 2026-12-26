@@ -152,7 +152,8 @@ stm_status stm_keyfile_generate_passphrase_fd(int         fd,
  *
  * Returns STM_EBADTAG on wrong passphrase (AEAD tag verification
  * failed) or any tampered ciphertext, STM_EBADVERSION on magic
- * mismatch (file is plaintext-v1 or unrelated), STM_ERANGE on size
+ * mismatch (file is plaintext-v1 or unrelated), STM_ENOTSUPPORTED for one
+ * sealed with a cipher this build does not have, STM_ERANGE on size
  * mismatch, STM_EBACKEND on I/O failure. Caller is responsible for
  * wiping `passphrase` after this call returns.
  */

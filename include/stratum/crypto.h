@@ -35,11 +35,12 @@ extern "C" {
 /* ========================================================================= */
 
 /* AEAD mode discriminator: a pool's is in its uberblock (ub_cipher), a keyfile's
- * in its header. */
+ * in its header. A construction keeps its number, so a change to one takes a new
+ * number: 2 was XChaCha20-SIV with HMAC-SHA256 for its MAC, and is refused. */
 typedef enum {
     STM_AEAD_INVALID        = 0,
     STM_AEAD_AEGIS256       = 1,
-    STM_AEAD_XCHACHA20_SIV  = 2,
+    STM_AEAD_XCHACHA20_SIV  = 3,
 } stm_aead_mode;
 
 /*

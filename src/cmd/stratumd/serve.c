@@ -2031,7 +2031,7 @@ static void say_why_mount_failed(const stm_stratumd_opts *opts, stm_status rc)
                         "passphrase given for a key without one, or the reverse\n", opts->fs_path);
         return;
     }
-    if (rc != STM_EBADTAG) return;
+    if (rc != STM_EBADTAG && rc != STM_ENOTSUPPORTED) return;
     if (opts->keyfile_path && opts->keyfile_passphrase) {
         stm_hybrid_keys keys;
         memset(&keys, 0, sizeof keys);
@@ -2042,6 +2042,17 @@ static void say_why_mount_failed(const stm_stratumd_opts *opts, stm_status rc)
             fprintf(stderr, "stratumd: wrong passphrase for %s\n", opts->keyfile_path);
             return;
         }
+        if (ks == STM_ENOTSUPPORTED) {
+            fprintf(stderr, "stratumd: %s names a cipher this build does not have: another "
+                            "build of Stratum made it, or its header is damaged\n",
+                    opts->keyfile_path);
+            return;
+        }
+    }
+    if (rc == STM_ENOTSUPPORTED) {
+        fprintf(stderr, "stratumd: %s names a cipher or a redundancy this build does not have: "
+                        "another build of Stratum made it\n", opts->fs_path);
+        return;
     }
     fprintf(stderr, "stratumd: %s failed its integrity check: the key does not open it, "
                     "or it is damaged\n", opts->fs_path);

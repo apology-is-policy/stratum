@@ -29,7 +29,7 @@ keyfile names its own:
 | Mode | Key | Nonce | Tag | Source |
 |---|---|---|---|---|
 | `STM_AEAD_AEGIS256` | 32 B | 32 B | 32 B | libsodium `crypto_aead_aegis256` |
-| `STM_AEAD_XCHACHA20_SIV` | 64 B (2×32: K_MAC ‖ K_ENC) | 32 B | 16 B | In-tree HMAC-SHA256-SIV over libsodium primitives |
+| `STM_AEAD_XCHACHA20_SIV` | 64 B (2×32: K_MAC ‖ K_ENC) | 32 B | 16 B | In-tree SIV: keyed BLAKE3 and libsodium's XChaCha20 |
 
 ```c
 stm_aead_mode stm_aead_autodetect(void);     // AEGIS if AES-NI/ARMv8-crypto, else SIV
@@ -251,8 +251,10 @@ XChaCha20 on such CPUs.
 
 ### XChaCha20-SIV (custom construction)
 
-`src/crypto/aead_xchacha20_siv.c` (193 lines). Stratum-specific
-HMAC-SHA256-based SIV, NOT a published RFC.
+`src/crypto/aead_xchacha20_siv.c`. Stratum-specific
+SIV over keyed BLAKE3, NOT a published RFC. Its number is 3: 2 was the
+same with HMAC-SHA256, which made it 1.7 times slower on a CPU without
+AES, and a pool or a keyfile that names it is refused.
 
 The construction:
 
@@ -263,21 +265,20 @@ Encrypt(K, N32, AD, PT):
     mac_input = N32[0:32]                            // full 32-byte nonce
              || le64(|AD|) || AD
              || le64(|PT|) || PT
-    V   = HMAC-SHA256(K_MAC, mac_input)               // 32 B
-    TAG = V[0:16]                                     // 16 B on-disk
+    TAG = BLAKE3-keyed(K_MAC, mac_input)[0:16]        // 16 B on-disk
     xnonce24 = TAG || N32[24:32]                      // XChaCha20 nonce
     CT  = XChaCha20(K_ENC, xnonce24, PT)
     return TAG || CT
 
-Decrypt verifies by recomputing V' and constant-time-comparing
-V'[0:16] to TAG; on mismatch it wipes what it wrote of PT and
+Decrypt verifies by computing TAG again and comparing in constant
+time; on mismatch it wipes what it wrote of PT and
 returns STM_EBADTAG.
 ```
 
 Security properties (documented at `src/crypto/aead_xchacha20_siv.c:30`):
 
 - **Unique `(N32, AD, PT)`**: TAG is a cryptographic MAC under
-  HMAC-SHA256. XChaCha20 encrypts under a nonce of which 16 bytes are
+  keyed BLAKE3. XChaCha20 encrypts under a nonce of which 16 bytes are
   effectively a PRF's output: two calls share a stream only when their
   tags are the same by chance and `N32[24:32]` is too, about q²/2^129
   for q calls with one `N32[24:32]` (a pool's: one generation).
@@ -396,7 +397,7 @@ invariants to the C symbols that realize them.
 ## Status
 
 - [x] AEGIS-256 AEAD (libsodium). `src/crypto/aead_aegis256.c`.
-- [x] XChaCha20-SIV AEAD (custom SIV over libsodium).
+- [x] XChaCha20-SIV AEAD (custom SIV over BLAKE3 and libsodium).
       `src/crypto/aead_xchacha20_siv.c`.
 - [x] One seal for a pool's blocks in either mode. `src/crypto/seal.c`.
 - [x] HKDF-SHA256. `src/crypto/hkdf.c`.

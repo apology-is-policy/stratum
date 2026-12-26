@@ -445,7 +445,7 @@ STM_TEST(sync_a_pool_keeps_the_cipher_it_was_made_with) {
         static uint8_t before[4096], after[4096];
         memset(before, 0x77, sizeof before);        /* a create that begins clears it */
         STM_ASSERT_OK(stm_bdev_write(d, 0, before, sizeof before));
-        STM_ASSERT_ERR(stm_sync_create(pool, a, make_wk(), NULL, (stm_aead_mode)3, &s),
+        STM_ASSERT_ERR(stm_sync_create(pool, a, make_wk(), NULL, (stm_aead_mode)4, &s),
                        STM_EINVAL);
         STM_ASSERT_OK(stm_bdev_read(d, 0, after, sizeof after));
         STM_ASSERT_MEM_EQ(after, before, sizeof before);
@@ -461,7 +461,8 @@ STM_TEST(sync_a_pool_keeps_the_cipher_it_was_made_with) {
         STM_ASSERT_EQ(good.ub_cipher, (uint8_t)modes[m]);
         const uint64_t gen = stm_load_le64(good.ub_gen);
         const struct { uint8_t cipher; stm_status s; } as[] = {
-            { 0, STM_ECORRUPT }, { 3, STM_ENOTSUPPORTED }, { 255, STM_ENOTSUPPORTED },
+            { 0, STM_ECORRUPT }, { 2, STM_ENOTSUPPORTED }, { 4, STM_ENOTSUPPORTED },
+            { 255, STM_ENOTSUPPORTED },
             { (uint8_t)modes[1u - m], STM_EBADTAG }, { (uint8_t)modes[m], STM_OK },
         };
         for (size_t i = 0; i < sizeof as / sizeof as[0]; i++) {
