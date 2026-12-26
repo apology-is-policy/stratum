@@ -6,8 +6,8 @@
  * `stratum-mkfs vol.stm` and immediately point stratumd at it.
  *
  * Default behaviour:
- *   - 64 MiB device size, and a bootstrap pool of a sixteenth of it,
- *     no less than 8 MiB and no more than 256 MiB.
+ *   - 64 MiB device size, and the bootstrap pool that
+ *     default_bootstrap_for gives a device of that size.
  *   - Generates a fresh PQ-hybrid keyfile at <image>.key (override
  *     via --keyfile PATH).
  *   - Initialises dataset id=1 with a single root inode (mode 0755,
@@ -68,33 +68,21 @@
  * image has comfortable headroom for browsing. */
 #define DEFAULT_DEVICE_BYTES     (UINT64_C(64) * 1024 * 1024)   /* 64 MiB */
 #define MIN_DEVICE_BYTES         (UINT64_C(16) * 1024 * 1024)   /* lower bound — bootstrap won't fit smaller */
-/* SWISS-4n3 (user-reported 2026-05-08 ENOMEM/-12 + ENOSPC/-28 on a
- * 500 MB write to a 3 GB volume): the bootstrap pool holds the
- * allocator + extent + inode metadata btrees. A hardcoded 16 MiB
- * default exhausted on any non-trivial write because it didn't scale
- * with volume size. Auto-scale instead: floor of 8 MiB, ceiling of
- * 256 MiB, target = device/16. For 3 GiB, 192 MiB; for 64 GiB,
- * 256 MiB capped; for tiny test volumes (16-64 MiB), the 8 MiB floor.
- *
- * The `--bootstrap` flag still allows manual override for users
- * who want to tune for very-many-small-files workloads. */
+/* The bootstrap pool holds all metadata, and its size is fixed at format. A sixteenth of a small
+ * device, up to 256 MiB. From 8 GiB on a thirty-second, so that files of 32 KiB on average fill the
+ * data area and the metadata together: a small file takes about 1000 bytes of metadata (measured,
+ * 16425 files in 16 MiB). From 224 GiB on it is all that the pool's bitmap counts, and only larger
+ * files fill the data area. `--bootstrap` overrides it. */
 static uint64_t default_bootstrap_for(uint64_t device_bytes)
 {
-    /* SWISS-4n3 v2: bumped target ratio from /64 to /16 because /64
-     * caused STM_EOVERFLOW on a 1.5 GB write to a 3 GB volume (the
-     * extent btree's per-inode metadata grew past what 48 MiB could
-     * index). /16 with a 256 MiB ceiling tracks better:
-     *   - 32 MiB device     → 8 MiB  (floor)
-     *   - 1 GiB device      → 64 MiB
-     *   - 3 GiB device      → 192 MiB
-     *   - 16 GiB device     → 256 MiB (ceiling — usually enough)
-     * Forward-noted: server-side metadata-density work (larger
-     * default extents, btree fanout tuning) is the proper fix; this
-     * is just the closest knob the CLI controls. */
-    const uint64_t MIN_BOOT = UINT64_C(8)   * 1024 * 1024;   /*  8 MiB */
-    const uint64_t MAX_BOOT = UINT64_C(256) * 1024 * 1024;   /* 256 MiB */
+    const uint64_t MIN_BOOT   = UINT64_C(8)   * 1024 * 1024;
+    const uint64_t SMALL_BOOT = UINT64_C(256) * 1024 * 1024;
+    const uint64_t MAX_BOOT   = (uint64_t)STM_BOOTSTRAP_MAX_NODES
+                                * STM_BOOTSTRAP_NODE_BLOCKS * STM_UB_SIZE;
     uint64_t target = device_bytes / 16u;
     if (target < MIN_BOOT) target = MIN_BOOT;
+    if (target > SMALL_BOOT) target = SMALL_BOOT;
+    if (target < device_bytes / 32u) target = device_bytes / 32u;
     if (target > MAX_BOOT) target = MAX_BOOT;
     /* The pool is a whole number of uberblocks; a disk's size is not the
      * user's to round. */
@@ -227,9 +215,10 @@ static void usage(void)
 "                   wrap the keyfile (KFP1 format). The passphrase is\n"
 "                   required at every stratumd open after this. Mutually\n"
 "                   exclusive with the unencrypted-keyfile path.\n"
-"  --bootstrap SIZE Bootstrap pool size. Default: a sixteenth of --size, or\n"
-"                   of a disk's own size, no less than 8M and no more than\n"
-"                   256M, rounded down to 4K.\n"
+"  --bootstrap SIZE Bootstrap pool size: the room for all metadata, for good.\n"
+"                   Default: a sixteenth of --size, or of a disk's own size,\n"
+"                   no less than 8M; from 4G on 256M, from 8G on a\n"
+"                   thirty-second, no more than 7G. Rounded down to 4K.\n"
 "  --cipher NAME    What seals the volume, for good: aegis256 (very slow on a\n"
 "                   processor without AES instructions), xchacha20-siv, or\n"
 "                   auto, the default: the one for this machine.\n"
@@ -1099,7 +1088,7 @@ int stm_cmd_mkfs_main(int argc, char **argv)
         }
     }
 
-    /* SWISS-4n3: derive bootstrap-pool size from --size when the user
+    /* Derive bootstrap-pool size from --size when the user
      * didn't specify --bootstrap explicitly. The libfs heuristic
      * (max(64 MiB, dev/1024)) is too generous for tiny test volumes
      * (would refuse 16-MiB images); ours is default_bootstrap_for's.
