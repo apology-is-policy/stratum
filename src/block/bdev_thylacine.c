@@ -322,10 +322,8 @@ typedef struct {
 /* ------------------------------------------------------------------------- */
 /* Thylacine syscall wrappers - raw __NR_ via pouch's bits/syscall.h.in.      */
 /*                                                                            */
-/* Each returns the kernel's raw return convention: non-negative on success;  */
-/* a negative kernel errno-shaped value on failure. We treat any negative as  */
-/* failure (the kernel HW path returns -1 today; future kernels may carry     */
-/* errno detail).                                                             */
+/* Each answers what syscall() does: not negative on success; -1 on failure,  */
+/* with the kernel's reason in errno.                                         */
 /* ------------------------------------------------------------------------- */
 
 static inline int64_t t_mmio_create(uint64_t pa, uint64_t size, uint32_t rights)
@@ -483,12 +481,12 @@ static stm_status claim_disk(thyla_bdev *d, int want)
     uint32_t slot = want < 0 ? VIRTIO_MMIO_NUM_SLOTS - 1u : (uint32_t)want;
     uint32_t last = want < 0 ? 0u : slot;
     for (;; slot--) {
+        d->slot = slot;
         if (!d->mmio_va && !claim_page(d, slot / VIRTIO_MMIO_SLOTS_PER_PAGE))
             return STM_EBACKEND;
         uint64_t sv = THYLA_MMIO_USER_VA + (uint64_t)slot * VIRTIO_MMIO_SLOT_STRIDE;
         if (mmio_read32(sv + VREG_MAGIC_VALUE) == VIRTIO_MMIO_MAGIC &&
             mmio_read32(sv + VREG_DEVICE_ID)   == VIRTIO_DEVICE_ID_BLK) {
-            d->slot    = slot;
             d->slot_va = sv;
             d->intid   = VIRTIO_MMIO_GIC_INTID_BASE + slot;
             return STM_OK;
@@ -1294,6 +1292,21 @@ static const struct stm_bdev_ops g_thylacine_ops = {
     .close             = op_close,
 };
 
+/* Why the disk that `path` names is not served, for whoever reads the log:
+ * the caller has one status for most of these. `err` is the kernel's reason
+ * if it refused something. */
+static void say_not_served(const char *path, uint32_t slot, const char *why, int err)
+{
+    char buf[160], reason[24] = "";
+    if (err != 0) (void)snprintf(reason, sizeof reason, ", errno %d", err);
+    int n = snprintf(buf, sizeof buf, "BDEVDIAG: %.32s is not served: %s (slot %u%s)\n",
+                     path ? path : "/dev/virtio-blk", why, slot, reason);
+    if (n > 0) {
+        ssize_t w = write(2, buf, (size_t)n < sizeof buf ? (size_t)n : sizeof buf - 1u);
+        (void)w;
+    }
+}
+
 stm_status stm_bdev_open_thylacine(const char *path,
                                     const stm_bdev_open_opts *opts,
                                     stm_bdev **out)
@@ -1316,20 +1329,28 @@ stm_status stm_bdev_open_thylacine(const char *path,
     }
     d->lock_inited = true;
 
+    /* What a failure from here on is about. A call that succeeds leaves errno. */
+    const char *why = "its page was refused";
+    errno = 0;
+
     /* Phases 1 and 2: the slot, and its page of the MMIO bank. */
     stm_status s = claim_disk(d, want);
+    if (s == STM_ENODEV) why = "there is no disk";
     if (s != STM_OK) goto fail;
     s = STM_EBACKEND;
 
     /* Phase 3: version check (refuses legacy mode). */
+    why = "its transport is not version 2";
     if (mmio_read32(d->slot_va + VREG_VERSION) != VIRTIO_MMIO_VERSION_MODERN)
         goto fail;
 
     /* Phase 4: IRQ handle. */
+    why = "its interrupt was refused";
     d->irq_handle = t_irq_create(d->intid, T_RIGHT_SIGNAL);
     if (d->irq_handle < 0) goto fail;
 
     /* Phase 5: ring DMA (4 KiB). */
+    why = "it gets no memory";
     d->ring_handle = t_dma_create(VQ_RING_DMA_SIZE,
                                    T_RIGHT_READ | T_RIGHT_WRITE | T_RIGHT_MAP);
     if (d->ring_handle < 0) goto fail;
@@ -1360,6 +1381,7 @@ stm_status stm_bdev_open_thylacine(const char *path,
         *(volatile uint8_t *)(THYLA_DATA_USER_VA + o) = 0;
 
     /* Phase 7: VirtIO init (zeroes the ring, builds the descriptor chain). */
+    why = "it does not start";
     d->dma_known = true;
     bool no_writes;
     if (!init_device(d->slot_va, d->ring_pa, d->data_pa, &d->flush_supported,
@@ -1369,6 +1391,7 @@ stm_status stm_bdev_open_thylacine(const char *path,
     /* A disk that takes no writes is served read-only or not at all. */
     bool read_only = opts ? opts->read_only : false;
     if (no_writes && !read_only) {
+        why = "it takes no writes";
         s = STM_EROFS;
         goto fail;
     }
@@ -1383,7 +1406,7 @@ stm_status stm_bdev_open_thylacine(const char *path,
     d->base.ops       = &g_thylacine_ops;
     d->base.read_only = read_only;
     d->base.path      = strdup(path ? path : "/dev/virtio-blk");
-    if (!d->base.path) goto fail;
+    if (!d->base.path) { why = "no memory"; goto fail; }
 
     d->base.caps.backend            = STM_BDEV_BACKEND_THYLACINE;
     d->base.caps.size_bytes         = cap_sectors * SECTOR_SIZE;
@@ -1401,6 +1424,7 @@ stm_status stm_bdev_open_thylacine(const char *path,
     return STM_OK;
 
 fail:
+    say_not_served(path, d->slot, why, errno);
     release_all(d);
     pthread_mutex_destroy(&d->lock);
     free(d->base.path);

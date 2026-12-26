@@ -279,7 +279,11 @@ Four source files under `src/block/`:
   `/dev/virtio-blk` the disk in the highest slot; any other path is
   `STM_EINVAL`, a slot without a disk `STM_ENODEV`. It claims the one page
   of the slot (8 slots a page), and claims are exclusive: two processes
-  each serve a disk when the disks are in slots of different pages. A
+  each serve a disk when the disks are in slots of different pages. A page
+  that another process holds is `STM_EBACKEND`, and ends the search of
+  `/dev/virtio-blk` too, though a lower page may have a disk: whoever
+  starts two daemons names both slots. A line on fd 2 says why a disk is
+  not served, with the kernel's errno. A
   disk that takes no writes (`VIRTIO_BLK_F_RO`) opens read-only, or not at
   all (`STM_EROFS`). Close resets the device and gives everything back.
 

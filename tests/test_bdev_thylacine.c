@@ -24,8 +24,15 @@
  * status and the device's used counter. A wait with no edge to hand out
  * lets the scripted device act, then answers what it counted: 0 is a
  * timeout.
+ *
+ * The device knows of the driver's memory what it was told: a request is
+ * answered by the ring addresses that were written to its registers and by the
+ * chain in there, each address one that the kernel gave with a mapping, and
+ * only once DRIVER_OK was written. An edge goes to who waits on the interrupt
+ * of the device's own slot, with the right to.
  */
 
+#include <errno.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -84,6 +91,9 @@ static struct {
     uint32_t status;
     uint32_t isr;
     uint32_t feat_sel;
+    uint64_t desc, driver, device; /* the parts of the ring, as the device was told */
+    uint32_t num;               /* the queue's size, and whether it is ready */
+    bool     ready;
     uint32_t pending;           /* edges counted with no waiter */
     uint16_t used;              /* the device's used.idx */
     bool     inflight;
@@ -147,14 +157,59 @@ static void fake_irq(uint32_t bits, bool edge)
     if (old == 0 && edge) F.pending++;
 }
 
+/* The bus address of a DMA handle's memory. */
+static uint64_t fake_pa(uint32_t i) { return 0x40000000u + (uint64_t)i * 0x100000u; }
+
+/* The driver's memory as the device reaches it. */
+static uint8_t *fake_dma(uint64_t pa, uint64_t size)
+{
+    for (uint32_t i = 0; i < FAKE_HANDLES; i++)
+        if (K.h[i].kind == H_DMA && K.h[i].va && pa >= fake_pa(i) &&
+            pa + size <= fake_pa(i) + K.h[i].size)
+            return (uint8_t *)(uintptr_t)(K.h[i].va + (pa - fake_pa(i)));
+    return NULL;
+}
+
+/* The status byte of the request at `head`, by its chain: a header that the
+ * device reads, data in the request's direction or none, a byte that the
+ * device writes. NULL for any other. */
+static uint8_t *fake_status_of(uint16_t head)
+{
+    uint8_t *desc = fake_dma(F.desc, (uint64_t)F.num * 16u);
+    uint32_t type = 0;
+    for (uint32_t n = 0; desc && n < 3 && head < F.num; n++) {
+        struct { uint64_t addr; uint32_t len; uint16_t flags, next; } e;
+        memcpy(&e, desc + head * 16u, sizeof e);
+        uint8_t *at = fake_dma(e.addr, e.len);
+        bool more = e.flags & 1u, writes = e.flags & 2u;
+        if (!at) return NULL;
+        if (n == 0) {
+            if (writes || e.len != 16) return NULL;
+            memcpy(&type, at, sizeof type);
+        } else if (!more) {
+            return writes && e.len == 1 ? at : NULL;
+        } else if (e.len == 0 || writes != (type == 0)) {   /* VIRTIO_BLK_T_IN */
+            return NULL;
+        }
+        head = e.next;
+    }
+    return NULL;
+}
+
 static void fake_complete(bool edge)
 {
-    g_ring[0x310] = 0;                              /* VIRTIO_BLK_S_OK */
-    uint32_t e = 0x200u + 4u + (uint32_t)(F.used % 16u) * 8u;
-    memset(g_ring + e, 0, 8);                       /* id 0, len 0 */
+    uint8_t *avail = fake_dma(F.driver, 4u + F.num * 2u), *used = fake_dma(F.device, 4u + F.num * 8u);
+    uint16_t head = 0;
+    if (!avail || !used || F.num == 0) return;
+    memcpy(&head, avail + 4u + F.used % F.num * 2u, sizeof head);
+    uint8_t *status = fake_status_of(head);
+    if (!status) return;                            /* no request: it is never answered */
+    *status = 0;                                    /* VIRTIO_BLK_S_OK */
+    uint32_t element[2] = { head, 0 };
+    memcpy(used + 4u + F.used % F.num * 8u, element, sizeof element);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     F.used++;
-    memcpy(g_ring + 0x202, &F.used, sizeof F.used);
+    memcpy(used + 2u, &F.used, sizeof F.used);
     F.inflight = false;
     fake_irq(1u, edge);
 }
@@ -186,10 +241,18 @@ static void fake_reg_write(uint32_t off, uint32_t v)
 {
     switch (off) {
     case 0x014: F.feat_sel = v; break;
+    case 0x038: F.num = v; break;
+    case 0x044: F.ready = v == 1u; break;
+    case 0x080: F.desc   = (F.desc   & ~0xffffffffull) | v; break;
+    case 0x084: F.desc   = (F.desc   &  0xffffffffull) | (uint64_t)v << 32; break;
+    case 0x090: F.driver = (F.driver & ~0xffffffffull) | v; break;
+    case 0x094: F.driver = (F.driver &  0xffffffffull) | (uint64_t)v << 32; break;
+    case 0x0a0: F.device = (F.device & ~0xffffffffull) | v; break;
+    case 0x0a4: F.device = (F.device &  0xffffffffull) | (uint64_t)v << 32; break;
     case 0x050:
         F.notifies++;
         if (F.nreq < FAKE_MAX_REQS - 1u) F.nreq++;
-        F.inflight = true;
+        F.inflight = F.ready && (F.status & 4u) && v == 0;      /* DRIVER_OK */
         F.waits = 0;
         F.blocked = 0;
         F.wait_failed = false;
@@ -201,6 +264,9 @@ static void fake_reg_write(uint32_t off, uint32_t v)
             F.status = K.deaf ? 1u : 0u;
             F.isr = 0;
             F.used = 0;
+            F.desc = F.driver = F.device = 0;
+            F.num = 0;
+            F.ready = false;
         } else {
             F.status = v;
         }
@@ -313,13 +379,13 @@ static void fake_device_acts(void)
     }
 }
 
-/* A new handle, or -1 where the script says so or another has the page. */
+/* A new handle, `size` the rights of an interrupt's, or -1 where the script says so or another has the page. */
 static long fake_take(fake_kind kind, uint64_t arg, uint64_t size)
 {
     if (++K.takes == K.fail_at) return -1;
     if (kind == H_MMIO) {
         uint32_t page = 1u << ((arg - FAKE_BANK) / 0x1000u);
-        if ((K.anothers | fake_pages()) & page) return -1;
+        if ((K.anothers | fake_pages()) & page) { errno = EBUSY; return -1; }
         K.claims++;
     }
     for (uint32_t i = 0; i < FAKE_HANDLES; i++)
@@ -337,7 +403,7 @@ static long fake_map(long h, uint64_t va)
     if (++K.takes == K.fail_at) return -1;
     if (h < FAKE_HANDLE || h >= FAKE_HANDLE + FAKE_HANDLES || fake_mapped(va)) return -1;
     K.h[h - FAKE_HANDLE].va = va;
-    return K.h[h - FAKE_HANDLE].kind == H_DMA ? 0x40000000L + (h - FAKE_HANDLE) * 0x100000L : 0;
+    return K.h[h - FAKE_HANDLE].kind == H_DMA ? (long)fake_pa((uint32_t)(h - FAKE_HANDLE)) : 0;
 }
 
 /* The status register once the driver has given a DMA page back: 0, or the
@@ -353,8 +419,12 @@ static long fake_syscall(long nr, ...)
     va_start(ap, nr);
     uint64_t a = 0, b = 0;
     switch (nr) {
-    case __NR_irq_create: case __NR_dma_create:
-        a = nr == __NR_irq_create ? (uint64_t)va_arg(ap, long) : va_arg(ap, uint64_t);
+    case __NR_dma_create:
+        a = va_arg(ap, uint64_t);
+        break;
+    case __NR_irq_create: case __NR_irq_wait:
+        a = (uint64_t)va_arg(ap, long);
+        b = (uint64_t)va_arg(ap, long);
         break;
     case __NR_mmio_create: case __NR_munmap:
         a = va_arg(ap, uint64_t);
@@ -372,7 +442,7 @@ static long fake_syscall(long nr, ...)
     va_end(ap);
     switch (nr) {
     case __NR_mmio_create: return fake_take(H_MMIO, a, b);
-    case __NR_irq_create:  return fake_take(H_IRQ, a, 0);
+    case __NR_irq_create:  return fake_take(H_IRQ, a, b);
     case __NR_dma_create:  return fake_take(H_DMA, 0, a);
     case __NR_mmio_map:
     case __NR_dma_map:     return fake_map((long)a, b);
@@ -391,14 +461,18 @@ static long fake_syscall(long nr, ...)
             }
         return -1;
     case __NR_irq_wait: {
+        a -= FAKE_HANDLE;                           /* 1u << 5: RIGHT_SIGNAL */
+        if (a >= FAKE_HANDLES || K.h[a].kind != H_IRQ || !(K.h[a].size & 1u << 5)) return -1;
+        bool its_own = K.h[a].arg == 48u + K.slot;  /* QEMU's virt machine: SPI 16 is slot 0's */
         if (F.inflight && F.mode[F.nreq] == F_WAIT_FAILS && !F.wait_failed) {
             F.wait_failed = true;
             return -1;
         }
-        if (F.pending == 0) {
+        if (F.pending == 0 || !its_own) {
             if (++F.blocked > FAKE_WAITS_MAX) return -5;
             if (F.inflight) fake_device_acts();
         }
+        if (!its_own) return 0;
         long c = (long)F.pending;
         F.pending = 0;
         return c;
@@ -780,7 +854,11 @@ STM_TEST(bdev_thylacine_holds_the_page_of_its_disk_alone) {
         STM_ASSERT_EQ(K.claims, way[i].claims);
         STM_ASSERT_EQ(fake_held(), FAKE_ALL);
         STM_ASSERT_OK(stm_bdev_write(bd, 0, g_buf, sizeof g_buf));
-        STM_ASSERT_EQ(F.notifies, 1u);
+        STM_ASSERT_OK(stm_bdev_read(bd, 0, g_buf, sizeof g_buf));
+        STM_ASSERT_OK(stm_bdev_fsync(bd));
+        STM_ASSERT_EQ(F.notifies, 3u);
+        /* Each came with the interrupt of the disk's own slot. */
+        STM_ASSERT_EQ(((thyla_bdev *)bd)->late_completions, 0u);
         stm_bdev_close(bd);
         STM_ASSERT_EQ(fake_held(), 0u);
         STM_ASSERT_EQ(K.early, 0u);
@@ -792,7 +870,12 @@ STM_TEST(bdev_thylacine_a_page_that_another_has_ends_the_search) {
     stm_bdev *bd = NULL;
     fake_machine(9, 0);
     K.anothers = 1u << 3;
+    lines_begin();
     STM_ASSERT_ERR(stm_bdev_open_thylacine("/dev/virtio-blk", NULL, &bd), STM_EBACKEND);
+    const char *t = lines_end();
+    char want[96];
+    (void)snprintf(want, sizeof want, "/dev/virtio-blk is not served: its page was refused (slot 31, errno %d)\n", EBUSY);
+    STM_ASSERT_EQ(count_of(t, want), 1u);
     STM_ASSERT_EQ(fake_held(), 0u);
     /* The disk's own name does not need that page. */
     bd = fake_opened("/dev/virtio-blk/9", NULL);
@@ -819,7 +902,9 @@ STM_TEST(bdev_thylacine_a_path_names_a_slot_or_nothing) {
     }
     /* A slot without a disk is no reason to take another one, above it or
      * below. */
+    lines_begin();
     STM_ASSERT_ERR(stm_bdev_open_thylacine("/dev/virtio-blk/8", NULL, &bd), STM_ENODEV);
+    STM_ASSERT_EQ(count_of(lines_end(), "/dev/virtio-blk/8 is not served: there is no disk (slot 8)\n"), 1u);
     STM_ASSERT_EQ(K.claims, 1u);
     STM_ASSERT_EQ(fake_held(), 0u);
     /* A machine without any. */
@@ -857,7 +942,9 @@ STM_TEST(bdev_thylacine_a_disk_that_takes_no_writes) {
     stm_bdev *bd = NULL;
     fake_machine(31, 0);
     K.no_writes = true;
+    lines_begin();
     STM_ASSERT_ERR(stm_bdev_open_thylacine("/dev/virtio-blk", NULL, &bd), STM_EROFS);
+    STM_ASSERT_EQ(count_of(lines_end(), "is not served: it takes no writes (slot 31)\n"), 1u);
     STM_ASSERT_EQ(fake_held(), 0u);
     STM_ASSERT_EQ(K.early, 0u);
     stm_bdev_open_opts opts = stm_bdev_open_opts_default();
