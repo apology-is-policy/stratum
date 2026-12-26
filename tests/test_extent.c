@@ -66,7 +66,7 @@ static void roundtrip_mode(stm_aead_mode mode, const uint8_t *key)
     uint8_t ct[sizeof plaintext + STM_AEAD_TAG_LEN_MAX] = { 0 };
     size_t  ct_len = 0;
     STM_ASSERT_OK(stm_extent_encrypt(mode, key,
-                                       /*paddr=*/ 7u, /*gen=*/ 3u, &ad,
+                                       /*paddr=*/ 7u, /*gen=*/ 3u, 0u, &ad,
                                        plaintext, pt_len,
                                        ct, sizeof ct, &ct_len));
     STM_ASSERT_EQ(ct_len, pt_len + tag_len);
@@ -74,7 +74,7 @@ static void roundtrip_mode(stm_aead_mode mode, const uint8_t *key)
     uint8_t pt_back[sizeof plaintext] = { 0 };
     size_t  pt_back_len = 0;
     STM_ASSERT_OK(stm_extent_decrypt(mode, key,
-                                       /*paddr=*/ 7u, /*gen=*/ 3u, &ad,
+                                       /*paddr=*/ 7u, /*gen=*/ 3u, 0u, &ad,
                                        ct, ct_len,
                                        pt_back, sizeof pt_back, &pt_back_len));
     STM_ASSERT_EQ(pt_back_len, pt_len);
@@ -99,13 +99,13 @@ static void ad_tamper_rejects(stm_aead_mode mode, const uint8_t *key,
     const uint8_t plaintext[32] = { 0 };
     uint8_t ct[sizeof plaintext + STM_AEAD_TAG_LEN_MAX] = { 0 };
     size_t  ct_len = 0;
-    STM_ASSERT_OK(stm_extent_encrypt(mode, key, 1u, 1u, &ad,
+    STM_ASSERT_OK(stm_extent_encrypt(mode, key, 1u, 1u, 0u, &ad,
                                        plaintext, sizeof plaintext,
                                        ct, sizeof ct, &ct_len));
 
     uint8_t pt_back[sizeof plaintext] = { 0 };
     size_t  pt_back_len = 0;
-    stm_status s = stm_extent_decrypt(mode, key, 1u, 1u, &tamper_ad,
+    stm_status s = stm_extent_decrypt(mode, key, 1u, 1u, 0u, &tamper_ad,
                                         ct, ct_len,
                                         pt_back, sizeof pt_back, &pt_back_len);
     STM_ASSERT_ERR(s, STM_EBADTAG);
@@ -149,12 +149,12 @@ STM_TEST(extent_nonce_paddr_tamper_rejects) {
     uint8_t ct[sizeof plaintext + STM_AEAD_TAG_LEN_MAX] = { 0 };
     size_t  ct_len = 0;
     STM_ASSERT_OK(stm_extent_encrypt(STM_AEAD_AEGIS256, KEY_AEGIS,
-                                       /*paddr=*/ 100u, /*gen=*/ 1u, &ad,
+                                       /*paddr=*/ 100u, /*gen=*/ 1u, 0u, &ad,
                                        plaintext, sizeof plaintext,
                                        ct, sizeof ct, &ct_len));
     uint8_t pt_back[sizeof plaintext]; size_t pl = 0;
     stm_status s = stm_extent_decrypt(STM_AEAD_AEGIS256, KEY_AEGIS,
-                                        /*paddr=*/ 101u, /*gen=*/ 1u, &ad,
+                                        /*paddr=*/ 101u, /*gen=*/ 1u, 0u, &ad,
                                         ct, ct_len,
                                         pt_back, sizeof pt_back, &pl);
     STM_ASSERT_ERR(s, STM_EBADTAG);
@@ -167,12 +167,12 @@ STM_TEST(extent_nonce_gen_tamper_rejects) {
     uint8_t ct[sizeof plaintext + STM_AEAD_TAG_LEN_MAX] = { 0 };
     size_t  ct_len = 0;
     STM_ASSERT_OK(stm_extent_encrypt(STM_AEAD_AEGIS256, KEY_AEGIS,
-                                       /*paddr=*/ 5u, /*gen=*/ 10u, &ad,
+                                       /*paddr=*/ 5u, /*gen=*/ 10u, 0u, &ad,
                                        plaintext, sizeof plaintext,
                                        ct, sizeof ct, &ct_len));
     uint8_t pt_back[sizeof plaintext]; size_t pl = 0;
     stm_status s = stm_extent_decrypt(STM_AEAD_AEGIS256, KEY_AEGIS,
-                                        /*paddr=*/ 5u, /*gen=*/ 11u, &ad,
+                                        /*paddr=*/ 5u, /*gen=*/ 11u, 0u, &ad,
                                         ct, ct_len,
                                         pt_back, sizeof pt_back, &pl);
     STM_ASSERT_ERR(s, STM_EBADTAG);
@@ -186,13 +186,13 @@ STM_TEST(extent_tag_tamper_rejects) {
     uint8_t ct[sizeof plaintext + STM_AEAD_TAG_LEN_MAX] = { 0 };
     size_t  ct_len = 0;
     STM_ASSERT_OK(stm_extent_encrypt(STM_AEAD_AEGIS256, KEY_AEGIS,
-                                       1u, 1u, &ad,
+                                       1u, 1u, 0u, &ad,
                                        plaintext, sizeof plaintext,
                                        ct, sizeof ct, &ct_len));
     ct[ct_len - 1] ^= 0x01;
     uint8_t pt_back[sizeof plaintext]; size_t pl = 0;
     stm_status s = stm_extent_decrypt(STM_AEAD_AEGIS256, KEY_AEGIS,
-                                        1u, 1u, &ad,
+                                        1u, 1u, 0u, &ad,
                                         ct, ct_len,
                                         pt_back, sizeof pt_back, &pl);
     STM_ASSERT_ERR(s, STM_EBADTAG);

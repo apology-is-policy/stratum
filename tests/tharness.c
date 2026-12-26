@@ -1189,6 +1189,14 @@ static _Thread_local uint64_t g_prop_state = 0x9E3779B97F4A7C15ull;
 
 void stm_prop_seed(uint64_t seed) { g_prop_state = seed; }
 
+uint64_t stm_test_seed(void)
+{
+    const char *e = getenv("STM_TEST_SEED");
+    const uint64_t from = e ? strtoull(e, NULL, 10) : 0u;
+    if (from != 0u) stm_test_info("seeds from %llu", (unsigned long long)from);
+    return from != 0u ? from : 1u;
+}
+
 uint64_t stm_prop_rand(void)
 {
     uint64_t z = (g_prop_state += 0x9E3779B97F4A7C15ull);

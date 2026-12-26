@@ -138,6 +138,19 @@ uint64_t stm_fs_admit_least_for_test(stm_fs *fs, const stm_sync_store_growth *g,
                                      uint64_t nodes, uint64_t frag, bool growing,
                                      uint64_t *runs);
 
+/* The most entries of deleted snapshots a step may give back, in place of what is
+ * built in (0: that again); STM_FS_LISTS_NO_STEP: no step at all, so what they owe
+ * stays. */
+#define STM_FS_LISTS_NO_STEP UINT64_MAX
+void stm_fs_set_lists_step_for_test(stm_fs *fs, uint64_t most);
+
+/* The next `rounds` steps find room for `fits` entries at most, as in an epoch that
+ * holds much else. */
+void stm_fs_lists_step_fits_for_test(stm_fs *fs, uint64_t fits, uint32_t rounds);
+
+/* How many steps went on since the mount. */
+uint64_t stm_fs_lists_steps_for_test(stm_fs *fs);
+
 /* The deletes' reserve were the stores of these sizes, in nodes. */
 uint64_t stm_fs_deletes_reserve_over_for_test(stm_fs *fs,
                                               const stm_sync_stores *stores);
@@ -425,6 +438,17 @@ void stm_fs_set_pressed_hook_for_test(stm_fs *fs, stm_fs_pressed_hook fn,
                                       void *arg);
 void stm_fs_set_refused_hook_for_test(stm_fs *fs, stm_fs_pressed_hook fn,
                                       void *arg);
+/* Call `fn` each time a commit has taken hold and does not count yet: what it swept
+ * is free, and the epoch is still the one before. fs->global is held, and
+ * fs->txn exclusive or fs->global so; `fn` may not call the fs. */
+void stm_fs_set_uncounted_hook_for_test(stm_fs *fs, stm_fs_pressed_hook fn,
+                                        void *arg);
+/* Call `fn` each time an op out of room has found nothing that a commit of its own
+ * would free, and is about to ask whether another op committed. Not where it could
+ * not write out what is buffered: it tries again then. Locks as for the refused
+ * hook. */
+void stm_fs_set_none_due_hook_for_test(stm_fs *fs, stm_fs_pressed_hook fn,
+                                       void *arg);
 /* Call `fn` each time a read of a file with buffered bytes has read the extents
  * and is about to lay those bytes over them, fs->global and the inode's pin held
  * shared; and drain the dirty buffer from there, as another op's commit does. */
@@ -519,6 +543,10 @@ void stm_fs_fail_drains_after_for_test(stm_fs *fs, stm_status fail,
 /* Refuse the next `n` admissions that may wait for a commit, as a full
  * epoch would: each runs the commit and asks again. Not thread-safe. */
 void stm_fs_refuse_admissions_for_test(stm_fs *fs, uint32_t n);
+
+/* As that, of the next `n` drains that need more than their run has admitted, one place's
+ * each (a drain that failed in part, or that brought a record back). */
+void stm_fs_refuse_drain_claims_for_test(stm_fs *fs, uint32_t n);
 
 /* Refuse the next `n` of them outright, without the commit, as a pool with
  * no room for the op even after one. */

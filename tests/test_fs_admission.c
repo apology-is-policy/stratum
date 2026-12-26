@@ -1118,11 +1118,11 @@ STM_TEST(fs_each_op_that_grows_the_metadata_floors_its_commit) {
     STM_ASSERT_OK(stm_fs_commit(fs));
     STM_ASSERT_EQ(stm_fs_floored_commits_for_test(fs), n + 2u);
     n += 2u;
-    /* Its lists move to the older one, whose record grows. */
+    /* Its delete marks a record and takes entries away: no floor, whichever
+     * snapshots there are before it. */
     STM_ASSERT_OK(stm_fs_delete_snapshot(fs, s0, NULL));
     STM_ASSERT_OK(stm_fs_commit(fs));
-    STM_ASSERT_EQ(stm_fs_floored_commits_for_test(fs), n + 1u);
-    n++;
+    STM_ASSERT_EQ(stm_fs_floored_commits_for_test(fs), n);
 
     STM_ASSERT_OK(stm_fs_create_file(fs, ds, root, (const uint8_t *)"x", 1,
                                      0100644u, 0, 0, &f));
@@ -1468,6 +1468,7 @@ STM_TEST(fs_admission_wants_the_trees_the_stores_and_the_reserve_after) {
     for (size_t i = 0; i < sizeof frag / sizeof frag[0]; i++) {
         stm_sync_store_growth all = made;
         all.data_pieces = frag[i] < runs ? frag[i] : runs;
+        all.tree_drops  = 3u * NODES;   /* a node written takes the place of three */
         stm_sync_store_price p;
         stm_sync_meta_price(&z, &all, &p);
         STM_ASSERT_TRUE(i != 1u || p.writes > wrote);
@@ -1494,8 +1495,9 @@ STM_TEST(fs_admission_wants_the_trees_the_stores_and_the_reserve_after) {
 STM_TEST(fs_a_store_grows_by_what_is_made_and_not_by_what_goes) {
     const stm_sync_store_growth none = {0};
     const stm_sync_store_growth goes = {
-        .data_drops = 1000000u, .dataset_edits = 1000000u,
+        .data_frees = 1000000u, .dataset_edits = 1000000u,
         .snapshot_edits = 1000000u, .key_edits = 1000000u,
+        .list_takes = 1000000u, .list_leaves = 1000000u,
     };
     uint64_t dir = 0, id = 0;
     stm_fs *fs = reuse_fs("drops_claim", &dir);
@@ -1519,6 +1521,7 @@ STM_TEST(fs_a_store_grows_by_what_is_made_and_not_by_what_goes) {
     for (size_t i = 0; i < sizeof store / sizeof store[0]; i++)
         have += store[i]->debt.leaves + store[i]->debt.internal +
                 store[i]->records * store[i]->rec_spill + 1u;
+    have += z.lists.leaves + z.lists.internal + 1u;
     stm_test_info("%llu nodes for the commit alone, %llu for every record gone, "
                   "of %llu there are; the log's: %llu",
                   (unsigned long long)p0.writes, (unsigned long long)p.writes,
@@ -1544,20 +1547,67 @@ STM_TEST(fs_a_store_grows_by_what_is_made_and_not_by_what_goes) {
         STM_ASSERT_TRUE(w > p0.writes);
         STM_ASSERT_TRUE(k == 2u || more > p0.grows);    /* a tree is no record */
     }
-    /* The dataset trees finalize after the stores were written, and what each one
-     * replaced goes on its newest snapshot's record: the next commit owes it, as
-     * often as there are trees, and no more often than there are snapshots. */
-    STM_ASSERT_EQ(z.snapshots.records, 1u);
-    for (uint64_t trees = 0; trees < 6u; trees++)
-        for (uint64_t made = 0; made < 3u; made++) {
-            const stm_sync_store_growth g = { .trees = trees, .snapshots = made };
+    /* What goes from a dataset's tree or its data has an entry of the lists as long
+     * as there is a snapshot, or one comes with the claim: the more go, the more
+     * nodes. With none it only goes. */
+    STM_ASSERT_EQ(z.views, 1u);
+    stm_sync_stores bare = z;
+    bare.views = 0;
+    for (unsigned k = 0; k < 2u; k++) {
+        uint64_t w = 0, more = 0;
+        for (uint64_t n = 1; n <= 1000000u; n *= 10u) {
+            stm_sync_store_growth g = { .trees = 1u };
+            *(k ? &g.tree_drops : &g.data_drops) = n;
             stm_sync_meta_price(&z, &g, &q);
-            STM_ASSERT_EQ(q.after.snapshots.due,
-                          trees < 1u + made ? trees : 1u + made);
+            STM_ASSERT_TRUE(q.writes >= w && q.grows >= more);
+            STM_ASSERT_TRUE(n < 1000u || q.grows > more);
+            w = q.writes;
+            more = q.grows;
+            stm_sync_meta_price(&bare, &g, &p);
+            STM_ASSERT_EQ(p.after.lists.leaves, z.lists.leaves);
+            g.snapshots = 1u;
+            stm_sync_meta_price(&bare, &g, &p);
+            STM_ASSERT_EQ(p.after.lists.leaves, q.after.lists.leaves);
         }
+    }
+    /* Over a tree of three levels: each dataset's nodes come to three places of it,
+     * a leaf and what is above it, and so do its blocks and its chunks; a take reaches
+     * as many leaves as it says; and a block is an entry for each copy there may be. */
+    stm_sync_stores far = z;
+    far.views = 1u;
+    far.lists = (stm_btree_engine_debt){ .internal = 21u, .leaves = 2000u,
+                                         .max_key = 57u, .height = 3u };
+    uint64_t w[5];
+    const stm_sync_store_growth reach[5] = {
+        { .trees = 1u, .tree_drops = 60u }, { .trees = 2u, .tree_drops = 60u },
+        { .list_takes = 64u, .list_leaves = 1u }, { .list_takes = 64u, .list_leaves = 9u },
+        { .list_takes = 64u, .list_leaves = 1000u },
+    };
+    for (size_t i = 0; i < 5u; i++) {
+        stm_sync_meta_price(&far, &reach[i], &q);
+        w[i] = q.writes;
+    }
+    stm_test_info("nodes of one more tree %llu, of eight more leaves %llu, of 64 %llu",
+                  (unsigned long long)(w[1] - w[0]), (unsigned long long)(w[3] - w[2]),
+                  (unsigned long long)(w[4] - w[2]));
+    STM_ASSERT_TRUE(w[1] >= w[0] + 2u * 3u);
+    STM_ASSERT_TRUE(w[3] >= w[2] + 2u * 8u);
+    STM_ASSERT_TRUE(w[4] >= w[2] + 2u * 20u && w[4] <= w[2] + 2u * 63u);
+    STM_ASSERT_EQ(z.copies, 1u);
+    for (uint64_t copies = 1; copies <= 4u; copies++) {
+        const stm_sync_store_growth once = { .data_drops = 10000u * copies, .trees = 1u },
+                                    each = { .data_drops = 10000u, .trees = 1u };
+        far.copies = 1u;
+        stm_sync_meta_price(&far, &once, &p);
+        far.copies = copies;
+        stm_sync_meta_price(&far, &each, &q);
+        STM_ASSERT_EQ(q.after.lists.leaves, p.after.lists.leaves);
+        STM_ASSERT_TRUE(q.after.lists.leaves > far.lists.leaves);
+    }
     /* A chunk without a reference leaves with the next commit, whoever asks for it:
-     * it costs the index and the allocator what the drop of its record would. */
-    stm_sync_stores u = z, v = z;
+     * it costs the index and the allocator what the drop of its record would where
+     * no snapshot is, which would want an entry. */
+    stm_sync_stores u = bare, v = bare;
     u.cas.records = v.cas.records = u.alloc.records = v.alloc.records = 100000u;
     u.cas.debt.leaves = v.cas.debt.leaves = 700u;
     u.alloc.debt.leaves = v.alloc.debt.leaves = 900u;
@@ -1573,6 +1623,13 @@ STM_TEST(fs_a_store_grows_by_what_is_made_and_not_by_what_goes) {
     stm_sync_meta_price(&u, NULL, &q);
     STM_ASSERT_TRUE(p.writes >= p0.writes + 2u * 50u);
     STM_ASSERT_EQ(q.writes, p.writes);
+    /* The reserve has a step of what a deleted snapshot owes while there is one; the
+     * other record of their tree, its entries' root, is none. */
+    STM_ASSERT_TRUE(v.snapshots.records != 0u && v.views == 0u);
+    u = v;
+    u.views = 1u;
+    STM_ASSERT_TRUE(stm_fs_deletes_reserve_over_for_test(fs, &u) >
+                    stm_fs_deletes_reserve_over_for_test(fs, &v));
 
     /* The repair log is written once more whole, with the nodes it has yet to get. */
     u = v = z;
@@ -1919,8 +1976,10 @@ static void ar_never_leg(const char *name, unsigned fail_at)
     stm_fs_set_refused_hook_for_test(fs, NULL, NULL);
     STM_ASSERT_EQ(stm_fs_txn_depth_for_test(), 0u);
     STM_ASSERT_OK(a.wrote);
-    STM_ASSERT_EQ(a.locks, 2u);
-    STM_ASSERT_EQ(a.presses, fail_at ? 1u : 2u);
+    /* What the other writer has buffered is written out once the migrate is
+     * refused, which is worth another try of it. */
+    STM_ASSERT_EQ(a.locks, fail_at ? 4u : 2u);
+    STM_ASSERT_EQ(a.presses, fail_at ? 3u : 2u);
     STM_ASSERT_OK(ar_create(fs, dir, "after"));
     STM_ASSERT_OK(stm_fs_migrate_to_cold(fs, 1, f));
     reuse_fs_done(fs);

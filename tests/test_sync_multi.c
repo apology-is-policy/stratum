@@ -23,6 +23,7 @@
 
 #include "tharness.h"
 #include "test_cx.h"
+#include "../src/snapshot/dead_tree.h"
 
 #include <stratum/alloc.h>
 #include <stratum/block.h>
@@ -37,6 +38,8 @@
 #include <stratum/keyfile.h>
 #include <stratum/pool.h>
 #include <stratum/scrub.h>
+#include <stratum/snapshot.h>
+#include <stratum/snapshot_testing.h>
 #include <stratum/super.h>
 #include <stratum/sync.h>
 #include <stratum/sync_testing.h>
@@ -1353,6 +1356,35 @@ STM_TEST(sync_multi_mirror_write_read_roundtrip) {
     STM_ASSERT_EQ(memcmp(readback, payload, sizeof payload), 0);
 
     teardown_mirror_pool(bds, as, pool, s);
+}
+
+/* A mirrored record that only a snapshot names has an entry for each copy, and the price
+ * of a drop counts as many as there can be: one a device. */
+STM_TEST(sync_multi_a_drop_lists_an_entry_a_copy) {
+    static uint8_t b[4096];
+    for (uint8_t mn = 2; mn <= NDEV; mn++) {
+        stm_bdev  *bds[NDEV];
+        stm_alloc *as[NDEV];
+        stm_pool  *pool = NULL;
+        stm_sync  *s    = NULL;
+        setup_mirror_pool(mn, "mirror_drops", bds, as, &pool, &s);
+        stm_snapshot_index *idx = stm_sync_snapshot_index(s);
+        uint64_t snap = 0;
+        size_t n = 0;
+        memset(b, mn, sizeof b);
+        STM_ASSERT_OK(stm_sync_write_extent(s, 1u, 7u, 0u, b, sizeof b));
+        STM_ASSERT_OK(stm_sync_commit(s));
+        STM_ASSERT_OK(stm_snapshot_create(idx, 1u, "s", 0, 0, NULL,
+                                          stm_sync_current_gen(s), &snap));
+        STM_ASSERT_OK(stm_sync_write_extent(s, 1u, 7u, 0u, b, sizeof b));
+        STM_ASSERT_OK(stm_snapshot_dead_list_count(idx, snap, &n));
+        STM_ASSERT_EQ(n, (size_t)mn);
+        stm_sync_stores z;
+        STM_ASSERT_OK(stm_sync_meta_stores(s, &z));
+        STM_ASSERT_EQ(z.copies, (uint64_t)NDEV);
+        STM_ASSERT_OK(stm_sync_commit(s));
+        teardown_mirror_pool(bds, as, pool, s);
+    }
 }
 
 /* Mirror(3): exercise all three devices. */
@@ -3557,6 +3589,138 @@ STM_TEST(sync_multi_a_mirror_piece_fits_the_other_device) {
     STM_ASSERT_EQ(got, sizeof back);
     STM_ASSERT_EQ(memcmp(back, buf, sizeof buf), 0);
     teardown_mirror_pool(bds, as, pool, s);
+}
+
+/* A mirror's second device asks for one run as long as the first one's. Its mark at
+ * the end of its free space, a drain finds that in front of it, as the first device
+ * would: refused, every run of the pool longer than a block would wait for a mount. */
+STM_TEST(sync_multi_a_mirrors_drain_starts_at_the_front_again) {
+    enum { RUN = 65536 / 4096 + 1 };
+    static uint8_t buf[65536], back[65536];
+    stm_bdev *bds[NDEV] = {0};
+    stm_alloc *as[NDEV] = {0};
+    stm_pool *pool = NULL; stm_sync *s = NULL;
+    setup_mirror_pool(2, "mirror_mark", bds, as, &pool, &s);
+    uint64_t gap = 0, p = 0;
+    STM_ASSERT_OK(stm_alloc_reserve(as[1], 2u * (uint64_t)RUN, 0, &gap));
+    for (uint64_t n = 4096u; n > 1u; n /= 2u)
+        while (stm_alloc_reserve(as[1], n, 0, &p) == STM_OK) { }
+    STM_ASSERT_OK(stm_alloc_free(as[1], gap, 1));
+    STM_ASSERT_OK(stm_sync_commit(s));
+    STM_ASSERT_OK(stm_sync_commit(s));
+    STM_ASSERT_EQ(stm_alloc_data_free_blocks(as[1]), 2u * (uint64_t)RUN);
+    memset(buf, 0x4d, sizeof buf);
+    const uint64_t lo = stm_paddr_offset(gap);
+    for (unsigned i = 0; i < 3u; i++) {
+        stm_bdev_inject_write_range(bds[1], lo * 4096u,
+                                    i < 2u ? (lo + 2u * (uint64_t)RUN) * 4096u : 0);
+        stm_sync_drain_begin(s);
+        const stm_status ws = stm_sync_write_extent(s, 1, 9u, 0, buf, sizeof buf);
+        stm_sync_drain_end(s);
+        STM_ASSERT_EQ(ws, i < 2u ? STM_EIO : STM_OK);
+        STM_ASSERT_EQ(stm_sync_drain_spent(s), 0u);
+        STM_ASSERT_EQ(stm_sync_drain_pass(s), i == 0u ? STM_ENOSPC : i == 1u ? STM_OK : STM_ENOENT);
+        if (i == 0u) stm_sync_drain_cut(s);
+    }
+    size_t got = 0;
+    STM_ASSERT_OK(stm_sync_read_extent(s, 1, 9u, 0, back, sizeof back, &got));
+    STM_ASSERT_EQ(got, sizeof back);
+    STM_ASSERT_EQ(memcmp(back, buf, sizeof buf), 0);
+    teardown_mirror_pool(bds, as, pool, s);
+}
+
+typedef struct { stm_bdev *d; unsigned nth; } mm_breaks;
+
+/* From the nth write on the device takes none. */
+static void mm_break(void *ctx, bool is_write, uint64_t offset, size_t len)
+{
+    mm_breaks *w = ctx;
+    (void)offset;
+    (void)len;
+    if (is_write && w->nth != 0u && --w->nth == 0u)
+        stm_bdev_inject_write_range(w->d, 0, UINT64_MAX);
+}
+
+/* The pieces of a run that a device refused are free again, those that landed too. */
+STM_TEST(sync_multi_a_drain_gives_back_every_piece_of_a_run_refused) {
+    enum { GAP = 6 };
+    static uint8_t buf[65536];
+    stm_bdev *bds[NDEV] = {0};
+    stm_alloc *as[NDEV] = {0};
+    stm_pool *pool = NULL; stm_sync *s = NULL;
+    setup_mirror_pool(2, "mirror_pieces", bds, as, &pool, &s);
+    for (unsigned d = 0; d < 2u; d++) {
+        uint64_t at[2] = { 0 };
+        for (unsigned i = 0; stm_alloc_reserve(as[d], GAP, 0, &at[i & 1u]) == STM_OK; i++)
+            if ((i & 1u) != 0u) STM_ASSERT_OK(stm_alloc_free(as[d], at[1], 1));
+    }
+    STM_ASSERT_OK(stm_sync_commit(s));
+    STM_ASSERT_OK(stm_sync_commit(s));
+    const uint64_t free0 = stm_alloc_data_free_blocks(as[0]),
+                   free1 = stm_alloc_data_free_blocks(as[1]);
+    for (unsigned nth = 1; nth < 4u; nth++) {
+        mm_breaks w = { bds[1], nth };
+        const stm_bdev_io_observer ob = { mm_break, &w };
+        stm_bdev_set_io_observer_for_test(bds[1], &ob);
+        stm_sync_drain_begin(s);
+        STM_ASSERT_ERR(stm_sync_write_extent(s, 1, 9u, 0, buf, sizeof buf), STM_EIO);
+        stm_sync_drain_end(s);
+        stm_bdev_set_io_observer_for_test(bds[1], NULL);
+        stm_bdev_inject_write_range(bds[1], 0, 0);
+        STM_ASSERT_EQ(stm_sync_drain_spent(s), 0u);
+        STM_ASSERT_EQ(stm_sync_pending_free_blocks(s), 0u);
+        STM_ASSERT_EQ(stm_alloc_data_free_blocks(as[0]), free0);
+        STM_ASSERT_EQ(stm_alloc_data_free_blocks(as[1]), free1);
+    }
+    teardown_mirror_pool(bds, as, pool, s);
+}
+
+typedef struct { stm_alloc *a; unsigned at; } mm_fence;
+
+/* Takes the first free blocks, which lie behind all that is reserved. */
+static void mm_fence_in(void *ctx, bool is_write, uint64_t offset, size_t len)
+{
+    mm_fence *w = ctx;
+    uint64_t got = 0;
+    (void)offset;
+    (void)len;
+    if (is_write && w->at++ == 0u) STM_ASSERT_OK(stm_alloc_reserve(w->a, 2u, 0, &got));
+}
+
+/* What peers have fenced in meanwhile waits for a commit, and each piece leaves an entry,
+ * whatever number of its replicas waits: one of the two, both, or in pieces as long as the
+ * other device's gaps, which are free again whole. */
+STM_TEST(sync_multi_a_drain_counts_the_pieces_that_peers_fenced_in) {
+    enum { ONE, BOTH, PIECES, HOW, GAP = 6, RUN = 65536 / 4096 + 1 };
+    static uint8_t buf[65536];
+    for (int how = 0; how < HOW; how++) {
+        stm_bdev *bds[NDEV] = {0};
+        stm_alloc *as[NDEV] = {0};
+        stm_pool *pool = NULL; stm_sync *s = NULL;
+        setup_mirror_pool(2, "mirror_fenced", bds, as, &pool, &s);
+        uint64_t at[2] = { 0 };
+        for (unsigned i = 0; how == PIECES &&
+                             stm_alloc_reserve(as[1], GAP, 0, &at[i & 1u]) == STM_OK; i++)
+            if ((i & 1u) != 0u) STM_ASSERT_OK(stm_alloc_free(as[1], at[1], 1));
+        for (unsigned i = 0; i < 3u; i++) STM_ASSERT_OK(stm_sync_commit(s));
+        STM_ASSERT_EQ(stm_sync_pending_free_blocks(s), 0u);
+        mm_fence w[2] = { { .a = as[0] }, { .a = as[1], .at = how != BOTH } };
+        const stm_bdev_io_observer ob[2] = { { mm_fence_in, &w[0] }, { mm_fence_in, &w[1] } };
+        for (unsigned d = 0; d < 2u; d++) stm_bdev_set_io_observer_for_test(bds[d], &ob[d]);
+        stm_bdev_inject_write_range(bds[1], 0, UINT64_MAX);
+        stm_sync_drain_begin(s);
+        STM_ASSERT_ERR(stm_sync_write_extent(s, 1, 9u, 65536u, buf, sizeof buf), STM_EIO);
+        stm_sync_drain_end(s);
+        stm_bdev_inject_write_range(bds[1], 0, 0);
+        for (unsigned d = 0; d < 2u; d++) stm_bdev_set_io_observer_for_test(bds[d], NULL);
+        /* A gap holds five blocks of data: three gaps and a piece of one. */
+        STM_ASSERT_EQ(stm_sync_drain_spent(s), how == PIECES ? 4u : 1u);
+        STM_ASSERT_EQ(stm_sync_pending_free_blocks(s),
+                      how == PIECES ? 3u * (uint64_t)GAP + 2u
+                                    : (how == BOTH ? 2u : 1u) * (uint64_t)RUN);
+        STM_ASSERT_OK(stm_sync_commit(s));
+        teardown_mirror_pool(bds, as, pool, s);
+    }
 }
 
 /* A send's hold (stm_sync_send_hold_*): a record is held if one of its
@@ -6713,6 +6877,111 @@ STM_TEST(sync_multi_removal_waits_for_a_failed_commits_retry) {
     rw_replace_leg("rwrp");
     rw_fresh_leg("rwfr", true);
     rw_fresh_leg("rwfrc", false);
+}
+
+typedef struct { uint64_t v[16]; size_t n; } lists_nodes;
+
+static int lists_node_cb(uint64_t paddr, void *ctx)
+{
+    lists_nodes *l = ctx;
+    STM_ASSERT_TRUE(l->n < 16u && stm_paddr_device(paddr) == 0u);
+    l->v[l->n++] = stm_paddr_offset(paddr) * 4096u;
+    return 0;
+}
+
+/* The commit after leaves of the lists were found damaged, taken by device 0 or by the
+ * others alone, and the one after that. With a change of the roster in it device 0 takes
+ * it or nobody does: it writes a node there. */
+static void lists_proof_leg(bool change, bool refuses)
+{
+    q4_paths("lists_proof");
+    stm_bdev *b[Q4] = {0};
+    q4_open(b);
+    stm_pool *p = q4_pool(b);
+    stm_alloc *a = NULL;
+    uint64_t du[2] = { 1, DEV_UUID_HI };
+    STM_ASSERT_OK(stm_alloc_create(b[0], POOL_UUID, du, TEST_BOOTSTRAP_BYTES, &a));
+    stm_sync *s = NULL;
+    STM_ASSERT_OK(stm_sync_create(p, a, make_wk(), NULL, 0, &s));
+    STM_ASSERT_OK(stm_sync_commit(s));
+    stm_snapshot_index *idx = stm_sync_snapshot_index(s);
+    uint64_t snap = 0, since = 9u, entries = 0;
+    bool go = false;
+    const uint64_t at = stm_sync_current_gen(s);
+    STM_ASSERT_OK(stm_snapshot_create(idx, 1u, "s", 0, 0, NULL, at, &snap));
+    for (uint64_t k = 0; k < 1000u; k++)
+        STM_ASSERT_OK(stm_snapshot_index_overwrite_block(idx, 1u, 5000u + k, at - 1u, at,
+                                                         &go));
+    STM_ASSERT_OK(stm_sync_commit(s));
+    drop_sync(&s);
+    drop_alloc(&a);
+    drop_pool(&p);
+
+    p = q4_pool(b);
+    STM_ASSERT_OK(stm_alloc_open_blank(b[0], &a));
+    STM_ASSERT_OK(stm_sync_open(p, a, make_wk(), NULL, NULL, &s));
+    STM_ASSERT_OK(stm_sync_commit(s));          /* a session's first always writes */
+    idx = stm_sync_snapshot_index(s);
+    stm_dead_tree *t = stm_snapshot_dead_tree_for_test(idx);
+    lists_nodes l = { .n = 0 };                 /* the root, and its leaves */
+    STM_ASSERT_OK(stm_dead_tree_walk_nodes(t, lists_node_cb, &l));
+    STM_ASSERT_TRUE(l.n >= 3u);
+    for (size_t i = 1; i < l.n; i++)
+        stm_bdev_inject_read_range(b[0], l.v[i], l.v[i] + 1u, -1, STM_EIO);
+    (void)stm_snapshot_rollback_measure(idx, snap, &entries);
+    STM_ASSERT_EQ(stm_btree_engine_left_out(t->eng, &since), 0u);
+    const uint64_t found = since;
+    STM_ASSERT_TRUE(found != 0u && found < l.n);
+
+    stm_bdev *b4 = NULL;
+    stm_alloc *a4 = NULL;
+    if (change) {
+        snprintf(g_q4_fifth, sizeof g_q4_fifth, "%s/stm_v2_sync_multi_lists_proof_%d_4.bin",
+                 stm_test_dir(), (int)getpid());
+        unlink(g_q4_fifth);
+        stm_bdev_open_opts bo = stm_bdev_open_opts_default();
+        STM_ASSERT_OK(stm_bdev_open(g_q4_fifth, &bo, &b4));
+        STM_ASSERT_OK(stm_bdev_resize(b4, TEST_DEVICE_BYTES));
+        uint64_t du4[2] = { 5, DEV_UUID_HI };
+        STM_ASSERT_OK(stm_alloc_create(b4, POOL_UUID, du4, TEST_BOOTSTRAP_BYTES, &a4));
+        STM_ASSERT_OK(stm_alloc_set_device_id(a4, 4));
+        const stm_pool_device ad = {
+            .uuid = { 5, DEV_UUID_HI }, .size_bytes = TEST_DEVICE_BYTES,
+            .role = STM_DEV_ROLE_DATA, .class_ = STM_DEV_CLASS_SSD,
+            .state = STM_DEV_STATE_ONLINE, .bdev = b4,
+        };
+        STM_ASSERT_OK(stm_pool_add_device(p, &ad));
+        STM_ASSERT_OK(stm_sync_attach_alloc(s, 4, a4));
+    }
+    stm_bdev_inject_writes_read_only(b[0], refuses);
+    for (int n = 0; n < 2; n++) {
+        const uint64_t gen = stm_sync_current_gen(s);
+        STM_ASSERT_OK(stm_sync_commit(s));
+        /* The second of two that device 0 took has nothing to write, nor to prove. */
+        STM_ASSERT_EQ(stm_sync_current_gen(s) > gen, n == 0 || refuses);
+        const bool proven = n != 0 || !refuses;
+        STM_ASSERT_EQ(stm_btree_engine_left_out(t->eng, &since), proven ? found : 0u);
+        STM_ASSERT_EQ(since, proven ? 0u : found);
+        stm_bdev_inject_writes_read_only(b[0], false);
+    }
+    stm_bdev_inject_read_range_clear(b[0]);
+    drop_sync(&s);
+    drop_alloc(&a);
+    if (a4) stm_alloc_close(a4);
+    drop_pool(&p);
+    q4_close(b);
+    if (b4) stm_bdev_close(b4);
+    if (change) unlink(g_q4_fifth);
+    q4_unlink();
+}
+
+/* The lists lie on device 0. A commit that a quorum of the other devices acknowledged
+ * says nothing of it, also where its flush answers without the medium: what was found
+ * damaged there stays until a commit it took itself. */
+STM_TEST(sync_multi_a_commit_device_0_did_not_take_proves_nothing_of_the_lists) {
+    lists_proof_leg(false, false);
+    lists_proof_leg(false, true);
+    lists_proof_leg(true, false);
 }
 
 /* Device d's newest uberblock: its gen, its slot count and its live count. */

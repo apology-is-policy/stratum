@@ -49,6 +49,7 @@ extern "C" {
 #define STM_TREE_IMAGE_ID_ALLOC        (STM_TREE_IMAGE_ID_MIN + 4u)
 #define STM_TREE_IMAGE_ID_KEYSCHEMA    (STM_TREE_IMAGE_ID_MIN + 5u)
 #define STM_TREE_IMAGE_ID_REPAIR_LOG   (STM_TREE_IMAGE_ID_MIN + 6u)
+#define STM_TREE_IMAGE_ID_DEAD         (STM_TREE_IMAGE_ID_MIN + 7u)  /* src/snapshot/dead_tree.h */
 
 /* Keys sort as bytes: a number goes into one with its high byte first. */
 static inline void stm_tree_image_key_put(uint8_t *out, uint64_t v, size_t len)
@@ -129,7 +130,7 @@ typedef struct {
     stm_tree_image_places nodes;    /* the durable tree's, ascending */
     stm_tree_image_places fresh;    /* the open flush's own */
 #ifdef STRATUM_BUILD_TESTING_HOOKS
-    uint64_t last_keys, last_nodes; /* settled and reserved by the last flush */
+    uint64_t last_keys, last_nodes; /* put or taken out, reserved: the last flush's */
 #endif
 } stm_tree_image;
 

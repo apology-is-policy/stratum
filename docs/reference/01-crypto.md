@@ -13,8 +13,7 @@ minted by the commit coordinator (sync), keys are owned by the
 keyschema module. This layer only *consumes* inputs and *produces*
 ciphertext / tags / hashes. Everything here is referentially
 transparent (given the same inputs, same outputs) except for
-`stm_random_bytes` and the ephemeral-keygen path inside
-`stm_hybrid_wrap`.
+`stm_random_bytes` and the ephemeral-keygen path inside `stm_hybrid_wrap`.
 
 Dependencies: libsodium (required), liboqs (optional — if absent,
 ML-KEM-768 silently degrades to zero-padded slots so the wire format
@@ -194,7 +193,7 @@ parity but the current superblock path uses BLAKE3 chains.
 void stm_random_bytes(void *out, size_t n);
 ```
 
-Thin wrapper over libsodium `randombytes_buf` (kernel CSPRNG:
+`stm_random_bytes` is a thin wrapper over libsodium `randombytes_buf` (kernel CSPRNG:
 `getrandom(2)` on Linux, `getentropy(3)` on macOS, `CryptGenRandom`
 on Windows). Used for: pool-UUID, device-UUID, nonce seeds,
 ephemeral X25519 keys, wrap_nonce.
@@ -229,7 +228,8 @@ and janus. Each key is 32 bytes. AEGIS-256 takes it as it is; XChaCha20-SIV take
 never serves two ciphers and nothing keeps a second copy of it. `out` is
 `ct || tag` in either mode: `pt_len + 32` bytes with AEGIS-256, `pt_len + 16` with
 XChaCha20-SIV. The two sides must not overlap. The nonce is
-`paddr || gen || pool_uuid`; for XChaCha20-SIV its halves change places, so that the
+`paddr || gen || pool_uuid`, a data write's with its serial besides ("Nonce
+construction" below); for XChaCha20-SIV its halves change places, so that the
 generation is what goes into the stream's nonce beside the tag. `stm_unseal` takes no
 memory: a refusal is always the bytes' and never the machine's. A reader files a
 status other than `STM_EBADTAG` and `STM_ECORRUPT` as the pool's trouble all the same
@@ -349,19 +349,36 @@ invariant; its buggy config (`DeviceStampPaddrs = FALSE`, modeling
 the pre-R15 impl) finds a depth-5 counterexample where two devices
 write `(paddr=1, gen=1)` under a shared key.
 
-**Extents** (data blocks): per-extent AD struct containing
-`(dataset_id, key_id, inode, offset, length, aead_mode)`;
-derived extent key = HKDF(root_dek, info=AD). Each extent thus has
-its own key, so nonce collisions within the key are constrained by
-how many AEAD calls per extent — currently ≤1. Extent-layer nonces
-are constructed in the extent manager (Phase 6) and are out of
-scope for this document.
+**Extents** (data): `src/extent/extent.c` `build_nonce`, under the dataset's DEK:
+
+```
+nonce (32 B) = paddr_0 (8 LE) || gen (8 LE) || pool_uuid[0] (8 LE)
+               || pool_uuid[1] XOR serial (8 LE)
+AD           = stm_ad_extent: pool_uuid, origin dataset, inode and offset, kind
+```
+
+The serial names the write. A sync handle counts the pieces it seals from 1 while
+the pool is open (`write_serial`), and the extent's record keeps the number in 48
+bits (`14-extent.md`). Within one mount no two writes have the same, and a mount
+moves the gen past all that a write before it can have had (MountGenBump, made
+durable by the mount's claim before anything is written). So uniqueness rests on
+nothing the allocator does: the blocks of a write that a device refused are free at
+once, and written again in the same generation (`07-sb-sync.md`,
+`sync_a_place_written_again_is_sealed_under_another_nonce`). The uuid is the same in
+every nonce of a pool, so the XOR loses nothing. A write past the last serial is
+refused `STM_EOVERFLOW`; at a million writes a second that is nine years of one mount.
+
+**Cold chunks** are sealed as metadata nodes are, under the pool's metadata key and
+with no serial, the zero that no data write takes. The blocks of a chunk that was
+refused wait for a commit
+(`sync_a_chunk_refused_waits_for_a_commit`).
 
 ## Spec cross-reference
 
 | Spec | Pins |
 |---|---|
 | `metadata_nonce.tla` | `NonceUniqueness` on metadata-node encryption under shared `metadata_key`. Buggy config demonstrates the pre-R15 F1 collision. |
+| `data_nonce.tla` | `NonceOnce` on data writes and cold chunks: refused and written again, crashed and mounted. Mutants: no serial, a mount that claims no generation, a refused chunk that is free at once. |
 | `merkle.tla` | `MerkleRootIntegrity` — tamper of any covered node changes the uberblock's `ub_merkle_root`. (Transitively relies on BLAKE3's collision resistance, modeled as abstract hash.) |
 | `key_schema.tla` | Transitions CURRENT → RETIRED → PRUNING don't lose AD-binding context; pins that rotate + unwrap compose correctly. |
 

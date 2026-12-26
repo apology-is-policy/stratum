@@ -55,7 +55,7 @@ static void bench_snap_create_at_population(uint64_t n_existing)
         snprintf(name, sizeof name, "pre_%010" PRIu64, i);
         uint64_t id = 0;
         if (stm_snapshot_create(idx, /*ds=*/1, name,
-                                  /*tree_root=*/0xCAFEBABEull, 0, NULL, 0, &id) != STM_OK) {
+                                  /*tree_root=*/0xCAFEBABEull, 0, NULL, 1, &id) != STM_OK) {
             fprintf(stderr, "bench: pre-fill stm_snapshot_create failed at i=%" PRIu64 "\n", i);
             stm_snapshot_index_close(idx);
             return;
@@ -72,7 +72,7 @@ static void bench_snap_create_at_population(uint64_t n_existing)
     for (int i = 0; i < n_bench; i++) {
         snprintf(name, sizeof name, "bench_%010d", i);
         uint64_t id = 0;
-        (void)stm_snapshot_create(idx, /*ds=*/1, name, 0xBEEFull, 0, NULL, 0, &id);
+        (void)stm_snapshot_create(idx, /*ds=*/1, name, 0xBEEFull, 0, NULL, 1, &id);
     }
     double t1 = now_sec();
 
@@ -110,7 +110,7 @@ static void bench_snap_create_across_datasets(int n_datasets)
         snprintf(name, sizeof name, "init_%d", d);
         uint64_t id = 0;
         (void)stm_snapshot_create(idx, /*ds=*/(uint64_t)(d + 1u), name,
-                                    0xCAFEBABEull, 0, NULL, 0, &id);
+                                    0xCAFEBABEull, 0, NULL, 1, &id);
     }
 
     int n_bench = 1000;
@@ -122,7 +122,7 @@ static void bench_snap_create_across_datasets(int n_datasets)
          * shouldn't matter at this layer.) */
         snprintf(name, sizeof name, "ds1_bench_%d", i);
         uint64_t id = 0;
-        (void)stm_snapshot_create(idx, /*ds=*/1, name, 0xBEEFull, 0, NULL, 0, &id);
+        (void)stm_snapshot_create(idx, /*ds=*/1, name, 0xBEEFull, 0, NULL, 1, &id);
     }
     double t1 = now_sec();
 
@@ -134,90 +134,82 @@ static void bench_snap_create_across_datasets(int n_datasets)
 }
 
 /* ------------------------------------------------------------------------- */
-/* snap_delete vs dead-list size — verifies O(dead_count) shape.              */
+/* What a delete gives back: the mark, then every step it owes.               */
 /* ------------------------------------------------------------------------- */
+
+static void given(void *ctx, uint64_t paddr) { (void)paddr; ++*(size_t *)ctx; }
+static void given_cold(void *ctx, const uint8_t h[STM_SNAP_HASH_LEN])
+{
+    (void)h;
+    ++*(size_t *)ctx;
+}
+
+/* A snapshot at generation 2 and `n` blocks born before it that died since, the
+ * drops timed. NULL on a failure. */
+static stm_snapshot_index *with_dead(size_t n, uint64_t *id, double *sec)
+{
+    stm_snapshot_index *idx = NULL;
+    if (stm_snapshot_index_create(0, &idx) != STM_OK) return NULL;
+    stm_status s = stm_snapshot_create(idx, /*ds=*/1, "victim", /*root=*/0xCAFE,
+                                       0, NULL, 2, id);
+    double t0 = now_sec();
+    for (size_t k = 0; s == STM_OK && k < n; k++) {
+        bool sf = false;
+        s = stm_snapshot_index_overwrite_block(idx, /*ds=*/1, 0x100000000ull + k,
+                                               /*born=*/1, /*died=*/2, &sf);
+    }
+    *sec = now_sec() - t0;
+    if (s == STM_OK) return idx;
+    stm_snapshot_index_close(idx);
+    return NULL;
+}
 
 static void bench_snap_delete_vs_dead_list(size_t dead_size)
 {
-    /* Per-iter: fresh snap + populate dead_list + delete, measure.
-     * Each iter uses a fresh snap so the dup-paddr defense scan stays
-     * bounded by `dead_size`. */
-    int n_iters = 200;
-    double total_sec = 0.0;
-    int n_ok_iters = 0;
-
+    static const stm_snapshot_reclaim_ops ops = {
+        .free_block = given, .free_node = given, .deref_cold = given_cold,
+    };
+    const int n_iters = dead_size > 4096u ? 5 : 200;
+    double mark = 0.0, steps = 0.0, unused;
+    size_t back = 0;
+    int ok = 0;
     for (int iter = 0; iter < n_iters; iter++) {
-        stm_snapshot_index *idx = NULL;
-        if (stm_snapshot_index_create(0, &idx) != STM_OK) continue;
-
-        char name[32];
-        snprintf(name, sizeof name, "victim_%d", iter);
         uint64_t id = 0;
-        if (stm_snapshot_create(idx, /*ds=*/1, name, /*root=*/0xCAFE, 0, NULL, 0, &id) != STM_OK) {
-            stm_snapshot_index_close(idx);
-            continue;
-        }
-
-        bool sf = false;
-        for (size_t k = 0; k < dead_size; k++) {
-            uint64_t paddr = 0x100000000ull + (uint64_t)iter * 0x10000ull + k;
-            (void)stm_snapshot_index_overwrite_block(idx, /*ds=*/1, paddr, &sf);
-        }
-
-        uint64_t *freed = NULL;
-        size_t n = 0;
-        uint8_t *cold_hashes = NULL;
-        size_t   cold_n      = 0;
+        stm_snapshot_index *idx = with_dead(dead_size, &id, &unused);
+        if (!idx) continue;
         double t0 = now_sec();
-        stm_status rs = stm_snapshot_delete(idx, id, &freed, &n,
-                                              &cold_hashes, &cold_n,
-                                              /*out_boot_paddrs=*/NULL,
-                                              /*out_boot_count=*/NULL);
+        stm_status s = stm_snapshot_delete(idx, id);
         double t1 = now_sec();
-        if (rs == STM_OK) {
-            total_sec += (t1 - t0);
-            n_ok_iters++;
+        while (s == STM_OK && stm_snapshot_index_owes(idx))
+            s = stm_snapshot_collect(idx, 8192u, &ops, &back, NULL);
+        double t2 = now_sec();
+        if (s == STM_OK) {
+            mark += t1 - t0;
+            steps += t2 - t1;
+            ok++;
         }
-        free(freed);
-        free(cold_hashes);
         stm_snapshot_index_close(idx);
     }
-
-    double avg_ns = n_ok_iters > 0
-                  ? (total_sec * 1e9) / (double)n_ok_iters
-                  : 0.0;
-    printf("  dead=%4zu     %10.1f ns/op  (%d iters)\n",
-           dead_size, avg_ns, n_ok_iters);
+    if (ok == 0 || back != dead_size * (size_t)ok) {
+        fprintf(stderr, "bench: a delete of %zu entries failed\n", dead_size);
+        return;
+    }
+    printf("  dead=%6zu    mark %8.0f ns    steps %12.0f ns (%.0f ns an entry)\n",
+           dead_size, mark * 1e9 / ok, steps * 1e9 / ok,
+           dead_size ? steps * 1e9 / ok / (double)dead_size : 0.0);
 }
-
-/* ------------------------------------------------------------------------- */
-/* overwrite_block throughput — surfaces the dup-paddr defense scan cost.     */
-/* ------------------------------------------------------------------------- */
 
 static void bench_overwrite_throughput(size_t per_snap)
 {
-    stm_snapshot_index *idx = NULL;
-    if (stm_snapshot_index_create(0, &idx) != STM_OK) return;
     uint64_t id = 0;
-    if (stm_snapshot_create(idx, /*ds=*/1, "bench", 0, 0, NULL, 0, &id) != STM_OK) {
-        stm_snapshot_index_close(idx);
+    double sec = 0.0;
+    stm_snapshot_index *idx = with_dead(per_snap, &id, &sec);
+    if (!idx) {
+        fprintf(stderr, "bench: %zu drops failed\n", per_snap);
         return;
     }
-
-    bool sf = false;
-    double t0 = now_sec();
-    for (size_t i = 0; i < per_snap; i++) {
-        uint64_t paddr = 0x100000000ull + i;
-        (void)stm_snapshot_index_overwrite_block(idx, /*ds=*/1, paddr, &sf);
-    }
-    double t1 = now_sec();
-
-    double sec = t1 - t0;
-    double ns_per_op = (sec * 1e9) / (double)per_snap;
-    double ops_per_s = (double)per_snap / sec;
-    printf("  N_dead=%4zu   %10.0f ns/op   %10.0f ops/s\n",
-           per_snap, ns_per_op, ops_per_s);
-
+    printf("  N_dead=%6zu   %10.0f ns/op   %10.0f ops/s\n", per_snap,
+           sec * 1e9 / (double)per_snap, (double)per_snap / sec);
     stm_snapshot_index_close(idx);
 }
 
@@ -247,14 +239,15 @@ int main(int argc, char **argv)
     printf("(ROADMAP §9.2 #2: proportional to blocks freed, not total tree)\n");
     bench_snap_delete_vs_dead_list(0);
     bench_snap_delete_vs_dead_list(32);
-    bench_snap_delete_vs_dead_list(128);
     bench_snap_delete_vs_dead_list(256);
+    bench_snap_delete_vs_dead_list(4096);
+    bench_snap_delete_vs_dead_list(65536);
     printf("\n");
 
-    printf("overwrite_block — throughput (R33 P2 dup-paddr defense scan cost)\n");
-    bench_overwrite_throughput(32);
-    bench_overwrite_throughput(128);
+    printf("overwrite_block — what one more entry costs\n");
     bench_overwrite_throughput(256);
+    bench_overwrite_throughput(4096);
+    bench_overwrite_throughput(65536);
     printf("\n");
 
     return 0;

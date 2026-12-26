@@ -69,11 +69,8 @@ void raw_claim_stores(stm_fs *fs, uint64_t pieces, uint64_t drops,
 
 /* raw_claim_keys: admit `n` dataset keys a test rotates in behind the fs. */
 void raw_claim_keys(stm_fs *fs, uint64_t n);
-void raw_claim_snapshot_delete(stm_fs *fs, uint64_t drops);
-
-/* raw_claim_dead_entries: admit what a test appends to one snapshot's lists
- * behind the fs: its record gets longer. */
-void raw_claim_dead_entries(stm_fs *fs);
+/* raw_claim_snapshot_delete: a snapshot a test makes and deletes behind the fs. */
+void raw_claim_snapshot_delete(stm_fs *fs);
 
 /*
  * raw_truncate: stm_sync_truncate behind the fs, admitting first a delete
@@ -82,6 +79,14 @@ void raw_claim_dead_entries(stm_fs *fs);
  */
 stm_status raw_truncate(stm_fs *fs, uint64_t ds, uint64_t ino, uint64_t size,
                         bool *out_changed);
+
+/* Where on device 0 the nodes lie that a reading of the blocks on snapshot `snap`'s
+ * list reads, in its order: of a tree nobody has read since the mount the root comes
+ * first, then the leaves. Answers how many, at most `cap`. */
+size_t lists_nodes_at(stm_fs *fs, uint64_t snap, uint64_t *at, size_t cap);
+
+/* Turn one byte of the pool file over, `at` bytes in. */
+void flip_byte(uint64_t at);
 
 /* After an op answered STM_ENOSPC: it was the metadata area that had no room,
  * not the data. A pool too small on the data side meets that wall first, and

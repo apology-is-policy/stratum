@@ -40,6 +40,7 @@
 
 #include <stratum/alloc.h>
 #include <stratum/block.h>
+#include <stratum/block_inject.h>
 #include <stratum/crypto.h>
 #include <stratum/keyfile.h>
 #include <stratum/pool.h>
@@ -443,6 +444,36 @@ STM_TEST(rc3_write_exhaustion_locked_fallback) {
     STM_ASSERT_EQ(rc3_verify_ver(rbuf, 1u, 7u, 0u, got), 0u);
 
     free(buf);
+    rc3_fixture_close(&f);
+}
+
+static void klr_hook_then_refuse(void *arg)
+{
+    klr_hook_ctx *c = arg;
+    klr_hook_always(c);
+    if (c->calls == 4)
+        stm_bdev_inject_writes_read_only(
+            stm_pool_device_bdev(stm_sync_pool(c->s), 0), true);
+}
+
+/* What a drain sealed under a key that went meanwhile, and then the last try, which the
+ * device refuses, give their blocks back at once. */
+STM_TEST(rc3_a_drains_tries_give_their_blocks_back) {
+    struct rc3_fixture f;
+    rc3_fixture_open(&f, "exd");
+    static uint8_t buf[4096u];
+    klr_hook_ctx hc = { .s = f.sync };
+    struct stm_bdev *d = stm_pool_device_bdev(stm_sync_pool(f.sync), 0);
+    const uint64_t before = stm_sync_pending_free_blocks(f.sync);
+    stm_sync_set_write_phase2_hook_for_test(f.sync, klr_hook_then_refuse, &hc);
+    stm_sync_drain_begin(f.sync);
+    STM_ASSERT_ERR(stm_sync_write_extent(f.sync, 1u, 1u, 0u, buf, sizeof buf),
+                   STM_EROFS);
+    stm_sync_drain_end(f.sync);
+    stm_bdev_inject_writes_read_only(d, false);
+    stm_sync_set_write_phase2_hook_for_test(f.sync, NULL, NULL);
+    STM_ASSERT_EQ(hc.calls, 4);
+    STM_ASSERT_EQ(stm_sync_pending_free_blocks(f.sync), before);
     rc3_fixture_close(&f);
 }
 

@@ -240,7 +240,10 @@ slop and never the reservation, so a full pool can still be cut down
 `fs_a_shrinking_truncate_may_spend_half_the_slop`). The drain's own writes
 spend the reservation: the sync layer knows the draining thread
 (`stm_sync_drain_begin`), and its blocks count in flight until the drain
-releases the ranges they held, so no other allocation counts them twice.
+releases the ranges they held, so no other allocation counts them twice. A
+place it was refused, given back or not, counts no longer: the bytes need as much
+again, and a peer must not take that while the drain looks for another
+(`fs_a_drain_that_was_refused_a_place_leaves_no_room_to_others`).
 Before, the admission was a reading of the free count, not a hold: a 1 MiB
 direct write to another file took 257 of the 769 blocks that 334
 acknowledged 4 KiB writes were admitted on; every commit and the unmount
@@ -250,13 +253,128 @@ file whose transition the buffer refused wrote its block itself, from the
 same blocks (`fs_a_refused_transition_spends_no_buffered_block`). Statfs
 reports bfree less the reservation and bavail less the slop too.
 
-The reclaim never commits over a failed drain; it wedges. With a
+The reclaim never commits over a failed drain; the op it was for is refused,
+and the fs goes on. With a
 transitioned inode's bytes still buffered such a commit made the kind flip
 durable without its extent: 308 of 700 committed inline files read back as
 zeros after a remount. With the reservation a drain fails only on free
 blocks that hold no run long enough, a device error or an undercount, and
-the wedge keeps the last good commit
+the bytes stay buffered for a later commit, which drains first as well
 (`fs_the_reclaim_never_commits_over_a_failed_drain`).
+
+A failed drain must leave the next one its room, or no commit ever follows: the
+bytes keep their whole charge, and a commit is what brings freed blocks back. A
+full pool that lost 17 blocks for each 64 KiB run and each try would end with its
+free blocks below the charges, and every commit answer `STM_ENOSPC` with the
+device long back. So a place that a device refuses a drain costs nothing. Its blocks
+are free again at once, those of pieces that landed too, and those of a write that the
+index then refused: each data write is sealed under a serial of its own, and the
+next one there repeats no nonce (`01-crypto.md`). Nothing is rationed for it.
+Whatever drains and fails, and how often, a halt, a commit, an op's flush or the
+round it makes for room, the commit after it finds what it was promised
+(`fs_a_drain_a_device_refuses_takes_no_room`, with the free blocks in runs of two
+`fs_a_drain_a_device_refuses_takes_no_room_from_a_pool_of_holes`,
+`fs_an_outage_costs_no_run_however_often_a_drain_fails`,
+`fs_what_an_index_step_refuses_costs_no_room`), and no other file waits for it
+(`fs_a_run_a_device_refuses_keeps_no_other_files_flush_waiting`,
+`fs_a_file_refused_a_place_takes_none_from_the_others`).
+
+A write outside a drain (a direct one, the record that a truncate cuts, a promote)
+has no such mark to lie behind: it takes the first gap that fits. The place that a
+device refused it therefore waits, as a freed block does, and the next try lies
+elsewhere (`fs_a_write_refused_by_a_bad_block_goes_elsewhere_next`). It is the first
+gap again after the second commit, whose sweep takes it, and refuses one more
+write then. That is room that nothing buffered was promised: such a write reserves
+above the charges.
+
+A device can also have no room itself, as a sparse image on a host that is full. That is
+no matter of the place, so the pieces of such a write are free at once, but for one
+that a peer has fenced in meanwhile. It answers `STM_ENOSPC`, as the pool does. The op
+commits for blocks that a record had named, as for a full pool: they have their room on
+the device, and an overwrite there lives on what the last one freed
+(`fs_on_a_full_host_an_overwrite_lives_on_what_it_frees`). What it may have left waiting
+itself is no reason to (`fs_reclaim_due`), a place given up or a chunk that no record
+refers to: the commit would write to the full device for nothing, and one that fails
+wedges the fs (`fs_what_a_full_host_refuses_brings_on_no_commit`,
+`fs_what_a_migrate_stored_on_a_full_host_brings_on_no_commit`).
+
+All of this takes a write that has answered to be over. A store that answers with an
+error and puts the bytes down later (a network's, below the device) could put them on
+blocks that have a new owner: the next read of those answers `STM_EBADTAG`, and a
+mirror's other half serves them.
+
+A refused place is first written again, the same bytes in shorter writes of 64 KiB. Where
+all of those go through, the run stands there: a device that refuses only long writes
+still takes every commit (`fs_a_device_that_takes_only_short_writes_loses_no_drain`).
+Else they say where the place is refused.
+
+One drain is meant to get past a bad patch, since an unmount has only one, and
+all that was not committed goes with it. A run that a place refused is offered
+another at once: 16 in a drain, 64 in the unmount's and a halt's, further and
+further on, so that 16 places of 4 KiB runs pass 128 MiB of bad blocks
+(`fs_a_bad_patch_stops_no_commit`, `fs_a_bad_patch_costs_an_unmount_nothing`). A
+cover of several records goes on with those not yet written
+(`fs_a_record_a_drain_wrote_is_not_written_again`). Only a device's refusal is
+worth another place: a drain that wrote its run and could not index it ends there
+(`fs_drain_whose_index_insert_fails_corrupt_keeps_the_run`). A commit forgets
+where the patch was, and the next generation finds the way past anew. What this
+does not reach:
+
+- Good blocks that the steps jump: the last one can pass over half of what is
+  free. The search then starts at the front again with half that step, and halves
+  it at each further lap; where it began behind an earlier run's mark, the blocks
+  in front of its first place are new to it, and the steps double anew. So 64
+  places find any good stretch as long as an eighth of what is free, for a run
+  much shorter than the stretch
+  (`alloc_a_drain_finds_a_good_stretch_its_steps_jumped`); one that a run fills
+  whole may never be met. A commit's 16 may not reach it, and the next commit goes
+  on from there. The unmount and the commit that `/ctl/halt` makes
+  (`stm_fs_commit_all`) offer 64, and fail where those find nothing
+  (`fs_an_unmount_tries_more_places_than_a_commit`).
+- Two bad patches in a nearly full pool, so that no good stretch holds a whole
+  run and it goes out in pieces: a place that refuses gives back the good pieces
+  too, and one mark cannot stand behind both patches. The drain can go round for
+  ever, and nothing commits while the device stays so.
+- A device that is gone: every flush asks 16 places, each with three writes that
+  fail, and the unmount 64, under the file system's lock. One that takes seconds
+  to fail a write holds everything up for as long. It is asked for one run alone,
+  however many files have bytes, also where that run covers part of a record and it
+  is the record's read that fails: the run stays buffered, so no commit follows,
+  and the flush ends there (`stm_dirty_buffer_view_end_pass`,
+  `fs_a_device_that_is_gone_is_asked_for_one_files_places`). What fails one file
+  for a reason of its own keeps no other from being written
+  (`fs_a_file_a_drain_cannot_index_holds_up_no_other`).
+
+A flush that makes room for an op (`fs_drain_room_once`) wants the others' runs
+written all the same, for the charges they give back: a run that no place takes is
+passed by, and each of the other files is offered one place, until a device has
+refused a second (`fs_a_write_finds_the_room_behind_a_run_no_place_takes`,
+`fs_a_flush_for_room_ends_at_the_second_file_refused`). The op asks again after it,
+whether or not it wrote everything.
+
+The metadata claims are kept too: a drain that failed with none of the file's
+records changed gives its inode's IOU back what it spent (`fs_iou_unspent`),
+where each try used to claim it again. Where pieces of a run landed, what those
+cannot have used is given back too, so that the rest finds its claims where the
+metadata area has no more (`fs_what_a_part_left_of_its_claims_serves_the_rest`).
+
+One kind of place waits for a commit after all: one that peers have fenced in on
+both sides while it was written, which would be a free run that the commit did not
+count (`05-bootstrap-alloc.md`). Each piece of it leaves an entry in the
+allocator's tree. An insert claims a piece for each block twice, where its drain
+needs that once, and that holds the generation's first such write; every later one
+is asked for (`fs_admit_left`), and where the entry has no room the drain ends
+(`fs_a_place_that_peers_fenced_in_waits_for_a_commit`).
+
+The unmount's drain goes on past that too, and past a claim that is refused: where
+it ends, the bytes are lost (`fs_an_unmount_goes_on_past_a_claim_that_is_refused`,
+`fs_the_last_drain_goes_on_past_writes_a_device_refuses`).
+
+Where the metadata area has no room for one free run more, the next place is one
+that cuts no gap, and where none is left, the first again. The log names bytes
+that cannot go out, once a generation (`write-held`, `22-ctl.md`), since no op's
+own answer says that nothing commits
+(`fs_buffered_bytes_go_out_after_a_device_refused_many_writes`).
 
 `drain_inode_coalesced_locked` (`src/dirty_buffer/dirty_buffer.c:866`) is the
 **#352 amplification fix**. Without it each ≤ 4 KiB range became its own extent,
@@ -508,7 +626,7 @@ that guard turns red. `test_fs` holds 294 tests and
   kept buffered, failed every later commit of the pool, and the files written
   after it were lost at unmount (X6). The drain callback (`fs_flush_drain_cb`)
   drops exactly that run when the failure is one of the file's own records
-  (`out_unwritable`): the merge read or the promote of a record the cover
+  (`fs_cover_fate.unwritable`): the merge read or the promote of a record the cover
   takes found the RECORD bad (`stm_sync_read_extent_ex`'s and
   `stm_sync_promote_cold_at`'s `out_record_bad`: CAS content gone, a length
   or replica count that does not match, no key for it in this mount, a

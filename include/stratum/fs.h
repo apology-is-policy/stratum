@@ -54,6 +54,7 @@
 #include <stratum/dataset.h>     /* stm_property (P7-CAS-13) */
 #include <stratum/alloc.h>       /* stm_alloc_stats (P9-CTL-1d-debug) */
 #include <stratum/dirent.h>      /* STM_DIRENT_NAME_MAX, STM_DT_* (P8-POSIX-4) */
+#include <stratum/snapshot.h>    /* stm_snapshot_lists_stats */
 #include <stratum/sync.h>        /* stm_corvus_mount_cfg (TLY-A3-keyslot-wrap) */
 #include <stratum/keyfile.h>     /* stm_hybrid_keys */
 
@@ -94,7 +95,7 @@ typedef struct {
     /* Runtime flags. */
     bool     read_only;
     bool     wedged;
-    bool     lists_unverified;  /* the mount's pass did not finish: see 13-snapshot */
+    stm_snapshot_lists_stats lists;     /* what only snapshots name */
     stm_aead_mode cipher;       /* what the pool is sealed with */
 } stm_fs_stats;
 
@@ -380,7 +381,8 @@ uint64_t stm_fs_write_error_sample(stm_fs *fs, uint64_t dataset_id,
                                    uint64_t ino, uint64_t gen);
 
 /* The fs's operational events (one line each, no newline): a flush that
- * dropped a file's run, a report evicted, an unmount that lost bytes.
+ * dropped a file's run, bytes no commit can get past (once a generation), a
+ * report evicted, an unmount that lost bytes.
  * With no sink installed these lines go to stderr. The sink is called
  * under the fs's locks, so it must take no lock that is ever held across
  * a call into the fs. */
@@ -2070,26 +2072,21 @@ stm_status stm_fs_create_snapshot(stm_fs *fs, uint64_t dataset_id,
  *                 for the snapshot; stm_snapshot_long_hold) OR
  *                 clone-check cb reports a clone
  *
- * STM_ENOSPC, nothing changed: the metadata area is full and an older snapshot
- * of the dataset is there. This one's lists would move to it and its record
- * grow, and nothing would be freed. The dataset's oldest is always let go, and
- * from it on the others.
+ * STM_ENOSPC, nothing changed: the metadata area has no room for the mark, as in
+ * a pool mounted fuller than any op may leave it.
  *
  * Refusals from FS_GUARD_WRITE:
  *   STM_EWEDGED — fs is wedged
  *   STM_EROFS   — fs is read-only
  *
- * Best-effort dead-list reclaim: if any individual stm_alloc_free
- * or stm_cas_deref fails, the wrapper continues with the rest and
- * returns the first non-OK status. The snapshot is GONE regardless;
- * a non-OK return means "snap deleted, but some blocks may have
- * leaked from tracking" — operator-visible at the next mount's
- * scrub.
+ * STM_OK: the snapshot is gone. What no other one names goes back a step in this
+ * call and one with each commit after it, across a mount too, and sooner for an op
+ * the pool has no room for (stm_fs_stats.lists.deleting counts the snapshots that
+ * are not done). Of these a block that cannot be freed stays allocated and is
+ * counted there.
  *
- * `*out_freed_count` (optional) returns how many blocks and nodes this
- * delete set out to free: not what moved to an older neighbour, nor a node
- * off a list the mount could not check. Telemetry: it does not reflect
- * reclamation success.
+ * `*out_freed_count` (optional) returns how many blocks, nodes and references to
+ * chunks the step in this call gave back.
  */
 STM_MUST_USE
 stm_status stm_fs_delete_snapshot(stm_fs *fs, uint64_t snapshot_id,
@@ -2275,9 +2272,9 @@ stm_status stm_fs_unmark_snapshot_compromised(stm_fs *fs, uint64_t dataset_id,
  * before taking the DEK out of RAM, returning the dataset to LOCKED. A
  * drain failure keeps the key and propagates the error. Another dataset's
  * buffered writes play no part, except that a drain refused for space
- * (STM_ENOSPC) reclaims by draining every dataset once before its retry,
- * and a failure there wedges the fs. This operation is not a commit
- * barrier.
+ * (STM_ENOSPC) reclaims by draining every dataset once before its retry:
+ * where that fails, its error is the answer. This operation is not a
+ * commit barrier.
  * The /ctl/ install-dek / evict-dek verbs (src/ctl/synfs.c) are the
  * production drivers.
  *

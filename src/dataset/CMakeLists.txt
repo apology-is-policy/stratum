@@ -7,6 +7,7 @@ target_include_directories(stm_dataset PUBLIC
 target_link_libraries(stm_dataset
     PUBLIC  stm_btree_engine
             stm_engine_store
+            stm_snapshot
             stm_ebr
     PRIVATE stm_warnings stm_sanitize stm_coverage)
 

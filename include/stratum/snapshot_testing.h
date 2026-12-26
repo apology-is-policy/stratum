@@ -37,6 +37,9 @@
 #ifndef STRATUM_V2_SNAPSHOT_TESTING_H
 #define STRATUM_V2_SNAPSHOT_TESTING_H
 
+#include <stddef.h>
+#include <stdint.h>
+
 #include <stratum/types.h>
 
 #ifdef __cplusplus
@@ -82,6 +85,71 @@ STM_MUST_USE
 stm_status stm_snapshot_set_prev_for_test(stm_snapshot_index *idx,
                                           uint64_t snapshot_id,
                                           uint64_t prev_snap_id);
+/*
+ * The entries of `snapshot_id`'s list in one kind: what died since its capture
+ * and before the next PRESENT one's. _get returns a malloc'd copy the caller
+ * frees, NULL for none. STM_ENOENT if not PRESENT.
+ */
+STM_MUST_USE
+stm_status stm_snapshot_dead_list_count(stm_snapshot_index *idx,
+                                        uint64_t snapshot_id, size_t *out_count);
+STM_MUST_USE
+stm_status stm_snapshot_dead_list_get(stm_snapshot_index *idx,
+                                      uint64_t snapshot_id, uint64_t **out_paddrs,
+                                      size_t *out_count);
+STM_MUST_USE
+stm_status stm_snapshot_bootstrap_dead_list_count(stm_snapshot_index *idx,
+                                                  uint64_t snapshot_id,
+                                                  size_t *out_count);
+STM_MUST_USE
+stm_status stm_snapshot_bootstrap_dead_list_get(stm_snapshot_index *idx,
+                                                uint64_t snapshot_id,
+                                                uint64_t **out_paddrs,
+                                                size_t *out_count);
+STM_MUST_USE
+stm_status stm_snapshot_cold_dead_list_count(stm_snapshot_index *idx,
+                                             uint64_t snapshot_id,
+                                             size_t *out_count);
+STM_MUST_USE
+stm_status stm_snapshot_cold_dead_list_get(stm_snapshot_index *idx,
+                                           uint64_t snapshot_id,
+                                           uint8_t **out_hashes,
+                                           size_t *out_count);
+
+/* The records of `hash` in dataset `ds` taken at `taken` and dropped at `died` that
+ * the lists still have. */
+STM_MUST_USE
+stm_status stm_snapshot_cold_records_for_test(stm_snapshot_index *idx, uint64_t ds,
+                                              const uint8_t hash[STM_SNAP_HASH_LEN],
+                                              uint64_t taken, uint64_t died,
+                                              uint64_t *out_n);
+
+/* The next entry put, the next reading of entries fail with these (STM_OK: do
+ * not). */
+void stm_snapshot_lists_fail_for_test(stm_snapshot_index *idx, stm_status put,
+                                      stm_status read);
+
+/* Every reading of entries fails with `why`, until this is asked for STM_OK. */
+void stm_snapshot_lists_stay_unread_for_test(stm_snapshot_index *idx, stm_status why);
+
+/* The entries' tree itself (src/snapshot/dead_tree.h), for what no drop can put into
+ * it. Nothing else uses `idx` meanwhile. */
+struct stm_dead_tree;
+struct stm_dead_tree *stm_snapshot_dead_tree_for_test(stm_snapshot_index *idx);
+
+/* The `nth` entry a step takes out from now on is not taken, for `why`. */
+void stm_snapshot_take_fails_for_test(stm_snapshot_index *idx, uint64_t nth,
+                                      stm_status why);
+
+/* Nodes the lists' tree has reserved since the last call. */
+uint64_t stm_snapshot_lists_reserves_for_test(stm_snapshot_index *idx);
+
+/* Where the collector stands with a deleted snapshot: kind 0 when nothing is
+ * owed. */
+STM_MUST_USE
+stm_status stm_snapshot_owed_for_test(stm_snapshot_index *idx,
+                                      uint64_t snapshot_id, uint8_t *out_kind,
+                                      uint64_t *out_died);
 #endif /* STRATUM_BUILD_TESTING_HOOKS */
 
 #ifdef __cplusplus

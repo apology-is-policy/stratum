@@ -35,6 +35,7 @@
 #include <stratum/scrub.h>
 #include <stratum/send_recv.h>
 #include <stratum/snapshot.h>
+#include <stratum/snapshot_testing.h>
 #include <stratum/sync.h>
 #include <stratum/sync_testing.h>   /* dcache drain: on-disk decrypt proof */
 #include <stratum/types.h>
@@ -96,7 +97,7 @@ static stm_status sr_commit(stm_sync *s)
 static void sr_claim(stm_fs *fs, uint64_t pieces, uint64_t drops)
 {
     stm_sync_store_growth g = { .data_pieces = pieces, .chunks = pieces,
-                                .data_drops = drops };
+                                .data_drops = drops, .trees = drops != 0u };
     STM_ASSERT_OK(stm_fs_claim_raw_for_test(fs, 0, 0, 0, &g));
 }
 
@@ -453,7 +454,7 @@ static void sealed_in(stm_sync *s, uint64_t ino, bool cold, stm_aead_mode want,
             .dataset_id = x.origin_dataset_id, .ino = x.origin_ino, .offset = x.origin_off,
         };
         STM_ASSERT_OK(stm_sync_get_dek(s, x.origin_dataset_id, x.key_id, dek));
-        STM_ASSERT_OK(stm_extent_decrypt(want, dek, paddr, x.gen, &ad, sealed, whole,
+        STM_ASSERT_OK(stm_extent_decrypt(want, dek, paddr, x.gen, x.serial, &ad, sealed, whole,
                                          open, (size_t)x.len, &n));
     }
     STM_ASSERT_EQ(n, (size_t)x.len);

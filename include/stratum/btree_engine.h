@@ -403,9 +403,9 @@ stm_status stm_btree_engine_delete_concurrent(stm_btree_engine *eng,
  *
  * Delete is copy-on-write exactly as insert: the target leaf and every
  * ancestor on the root-to-leaf path are rewritten to fresh paddrs at
- * the next commit, unchanged subtrees shared. It does NOT merge or
- * rebalance — a leaf may be left under-full or empty (correct, just
- * not space-optimal; node merge is a Phase 9.8 concern). When the
+ * the next commit, unchanged subtrees shared. A leaf may be left
+ * under-full or empty until then; that commit merges it into a
+ * neighbour under the same parent. When the
  * deleted value was stored out-of-line, its spill chain is reclaimed
  * (deferred-free) by the commit that follows the delete.
  *
@@ -467,6 +467,59 @@ stm_status stm_btree_engine_scan_range(stm_btree_engine *eng,
  * nonzero to stop the walk, which then returns `why`. */
 typedef int (*stm_btree_engine_unreadable_cb)(uint64_t paddr, stm_status why,
                                               void *ctx);
+
+/*
+ * For a tree whose content is not all its owner has, so that a part of it may be
+ * lost and the rest go on. From here on a node is damaged when it fails two readings,
+ * one after the other, with STM_ECORRUPT, STM_EBADTAG or STM_EIO, and the store's
+ * ask_again, where it has one, says after each that the answer is the node's. Where it
+ * says no, that answer is the op's, STM_EIO too, and so is any other error of a read:
+ * it changes nothing. A damaged node is left out with everything under it: the debt
+ * does not count it, and every op that comes to it answers STM_ECORRUPT, also if it
+ * would read again, until one of the two cuts below has looked at it. Before the
+ * engine's first use; the serial path only, and one call at a time.
+ */
+void stm_btree_engine_go_past_unreadable(stm_btree_engine *eng);
+
+/*
+ * Take the first `most` damaged nodes that a path to a key in [lo_key, hi_key]
+ * meets out of the tree, each with everything under it, down to an empty tree. In
+ * memory, as a delete: the next commit makes it durable. Keys of theirs go to a
+ * neighbour from then on. A node taken out is not freed, nor is one above it left
+ * without a child: the owner's next sweep of what no tree names has them. Each is
+ * read once more before it goes; one that reads stays, is left out no more, counts
+ * towards `most`, and in the debt from the next commit on. *out_cut and *out_again:
+ * how many went and how many read, also on an error; 0 and 0 when the range reads
+ * whole. A read's other error ends it.
+ *
+ * STM_ENOTSUPPORTED on an engine that was not told to go past them, or one with
+ * messages; STM_EBUSY as the serial writes; STM_EINVAL on bad arguments.
+ */
+STM_MUST_USE
+stm_status stm_btree_engine_cut_unreadable(stm_btree_engine *eng,
+                                           const void *lo_key, size_t lo_key_len,
+                                           const void *hi_key, size_t hi_key_len,
+                                           uint64_t most, uint64_t *out_cut,
+                                           uint64_t *out_again);
+
+/*
+ * The same for the damaged nodes found before the last commit, wherever they are. A
+ * commit that wrote lies between the readings that found one and the one it goes for
+ * where the caller lets none pass that writes nothing while some were found since
+ * (stm_btree_engine_left_out), and says which the device of this tree did not take
+ * (stm_btree_engine_commit_unproven): only a device that is there takes one. It reads the
+ * internal nodes, and no leaf but those. One that reads again is in the tree, and what is
+ * under it waits for the next commit, for it is in nobody's count. Fewer than `most` in
+ * both together, on STM_OK: what is left was found since, or is under a node that was, or
+ * under one that read again just now.
+ */
+STM_MUST_USE
+stm_status stm_btree_engine_cut_left_out(stm_btree_engine *eng, uint64_t most,
+                                         uint64_t *out_cut, uint64_t *out_again);
+
+/* How many damaged nodes were found, before the last commit and since (*out_since),
+ * that no cut has looked at yet. */
+uint64_t stm_btree_engine_left_out(stm_btree_engine *eng, uint64_t *out_since);
 
 /*
  * stm_btree_engine_scan_range over a tree that may not read whole, for a
@@ -761,6 +814,26 @@ stm_status stm_btree_engine_commit_flush(stm_btree_engine *eng, uint64_t gen,
                                           uint64_t *out_root_gen,
                                           uint8_t out_root_csum[32]);
 
+/* One node the open flush supersedes: *out_taken says that whoever asked for it
+ * has it now. */
+typedef stm_status (*stm_btree_engine_take_cb)(void *ctx, uint64_t paddr,
+                                               uint64_t born, bool *out_taken);
+
+/*
+ * Between a flush and its finalize: put every node of the previous durable tree
+ * that the flushed one no longer names to `take`, with the generation it was
+ * written in. The finalize frees those `take` leaves and forgets the others, so
+ * a list of them can go to the disk in the commit that drops them. `take` runs
+ * under the engine's locks and must not call this engine.
+ *
+ * Its first failure is returned and ends the offer: abort the flush then.
+ * STM_EINVAL on NULL arguments or without an open flush.
+ */
+STM_MUST_USE
+stm_status stm_btree_engine_commit_offer(stm_btree_engine *eng,
+                                         stm_btree_engine_take_cb take,
+                                         void *ctx);
+
 /*
  * Three-phase commit, final phase. Adopts the root flushed by the
  * preceding stm_btree_engine_commit_flush as the engine's durable root,
@@ -779,6 +852,11 @@ stm_status stm_btree_engine_commit_flush(stm_btree_engine *eng, uint64_t gen,
  */
 STM_MUST_USE
 stm_status stm_btree_engine_commit_finalize(stm_btree_engine *eng);
+
+/* Before that finalize, by an owner of several devices: the one this tree is on did not
+ * take the commit, others did. What was found damaged since the one before is then not
+ * cut after it (stm_btree_engine_cut_left_out). */
+void stm_btree_engine_commit_unproven(stm_btree_engine *eng);
 
 /*
  * Three-phase commit, abort — the crash-revert path. Discards the root
@@ -933,7 +1011,9 @@ bool stm_btree_engine_untouched(stm_btree_engine *eng);
 
 /* Read the engine's debt. The first call reads every internal node of
  * the durable tree once (leaves are not read); STM_ECORRUPT or a device
- * error from that walk is returned as a descent would return it. */
+ * error from that walk is returned as a descent would return it. An engine that
+ * goes past what does not read leaves such a node out instead, for as long as it is
+ * open, and walks again after a commit that carried a cut. */
 STM_MUST_USE
 stm_status stm_btree_engine_debt_get(stm_btree_engine *eng,
                                       stm_btree_engine_debt *out);

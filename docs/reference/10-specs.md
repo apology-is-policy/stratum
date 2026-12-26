@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Stratum v2 ships 49 TLA+ spec modules covering every load-bearing
+Stratum v2's TLA+ spec modules cover every load-bearing
 invariant in the implementation. The specs are the **source of
 truth** for protocol-level behavior; code is an implementation of
 the spec (CLAUDE.md: "spec-first policy"). When the two disagree,
@@ -44,9 +44,9 @@ chapter as specs get wider cross-reference tables).
 | `snapshot.tla` | 6 / TLY-A5 | Snapshot lifecycle — O(1) atomic create + birth-txg ordering + chain integrity + holds prevent delete. P7-8 added separate `sync_gen` counter + `snap_extent_txg` capture so send/recv's incremental gen filter aligns with extent.gen. TLY-A5 added the rollback compromise marker — `snap_compromised` flag + Mark/Unmark/Rollback actions + `RollbackBlockedIffCompromised` (rollback admission gate only; mechanism deferred to Phase 9.7). Block-level dead-list deferred. | 3975 states, depth 12 (MaxSnaps=3, MaxTxg=5) — pre-TLY-A5 | `snapshot_delete_held_buggy.cfg`, `snapshot_chain_disorder_buggy.cfg`, `snapshot_extent_txg_unbounded_buggy.cfg` (P7-8), `snapshot_rollback_skip_consult_buggy.cfg` (TLY-A5) |
 | `property.tla` | 6 | Per-dataset property inheritance — local override / inheritable walk / non-inheritable + immutable-at-create. | 1040 states, depth 11 (MaxDatasets=2, 3 props, 2 values) | `property_inherit_non_inh_buggy.cfg`, `property_mutate_immutable_buggy.cfg` |
 | `clone.tla` | 6 | Clone (writable snapshot) lifecycle — clone-from-snap + snap-with-clones-undeletable + promote-breaks-dependency. | 161 states, depth 11 (MaxDatasets=3, MaxSnaps=2) | `clone_delete_snap_with_clones_buggy.cfg` |
-| `dead_list.tla` | 6 + P7-CAS-4c | Block-level reachability + per-snapshot dead-list incremental maintenance during COW + ZFS-style SnapDelete (free-unique + merge-surviving-into-pred). P7-CAS-4c extends with parallel cold-tier model: `WriteCold(c, h)` + `OverwriteCold(c)` actions + `snap_cold_dead`, `cold_dereffed`, `used_cold_extents` variables; SnapDelete drains snap_cold_dead → cold_dereffed; new invariants `ColdExtentsTrackedSomewhere`, `LiveColdDisjointFromDead`, `LiveColdDisjointFromDereffed`, `DereffedColdDisjointFromDead`, `ColdSingleOwnership`. | 4.11M states, depth 21 (MaxBlocks=4, MaxSnaps=3, MaxColdExtents=3, MaxHashIds=2) — was 5656 / 15 pre-P7-CAS-4c | `dead_list_overwrite_forgets_buggy.cfg`, `dead_list_delete_forgets_free_buggy.cfg`, `dead_list_merge_includes_freed_buggy.cfg`, `dead_list_overwrite_cold_forgets_buggy.cfg`, `dead_list_delete_cold_forgets_deref_buggy.cfg` |
+| `dead_tree.tla` | votes 53, 55 | What only snapshots name, as one tree whose entries never move: a snapshot taken as number s names a dropped block iff `born < s <= died`. Drops, deletes that only mark, a collector that frees death by death in later commits, rollbacks. `NothingHeldIsFree`, `EntrySaysWho`, `OneOwner`, `NothingLost`, `NothingKept`, `ViewIsWhole`. | 3080458 distinct states (MaxBlocks=3, MaxSnaps=4) | `dead_tree_drop_frees_held_buggy.cfg`, `dead_tree_drop_forgets_buggy.cfg`, `dead_tree_delete_frees_list_buggy.cfg`, `dead_tree_delete_owes_nothing_buggy.cfg`, `dead_tree_collect_one_gap_buggy.cfg`, `dead_tree_collect_leaves_some_buggy.cfg`, `dead_tree_collect_stops_at_own_buggy.cfg`, `dead_tree_rollback_keeps_entry_buggy.cfg`, `dead_tree_rollback_forgets_new_buggy.cfg` |
 | `clone_refs.tla` | snapshot lists | The allocator count of a block shared by an origin, its snapshots and a clone: inherited records hold no count, a clone's reflink does and may be the last. |
-| `cold_rollback.tla` | snapshot lists | How a rollback pays for cold records, by the code's own mechanism: the old tree is the tree after every drop (a commit precedes the walks), a record's partner is the same record wherever COLLAPSE or INSERT moved it, and each hash derefs by count. Buggy: walks from the last committed root, partner by key. |
+| `cold_rollback.tla` | snapshot lists | How a rollback pays for cold records, which one hash may name many of: entries that count, the old tree against the view as multisets of identity (hash and gens, wherever COLLAPSE or INSERT moved a record), and what died since the capture by its birth. `Counted` is exact: a reference for every live record and every one an entry counts, and no other. Buggy: walks from the last committed root, partner by key, partner by hash, an entry that does not count, the view's own entries given back. |
 | `extent.tla` | 7 | Per-(dataset, ino) extent layout — Write / Overwrite / Truncate / DeleteFile / AdvanceTxg + Reflink (P7-16) + no-overlap-within-ino + length-positive + birth-txg-bound + paddr-freshness + replica sets per extent (P7-6) + Truncate partial-shrink under fresh replicas (P7-9) + key_id stamp on every extent (P7-10) + origin triple per extent + SharedReplicasAreCohabit + OriginConsistentInBounds (P7-16). | Every push: extent_small.cfg 39050 states (MaxDatasets=1, MaxInos=2, MaxFileBlocks=2, MaxPaddrs=4, MaxTxg=1, MaxReplicasPerExtent=2, MaxKeyIds=1, DisableReflink=TRUE: the four no-reflink mutants' bounds); extent_keyids_small.cfg 261416 (the same with MaxKeyIds=2); extent_reflink.cfg 235696 (MaxDatasets=2, MaxFileBlocks=1, MaxPaddrs=3, reflink on: the rotates mutant's bounds); extent_reflink_blocks.cfg 231334 (MaxDatasets=1, MaxFileBlocks=2, MaxPaddrs=3, reflink on); extent_keyids_reflink.cfg 1327624 (that with MaxKeyIds=2). Weekly (HEAVY), GitHub 2026-12-15, tlc-heavy run 49598257624: extent.cfg 16659884 states in 2799 s (MaxFileBlocks=3, MaxPaddrs=5, MaxKeyIds=1, DisableReflink=TRUE; P7-9 partial-shrink coverage); extent_keyids.cfg 16793912 in 2814 s (MaxDatasets=1, MaxFileBlocks=2, MaxPaddrs=4, MaxKeyIds=2, DisableReflink=FALSE; P7-10 spanning rotation x P7-16 reflink, link_gen included). | `extent_overlap_buggy.cfg`, `extent_zero_length_buggy.cfg`, `extent_overwrite_forgets_drop_buggy.cfg`, `extent_replica_collision_buggy.cfg`, `extent_reflink_rotates_origin_buggy.cfg` (P7-16) |
 | `cas.tla` | 10 | Content-addressed cold-tier index lifecycle (P7-CAS / NOVEL #3) — WriteHot / MigrateToCold / ChunkedMigrateToColdK2 (P7-CAS-4b) / RehydrateOnWrite / DeleteFile / GC (P7-CAS-4 reorder: atomic remove-and-mark-freed) / BuggyGcOldOrderFreePaddrs + BuggyGcOldOrderTryRemove (P7-CAS-4) / AdvanceTxg + RefcountConsistent + NoDanglingColdRef + HotColdReplicasDisjoint + CASReplicasDisjoint + NoOverlapWithinIno + LengthPositive + BirthTxgBound + PaddrFreshness + CASIndexUnique + LiveCASEntriesNotFreed (P7-CAS-4: live cas entries' replicas don't overlap freed_paddrs, modulo the `gc_in_flight` in-flight-GC tolerance). P7-CAS-4b also closed a pre-existing clamp/invariant inconsistency in MigrateToCold's CAS-hit branch via new `EntryAt(h).refcount < MaxRef` precondition. | cas.cfg: 3.23M states, depth 10 / ~5:33 wall (MaxDatasets=2, MaxInos=2, MaxFileBlocks=2, MaxPaddrs=4, MaxHashes=2, MaxTxg=2, MaxReplicasPerEntry=1, MaxKeyIds=1, MaxRef=4). | `cas_migrate_forgets_refbump_buggy.cfg`, `cas_migrate_without_drop_buggy.cfg`, `cas_gc_race_buggy.cfg`, `cas_rehydrate_no_deref_buggy.cfg`, `cas_delete_forgets_deref_buggy.cfg`, `cas_migrate_reuses_hot_paddr_buggy.cfg`, `cas_gc_old_order_silent_skip_buggy.cfg` (P7-CAS-4) |
 | `namespace.tla` | 9 | Per-connection 9P namespaces (P8-NS-1 / NOVEL #8 + P9-9P-2c multi-bind atomicity) — Attach / Detach / Bind / Unbind / ObserveLookup + StartBatch / ApplyNextInBatch / CommitBatch / AbortBatch. Cross-connection mutation isolation: bindings table for connection c only mutates via c's OWN actions (BindingsMatchAuthored). Cross-connection observation isolation: every captured Lookup observation matches the connection's own bindings at observation time (LookupReflectsOwnBindings). Detach clears bindings (DetachClears). Bind cap bounded (BindCapBound). **P9-9P-2c** adds a multi-bind state machine modeling the impl's apply_attach_spec semantics — `EnableMultiBind`-gated action set with snapshot/restore atomicity-on-failure semantics. Two new buggy variants enumerate the canonical rollback failure modes: BuggyMultiBindNoRollback (abort doesn't restore bindings) + BuggyMultiBindTruncateOnly (abort restores only paths that were NONE pre-batch — directly models R93 P2-1). | namespace.cfg: 73984 distinct states / depth 17 (Connections={c1,c2}, Paths={p_root,p_home}, Sources=3, MaxBindsPerConn=2, EnableMultiBind=FALSE — preserved). namespace_multi_bind.cfg: 12560 distinct states / depth 12 (Connections={c1}, EnableMultiBind=TRUE; healthy multi-bind lifecycle). | `namespace_global_bindings_buggy.cfg`, `namespace_detach_leaks_buggy.cfg`, `namespace_unbind_crosstalk_buggy.cfg`, `namespace_lookup_crosstalk_buggy.cfg`, `namespace_multi_bind_no_rollback_buggy.cfg` (depth 7; AbortBatch leaves bindings while authored reverts — fires BindingsMatchAuthored), `namespace_multi_bind_truncate_only_buggy.cfg` (depth 7; AbortBatch restores only NONE-snapshot paths, leaving in-place REPLACE — fires BindingsMatchAuthored on REPLACE'd entries; models R93 P2-1) |
@@ -56,9 +56,10 @@ chapter as specs get wider cross-reference tables).
 | `locks.tla` | 8 | Per-inode advisory lock table (P8-POSIX-7d / ARCH section 11.8; POSIX byte ranges) -- Acquire / Release / ReleaseOwner across `Inos x Owners` with a byte-range overlap predicate. Acquire is non-blocking (refused iff another owner's lock conflicts, the stm_fs_lock STM_EAGAIN primitive; the client retries, 9P2000.L) and REPLACES what its owner held over its range, keeping the pieces of a record it cuts (`CutOut` / `Pieces`): an upgrade, a downgrade or a split. Release trims and splits the owner's records the same way. Invariants: `NoConflictingLocks` (two locks conflict iff they overlap in the same ino, have different owners and at least one is EXCLUSIVE; never both held), `ExclusiveExcludesDifferentOwner`, `OwnLocksNeverRefuse`, `DifferentInosNeverInteract` and `OwnRecordsDisjoint` (one owner's records never overlap). The action property `HeldBytesExact` (replacing `DropsAreReleases`) judges every step at byte level, reading the history variable `last`: after an Acquire the owner holds exactly the asked type on every byte of the range, after a Release nothing there, after a ReleaseOwner nothing anywhere, and every other (ino, owner, byte) holds what it held. No deadlock detection (a waiting client never gets EDEADLK). | locks.cfg: 2,355 distinct states (Inos={i1}, Owners={o1,o2}, MaxOff=2: nesting, partial and abutting ranges). locks_two_inos.cfg: 10,531 distinct (Inos={i1,i2}, MaxOff=1). Both measured 2026-10-29; both fell from the stacking table's 49,152 and 20,992, since an owner's records no longer pile up over one range. An inode is one incarnation: the impl keys records by (dataset_id, ino, si_gen). The earlier bound (two inos, MaxOff=4) never finished (16.6M distinct at 10 minutes, queue growing). | Acquire's buggy variants change only its check (`AcquireRefuses`) and the invariants judge by the healthy `Conflicts`: `locks_owner_check_missing_buggy.cfg` fires `OwnLocksNeverRefuse` (runtime twin test_locks's `locks_same_owner_overlapping_admitted`); `locks_shared_excl_granted_buggy.cfg` fires `NoConflictingLocks`; `locks_ino_blind_buggy.cfg` fires `DifferentInosNeverInteract` (runtime twin `locks_acquire_different_inos_admitted`). `locks_acquire_stacks_buggy.cfg` (Acquire adds its record beside the owner's overlapping ones, the earlier table) fires `OwnRecordsDisjoint` in 2 steps, an exclusive then a shared lock of one owner over one byte: SQLite's EXCLUSIVE-to-SHARED downgrade; runtime twins `locks_downgrade_admits_other_readers` and `locks_sqlite_lock_sequence`. Four change Release, which no invariant can see (a removal never makes a conflict), and fire `HeldBytesExact`: `locks_release_owner_blind_buggy.cfg` (one owner's unlock frees another's lock), `locks_release_ino_blind_buggy.cfg` (the owner's range on every inode), `locks_release_drops_nothing_buggy.cfg` (an unlock leaves the lock held) and `locks_release_exact_only_buggy.cfg` (only a record with exactly the unlock's range goes, the earlier table: SQLite's one two-byte unlock of PENDING and RESERVED); runtime twins `locks_release_drops_only_its_owners_lock_there` and `locks_release_trims_and_splits`. The impl's Release matches without the gen, which only the table's bounds can observe (19-locks, Incarnations). |
 | `fid.tla` | 9 | 9P fid lifecycle (P9-9P-0 / ARCH §10.3 + §11.3.2 stale-fid detection / ROADMAP §12.1). Models the per-connection fid table state machine: Attach / Walk / IOSuccess / IOReject / Clunk / Detach + Free / ReuseAlloc on the inode side. Composes against `inode.tla`'s TupleUniqueAllTime invariant — the spec ASSUMES `(ino, gen)` tuple-uniqueness as a contract (gen strictly increases on ReuseAlloc) and uses it to pin the runtime gate. Headline invariant `IOOnlyAgainstCurrentGen` (BICONDITIONAL): every recorded IO observation has `observed_ok = (cached_gen = current_gen ∧ alive)` AT THE MOMENT OF OBSERVATION — catches BOTH false-positive IOSuccess (confused-deputy attack) AND false-negative IOReject (DoS class). Companion `WalkBindsWithCurrentGen` (every Walk/Attach binds with cached_at_bind = current_at_bind), `ClunkClears` + `DetachClears` (connection-hygiene). audit_io / audit_walk / pending_clear shadows capture the relevant observations atomically so invariants are stable per-record checks. **T0.28 (vote 69)**, gated by `EnableOpenModel`: an open fid holds its inode over every connection, an unlink decides before it writes (`UnlinkDecide`, `UnlinkCommit`), the last clunk or a sweep frees an orphan, a crash drops the opens (section below); `OpenFidKeepsInode` and `OrphanHeldOrLeft`. Out of scope: Twalk multi-component partial-resolution semantics (wire-level invariant; the per-component composition assumes the impl atomically commits OR aborts the entire multi-component walk — partial-bind violation is impl-level, not modelable in the per-component spec); per-connection namespace composition (lives in namespace.tla); lock-release-on-clunk (composes against locks.tla's ReleaseOwner). | fid.cfg: 1.35M distinct states / depth 19 / 14s wall (Connections={c1,c2}, Fids={f1,f2}, Inos={i_root,i_other}, RootIno=i_root, MaxGen=2); the open model off, its count unchanged. fid_open.cfg: 722,969 distinct states (two connections, two fids each, two files beside the root, MaxGen=2; the open model on; healthy). | `fid_io_skips_gen_check_buggy.cfg` (depth 7; IOSuccess admits stale-gen or dead-ino bindings — fires IOOnlyAgainstCurrentGen via either gen-mismatch or alive=FALSE chain), `fid_walk_snapshots_stale_gen_buggy.cfg` (depth 5; Walk binds cached_gen=0 instead of current_gen — fires WalkBindsWithCurrentGen on the audit_walk record), `fid_clunk_leaks_buggy.cfg` (depth 4; Clunk sets pending_clear but leaks the fid — fires ClunkClears), `fid_detach_leaks_buggy.cfg` (depth 4; Detach drops attached but leaks the fid table — fires DetachClears), `fid_io_reject_false_alarm_buggy.cfg` (R91 P2-2; depth 5; IOReject admits cached=current /\ alive — false-negative ESTALE DoS class — fires IOOnlyAgainstCurrentGen via the symmetric direction of the biconditional). The open model's nine: `fid_open_unlink_frees_buggy.cfg` (the shape before T0.28), `fid_open_per_connection_buggy.cfg`, `fid_open_trusts_look_buggy.cfg`, `fid_open_create_late_buggy.cfg`, `fid_open_sweep_blind_buggy.cfg` fire OpenFidKeepsInode; `fid_open_clunk_leaks_buggy.cfg`, `fid_open_detach_leaks_buggy.cfg`, `fid_open_no_recheck_buggy.cfg`, `fid_open_crash_forgets_buggy.cfg` fire OrphanHeldOrLeft |
 | `left_list.tla` | T0.28 | The list a dataset's sweeps of left orphans work from (reference/16, "What a crash leaves"; section below): its two parts of `Cap` entries, the scan that goes on and the one from the start, orphans no free takes, ones somebody has open, closes that list one late, a sweep that ends after `Bound` that stay. `NoneForgotten`, `TriesOnce`, `ScansFew`, `FullTriesAll`; liveness `AllThatCanGo`. | left_list.cfg: 6,947,961 distinct states (N=4, Cap=2, Bound=2; healthy). left_list_live.cfg: 154,046 (N=3, Cap=1, Bound=1, with the liveness; healthy). | `left_list_scan_waits_buggy.cfg` fires AllThatCanGo, `left_list_forgets_buggy.cfg` NoneForgotten, `left_list_offers_again_buggy.cfg` and `left_list_scans_on_buggy.cfg` TriesOnce, `left_list_scan_first_buggy.cfg` ScansFew, `left_list_no_second_scan_buggy.cfg`, `left_list_one_scan_buggy.cfg`, `left_list_close_late_buggy.cfg`, `left_list_counts_held_buggy.cfg` and `left_list_head_only_buggy.cfg` FullTriesAll |
-| `left_two.tla` | T0.28 | Sweeps of left orphans beside each other (reference/16, "What a crash leaves"; section below): refused ops' full sweeps and small ones, what each has in hand, what a free that failed says to whom, and the counter an op asks before it answers. `AnswersTrue`, `NoneForgotten`. | left_two.cfg: 1,609,568 distinct states / depth 69 (three sweeps, two orphans, under symmetry; healthy). | seven, each fires AnswersTrue: `left_two_no_hands_buggy.cfg`, `left_two_upto_buggy.cfg`, `left_two_no_counter_buggy.cfg`, `left_two_read_after_buggy.cfg`, `left_two_gone_quiet_buggy.cfg`, `left_two_later_ticks_buggy.cfg`, `left_two_settle_tick_buggy.cfg` |
+| `left_two.tla` | T0.28 | Sweeps of left orphans beside each other (reference/16, "What a crash leaves"; section below): refused ops' full sweeps and small ones, what each has in hand, what a free that failed says to whom, and the counter an op asks before it answers. `AnswersTrue`, `NoneForgotten`. | left_two.cfg: 1,683,645 distinct states (three sweeps, two orphans, under symmetry; healthy). | eight, each fires AnswersTrue: `left_two_gone_early_buggy.cfg`, `left_two_no_hands_buggy.cfg`, `left_two_upto_buggy.cfg`, `left_two_no_counter_buggy.cfg`, `left_two_read_after_buggy.cfg`, `left_two_gone_quiet_buggy.cfg`, `left_two_later_ticks_buggy.cfg`, `left_two_settle_tick_buggy.cfg` |
 | `admit_room.tla` | 9 | What a refused op's "no room" rests on (reference/31, "Refusal and the pressure commit"; section below): ops and a migrate that share an epoch's room, the commit a refused one makes, and who is admitted after it. `AnswersTrue`, `ClaimStands`, `Ends`. | admit_room.cfg: 27,642 distinct states (three ops and a migrate); admit_room_live.cfg: 2,784 (`Ends`). | `admit_room_let_go_buggy.cfg`, `admit_room_no_commit_buggy.cfg`, `admit_room_mig_shared_buggy.cfg` (AnswersTrue), `admit_room_outside_buggy.cfg` (ClaimStands), `admit_room_mig_again_buggy.cfg` (Ends) |
 | `free_steps.tla` | 9 | The free of an orphan whose records fit no commit at once (reference/16, "A free in steps"; section below): steps with commits, opens by number, the creator's naming and crashes between them. `OpenWhole`, `NamedWhole`, `NoneLeaks`, `StepsFew`; liveness `Goes`. | free_steps.cfg: 1,304 distinct states (nine records, five writes an epoch, two fids, two crashes); free_steps_live.cfg: 981 (`Goes`). | `free_steps_no_raise_buggy.cfg`, `free_steps_raise_late_buggy.cfg` and `free_steps_asked_before_buggy.cfg` fire OpenWhole, `free_steps_keeps_hold_buggy.cfg` NamedWhole, `free_steps_own_first_buggy.cfg` NoneLeaks, `free_steps_one_by_one_buggy.cfg` StepsFew, `free_steps_whole_buggy.cfg` Goes |
+| `data_nonce.tla` | 9 | What a data write is sealed under, and when its blocks may be written again (reference/01, "Nonce construction"; section below): writers that reserve, seal, are refused or indexed, commits between any of their steps, cold chunks, crashes and mounts. `NonceOnce`, `Opens`, `OpensAfterCrash`. | data_nonce.cfg: 2,203,192 distinct states, blocks and writers alike (two blocks, two writers, four generations, two writes a mount, one crash). | `data_nonce_no_serial_buggy.cfg`, `data_nonce_no_claim_buggy.cfg` and `data_nonce_chunk_back_buggy.cfg` fire NonceOnce, `data_nonce_drop_back_buggy.cfg` OpensAfterCrash |
 | `pool_order.tla` | T0.28 | What a request the pool has no room for is owed by its connection (reference/29, CF2-I9; section below): requests popped in order and run beside each other, closes that give room back, closes that write an attribute and requests that set several things, which have one try. `NoRoomIsAfterTheCloses`; liveness `AllAnswered`. | 26,485 distinct states (four requests, two workers, with the liveness; healthy). | `pool_order_no_retry_buggy.cfg`, `pool_order_looks_late_buggy.cfg`, `pool_order_attr_runs_buggy.cfg` (NoRoomIsAfterTheCloses), `pool_order_any_close_buggy.cfg` (AllAnswered) |
 | `writeback.tla` | 8 | The dirty buffer of one mount's inodes (reference/26): ranges written and not yet on disk, read first, flushed as fresh extents, promoted by a commit, lost by a crash. `ReadHidesFlushOrder`: a read returns the latest write whichever side of a flush it lies; `PaddrUniquenessAcrossCommitted`; `DroppedIsReported`: a run no flush can write is dropped, and its inode's next fsync reports it; `HeldIsNeverDropped`: never the bytes an inline file's move to extents took out of the committed state. | `writeback_small.cfg` 132010 distinct states; `writeback_seq3.cfg` 2246636; `writeback.cfg` (HEAVY) 224683205 | five: `drop_held`, `drop_silently`, `evict_silently`, `flush_reuses_paddr`, `read_skips_buffer` |
 | `btree.tla` | 9.6 | The metadata tree's incremental copy-on-write commit, one root over two leaves: only the dirty path is copied, the root is published last, a crash before it reverts, only unreachable nodes are freed (section below). | 144 distinct states | `btree_partial_cow_buggy.cfg`, `btree_early_publish_buggy.cfg`, `btree_over_free_buggy.cfg` |
@@ -74,7 +75,7 @@ chapter as specs get wider cross-reference tables).
 | `slate.tla` | 9 | The slate daemon's synthetic files (`docs/SLATE-DESIGN.md`): `/version` only grows, events are dispatched in the order written (`EventFIFO`), and `connected`, the socket and each panel's path change together (`ConnectionAtomic`, `PanelPathConsistent`). | 153 distinct states | `slate_version_decrements_buggy.cfg`, `slate_event_reorder_buggy.cfg`, `slate_connection_split_buggy.cfg`, `slate_disconnect_keeps_path_buggy.cfg` |
 
 The live inventory is what `python3 tools/tlc-matrix.py lint` prints
-(2026-12-25: 493 cfgs over 66 modules, 182 clean and 311 mutants and
+(2026-12-25: 498 cfgs over 67 modules, 183 clean and 315 mutants and
 witnesses; 52 HEAVY, 10 of them RELEASE). Each push runs every cfg but
 the HEAVY: a mutant must stop on its EXPECT line (run with the invariant it
 names and `TypeOK` alone, so the workers' order picks no other; a "fires X
@@ -164,8 +165,9 @@ step 0 + spec's three).
 - `NoOrphanOnCommit` — committed trees reference only
   currently-allocated paddrs.
 - `RefcountMonotonicOnRef` — `stm_alloc_ref` only increases.
-- `NonceNeverReused` -- no paddr is written twice in one generation.
-  `Write` records a write under a reservation; `Unreserve` (a
+- `NonceNeverReused` -- no paddr is written twice in one generation, by
+  writes without a serial, as a cold chunk's (a data write's nonce is
+  `data_nonce.tla`'s). `Write` records a write under a reservation; `Unreserve` (a
   reservation going back free at once, not PENDING) is guarded by
   `UnreserveChecksWritten`. `allocator_unreserve_after_write_buggy.cfg`
   drops the guard, and TLC finds the reuse.
@@ -990,6 +992,26 @@ violated.
 Spec-to-code: `src/alloc/alloc.c::stm_alloc_set_device_id` +
 `stm_alloc_reserve` stamping device_id into paddr's top 16 bits.
 
+### `data_nonce.tla` — a serial for each data write
+
+- `NonceOnce` — no nonce is sealed under twice, though a refused write's
+  block is free again at once, in the same generation (the code keeps those of a
+  write outside a drain until a commit, which is one of the model's behaviours).
+- `Opens`, `OpensAfterCrash` — a record's block holds what was sealed under
+  that record's nonce, for the live records and for those of the last commit.
+
+Four mutants: no serial (what a refused write leaves is sealed over under the
+same nonce), a mount that claims no generation of its own (it writes in the one
+that the writes before the crash had, and counts from one again), a refused cold
+chunk that is free at once (its serial is always zero), and a block that a record
+named and that is free at once (a crash brings back a record whose block holds
+something else).
+
+Spec-to-code: `src/sync/sync.c::sync_write_encrypt_store_piece` (Seal),
+`sync_write_reserve_rollback` (Refused; a chunk's is
+`cas_chunk_encrypt_and_write_locked`'s caller), `sync_write_index_commit_locked`
+(Indexed), `src/extent/extent.c::build_nonce`.
+
 ### `device_lifecycle.tla` — roster state machine
 
 - `RosterMonotonic` — `device_count` grows; REMOVED slots persist.
@@ -1360,7 +1382,7 @@ the entries; crash/commit boundaries (covered by quorum.tla).
 Models the snapshot LIFECYCLE for a single dataset's snapshot
 chain — Create / Delete / Hold / Release / Write — capturing
 ARCH §8.5's load-bearing properties without yet diving into the
-block-level dead-list mechanics (separate spec).
+question which blocks go back (`dead_tree.tla`).
 
 P7-8 extended the spec with a separate `sync_gen` counter
 (modeling `sync.current_gen` from the impl) distinct from the
@@ -1426,7 +1448,7 @@ Actions:
   bump `most_recent_snap` and `current_txg`. ARCH §8.5.3 O(1).
   P7-8: `sync_gen` is captured but NOT bumped at create.
 - `SnapshotDelete(s)` — mark s ABSENT. Refused (fixed policy)
-  if `snap_held[s]`. Block-level dead-list mechanics deferred.
+  if `snap_held[s]`. What goes back then: `dead_tree.tla`.
 - `SnapshotHold(s) / SnapshotRelease(s)` — toggle hold flag.
   Held snaps refuse delete.
 
@@ -1479,8 +1501,8 @@ follow-on chunk under `src/snapshot/` (or alongside
 (no format break) per ARCH §5.6 + §8.5.2.
 
 Out of scope for `snapshot.tla`:
-- Block-level reachability + dead-list correctness (ARCH §8.5.5);
-  separate spec needed for the block model.
+- Which blocks a snapshot names and when one goes back (ARCH §8.5.5):
+  `dead_tree.tla`.
 - Snapshot rollback MECHANISM (ARCH §8.10) — Phase 9.7 spec. TLY-A5
   models only the rollback admission gate.
 - Multi-dataset snapshot indexing; spec covers a single dataset's
@@ -1647,86 +1669,52 @@ Out of scope for `clone.tla`:
   dependency".
 - Forest invariant for clones — composes with dataset.tla.
 - Snapshot chain ordering — covered by snapshot.tla.
-- Block-level COW divergence after clone — dead-list spec
+- Block-level COW divergence after clone — `dead_tree.tla`'s
   territory.
 - Cross-dataset reflinks (ARCH §8.6.3) — separate.
 
-### `dead_list.tla` — block-level dead-list maintenance (P6-deadlist)
+### `dead_tree.tla` — what only snapshots name (votes 53, 55)
 
-Models block-level reachability + per-snapshot dead-list incremental
-maintenance during COW + ZFS-style snapshot delete. Closes ROADMAP
-§9.2 exit criterion #2 (snap delete proportional to blocks freed,
-not total tree).
+One dataset, its blocks, and its snapshots numbered in the order they were
+taken. A block carries `born`, the newest number when it was written; dropped
+from the live tree it gets `died`, the newest number at the drop. The code writes
+generations for the numbers, the capture's own for a snapshot's.
 
-The algorithm:
+Actions, each a commit:
 
-- Each block is added to live_blocks at `WriteBlock`.
-- `OverwriteBlock(b)` (COW) removes b from live_blocks. If a
-  most-recent snapshot exists, b is APPENDED to that snap's
-  dead-list. If no snap exists, b is freed immediately.
-- `SnapDelete(s)` partitions S's dead-list:
-  - `unique = snap_dead[s] − successor.snap_dead` → freed.
-  - `surviving = snap_dead[s] ∩ successor.snap_dead` → migrated to
-    predecessor's dead-list (predecessor takes responsibility on
-    its eventual delete). If no predecessor, surviving is dropped
-    (successor still tracks them).
+- `Write(b)`.
+- `Drop(b)` -- with no PRESENT snapshot in `(born, last]` the block is free at
+  once, else it gets its entry (`stm_snapshot_index_overwrite_block` and its
+  siblings).
+- `Take`.
+- `Delete(s)` -- marks s, and frees nothing (`stm_snapshot_delete`).
+- `Collect(s)` -- frees one entry nobody holds, or goes on to the next death;
+  `reached[s]` is the cursor in the record (`stm_snapshot_collect`).
+- `Rollback(s)` -- the newer snapshots end, s's live tree comes back, the entries
+  of blocks that live again are struck, everything born since is freed
+  (`stm_snapshot_rollback_lists` and the walks of fs.c).
 
 Invariants:
 
-- `TypeOK`.
-- `BlocksTrackedSomewhere` — every block in `used` is in
-  `live_blocks`, `freed`, or some present snap's dead-list. The
-  load-bearing invariant: blocks aren't lost.
-- `NoDoubleFree` (= `NoDeadListContainsFreed`) — `freed` and
-  `snap_dead[s]` are disjoint for every present snap. Prevents a
-  freed block from being re-freed via subsequent SnapDelete.
-- `LiveDisjointFromDead` — live blocks aren't in any dead-list.
-- `LiveDisjointFromFreed` — live blocks aren't freed.
-- `FreedDisjointFromDead` — freed blocks aren't in any dead-list
-  (PRESENT or ABSENT).
-- `SnapIdMonotonic` — ids only grow.
+- `NothingHeldIsFree` -- a freed block is in no live tree and no view.
+- `EntrySaysWho` -- a snapshot's view holds a dropped block exactly when the two
+  numbers say so. The rest rests on it.
+- `OneOwner` -- live, listed and freed exclude each other: no double free.
+- `NothingLost` -- every block written is one of the three.
+- `NothingKept` -- when no delete owes anything, every entry has a holder: no leak.
+- `ViewIsWhole` -- what a view names is live or listed.
 
-CONSTANTS:
+The mutants: a drop frees what is held (`drop_frees_held`) or makes no entry
+(`drop_forgets`); a delete's collector frees all that died under s
+(`delete_frees_list`), or is never started (`delete_owes_nothing`); the collector asks
+only the number below its own for a holder (`collect_one_gap`), goes on from a
+death it has not finished (`collect_leaves_some`), or ends after the death its
+snapshot was taken at (`collect_stops_at_own`); a rollback leaves the entry of a block
+that lives again (`rollback_keeps_entry`) or does not free what was born since
+(`rollback_forgets_new`).
 
-- `MaxBlocks ≥ 1` — bound on block ids.
-- `MaxSnaps ≥ 1` — bound on snapshot ids.
-- `BuggyOverwriteForgetsDead` — Overwrite removes from live without
-  tracking → BlocksTrackedSomewhere fires.
-- `BuggyDeleteForgetsFree` — SnapDelete clears snap_dead[s] without
-  freeing unique → BlocksTrackedSomewhere fires.
-- `BuggyMergeIncludesFreed` — merge step carries ALL of S's
-  dead-list (including just-freed) into predecessor → NoDoubleFree
-  fires (block in both freed and pred.snap_dead).
-
-Actions:
-
-- `WriteBlock(b)` — allocate b, add to live.
-- `OverwriteBlock(b)` — COW: live → most_recent_snap.dead (or freed
-  if no snap).
-- `SnapCreate` — bump next_snap_id, mark PRESENT, become
-  most_recent_snap.
-- `SnapDelete(s)` — incremental free + merge per the algorithm
-  above.
-
-Out of scope:
-
-- Snapshot lifecycle (chain integrity, holds) — covered by
-  `snapshot.tla`.
-- Multi-snap-holding (a block held by ≥2 snaps' dead-lists at
-  once). The spec models single-dead-list ownership: each COW puts
-  the block in exactly one snap's dead. A future spec extension
-  could model multi-holding for tighter `BuggyForgetMerge` /
-  `BuggyAlwaysFreeAll` proofs (those didn't fire in the bounded
-  single-ownership model).
-- Persistent dead-list bytes — engineering chunk for the C impl.
-
-C impl status: P6-deadlist landed at `18b9289` + R33 close
-`d4efeeb`. `stm_snapshot_index_overwrite_block` realizes
-`OverwriteBlock`; the modified `stm_snapshot_delete` realizes
-`SnapDelete` under the single-ownership simplification (surviving
-= ∅ ⇒ all of S.dead frees). Persistence extends the snapshot value
-with `le32 dead_count + le64 paddrs[N]`; cap STM_SNAP_DEAD_LIST_MAX
-= 256. STM_UB_VERSION 10 → 11.
+Out of scope: holds and the chain (`snapshot.tla`), clones (`clone.tla`,
+`clone_refs.tla`), counts of cold references (`cold_rollback.tla`).
 
 ### `extent.tla` — per-(dataset, ino) extent layout (P7-1 entry; P7-2 C impl + P7-3 persistence landed)
 
@@ -1734,11 +1722,11 @@ Models the LOGICAL extent layer that connects datasets (the
 namespace P6 built) to actual stored bytes. Entry chunk for
 Phase 7. Sibling specs:
 
-- `allocator.tla` — paddr nonce-uniqueness via `NoReuseInSameGen`
-  (extent.tla treats paddrs as fresh from the allocator).
-- `dead_list.tla` — extent.tla's Overwrite is the C-impl trigger
-  for dead_list.tla's `OverwriteBlock(paddr)` on each dropped
-  extent's paddr.
+- `allocator.tla` — `NoReuseInSameGen` (extent.tla treats paddrs as
+  fresh from the allocator).
+- `data_nonce.tla` — the nonce of a data write.
+- `dead_tree.tla` — extent.tla's Overwrite is the C-impl trigger
+  for dead_tree.tla's `Drop` on each dropped extent's paddr.
 - `metadata_nonce.tla` — multi-device paddr stamping.
 
 Actions:
@@ -1756,10 +1744,8 @@ Actions:
   the boundary (`off < new_size < off + len`), it is REPLACED
   by a shrunk extent at the same off, `len = new_size - off`,
   encrypted under a FRESH replica set (`new_replicas \cap
-  used_paddrs = {}`), `gen = current_txg`. Re-encrypting under
-  fresh paddrs prevents `(paddr, gen)` reuse: the original full
-  ciphertext and the new shrunk-prefix's plaintext would
-  otherwise share a nonce. The C impl realizes this via
+  used_paddrs = {}`), `gen = current_txg`. The C impl seals the
+  prefix under a serial of its own and realizes this via
   `stm_sync_truncate` (read+decrypt+re-encrypt+drop-route).
 - `DeleteFile(ds, ino)` — drop all extents for (ds, ino).
 - `Reflink(src, dst_ds, dst_ino, dst_off)` — **P7-16**: insert a
@@ -1859,7 +1845,7 @@ shadow swap, structural validator); sync.c wire-in via
 extended `build_uberblock`. Dropped paddrs from Overwrite /
 Truncate / DeleteFile flow back to the caller via
 `out_dropped_paddrs[]`; the caller routes each through
-`stm_snapshot_index_overwrite_block` to compose with dead_list.tla
+`stm_snapshot_index_overwrite_block` to compose with dead_tree.tla
 — that production wiring lands with P7-4 (sync.c COW path
 integration). Reference doc: `reference/14-extent.md`.
 
@@ -2451,8 +2437,10 @@ of `back` alone, which may be its own.
 Many ops may be refused at once where one orphan holds the room, and small
 sweeps run beside them. Here the list holds all, and three sweeps, each a
 refused op's or a small one, go on for ever. An orphan is on the list, or in
-the `hand` of the sweep that took it until that settles it; the free itself
-is one step, for a second free waits at the inode's pin. The code compares
+the `hand` of the sweep that took it until that settles it. The free is two
+steps under the inode's pin: the inode goes, and then its blocks are given
+back. A second free waits there, also where it finds the inode gone
+(`stm_inode_pin_wait`). The code compares
 ticks; the model keeps for each time the sweeps that began `since`, which
 has no end to count to. `stays` are orphans no free takes.
 
@@ -2460,7 +2448,11 @@ has no end to count to. `stays` are orphans no free takes.
   there was as it was refused has been tried with a commit since, and stayed.
 - `NoneForgotten`: an orphan is listed once, or in a hand.
 
-The seven mutants: nobody is offered what others have in hand; only what
+The eight mutants: a sweep that finds the inode gone does not wait for the
+blocks (as the code was until 2026-12-25, where the model had the free as one
+step: the sweep that had the orphan in hand struck it off while the one it was
+offered to was freeing it, and CI saw a third op answer that there is no
+room); nobody is offered what others have in hand; only what
 they took before the sweep had nothing else left, so one put back and taken
 again is tried by nobody for it; the op starts again for its own frees only;
 it reads the counter after it was refused; a sweep that finds an orphan

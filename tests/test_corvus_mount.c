@@ -54,6 +54,7 @@
 #include <stratum/scrub.h>
 #include <stratum/send_recv.h>
 #include <stratum/snapshot.h>
+#include <stratum/snapshot_testing.h>
 #include <stratum/super.h>
 #include <stratum/sync.h>
 #include <stratum/sync_testing.h>
@@ -4300,6 +4301,27 @@ static void r3_fail_third_piece(void *ctx)
         stm_bdev_inject_fail_after(stm_fs_bdev_for_test(g_r3_fs), 1);
 }
 
+/* The place that r3_refuse_third_place took from the device, in bytes. */
+static uint64_t g_r3_lo, g_r3_hi;
+
+/* Refuses the third piece its place, however it is written there. */
+static void r3_refuse_third_place(void *ctx, bool is_write, uint64_t offset, size_t len)
+{
+    if (!is_write || g_r3_writes != 2 || g_r3_hi != 0u || len % 4096u == 0u) return;
+    g_r3_lo = offset;
+    g_r3_hi = offset + len;
+    stm_bdev_inject_write_range(ctx, g_r3_lo, g_r3_hi);
+}
+
+/* After the second piece's device write: the device takes no more. */
+static void r3_refuse_from_third_piece(void *ctx)
+{
+    (void)ctx;
+    if (++g_r3_writes == 2)
+        stm_bdev_inject_write_range(stm_fs_bdev_for_test(g_r3_fs), 0,
+                                    UINT64_C(1) << 30);
+}
+
 /* A direct write (a megabyte or more) over the whole of an older pool's
  * cold record over the recordsize, C of r3_big_edges' file: the cover's
  * edges are in the records beside it, and its split meets C inside. A
@@ -4591,11 +4613,13 @@ STM_TEST(corvus_direct_write_from_inside_a_big_cold_record_failing_part_way_keep
 /* A buffered write over the last block before C and C's first block: the
  * cover's upper edge is inside C, so the edge promotes C and the run's
  * pieces end at C's first piece. A second run, near the file's end, makes
- * the third piece, which fails; the commit after it lands that run. C's
- * blocks past its first keep their old bytes. */
-STM_TEST(corvus_buffered_write_ending_inside_a_big_cold_record_keeps_its_tail) {
+ * the third piece. Refused its place, it lands elsewhere in the same commit; on a
+ * device that takes nothing more it fails the commit, and the one after lands
+ * it. C's blocks past its first keep their old bytes. */
+static void r4_buffered_ends_inside_big(const char *name, bool outage)
+{
     seal_pool sp;
-    if (!seal_pool_open_sz(&sp, "r4bufin", UINT64_C(1) << 30,
+    if (!seal_pool_open_sz(&sp, name, UINT64_C(1) << 30,
                            UINT64_C(128) << 20)) return;
     const size_t LEN = (size_t)64 << 20;
     uint8_t *old = malloc(LEN), *want = malloc(LEN);
@@ -4611,18 +4635,41 @@ STM_TEST(corvus_buffered_write_ending_inside_a_big_cold_record_keeps_its_tail) {
     STM_ASSERT_OK(stm_fs_write(sp.fs, sp.sib.ds, f, far, want + far, 100u));
     g_r3_writes = 0;
     g_r3_fs = sp.fs;
+    g_r3_lo = g_r3_hi = 0;
+    stm_bdev *d = stm_fs_bdev_for_test(sp.fs);
+    const stm_bdev_io_observer ob = { .fn = r3_refuse_third_place, .ctx = d };
+    if (!outage) stm_bdev_set_io_observer_for_test(d, &ob);
     stm_sync_set_write_phase2_hook_for_test(stm_fs_sync(sp.fs),
-                                            r3_fail_third_piece, NULL);
-    STM_ASSERT_ERR(stm_fs_commit(sp.fs), STM_EIO);
+                                            outage ? r3_refuse_from_third_piece
+                                                   : r3_count_piece, NULL);
+    const stm_status cs = stm_fs_commit(sp.fs);
     stm_sync_set_write_phase2_hook_for_test(stm_fs_sync(sp.fs), NULL, NULL);
-    STM_ASSERT_EQ(stm_bdev_inject_fired_count(stm_fs_bdev_for_test(sp.fs)), 1u);
-    STM_ASSERT_OK(stm_fs_commit(sp.fs));
+    stm_bdev_set_io_observer_for_test(d, NULL);
+    STM_ASSERT_TRUE(g_r3_writes >= 2);
+    STM_ASSERT_EQ(cs, outage ? STM_EIO : STM_OK);
+    if (!outage) {
+        stm_extent_record e;
+        STM_ASSERT_OK(stm_extent_lookup_at(stm_sync_extent_index(stm_fs_sync(sp.fs)),
+                                           sp.sib.ds, f, far, &e));
+        STM_ASSERT_TRUE(g_r3_hi != 0u);
+        STM_ASSERT_TRUE(stm_paddr_offset(e.paddrs[0]) * 4096u >= g_r3_hi);
+    }
+    stm_bdev_inject_write_range(d, 0, 0);
+    if (outage) STM_ASSERT_OK(stm_fs_commit(sp.fs));
     STM_ASSERT_OK(stm_fs_fsync(sp.fs, sp.sib.ds, f, NULL));
     r4_cold_check(&sp, "u64", want, lo - STM_FS_RECORDSIZE_MAX,
                   c.len + 2u * STM_FS_RECORDSIZE_MAX);
     free(old);
     free(want);
     seal_pool_close(&sp);
+}
+
+STM_TEST(corvus_buffered_write_ending_inside_a_big_cold_record_keeps_its_tail) {
+    r4_buffered_ends_inside_big("r4bufin", false);
+}
+
+STM_TEST(corvus_buffered_write_inside_a_big_cold_record_outlives_an_outage) {
+    r4_buffered_ends_inside_big("r4bufout", true);
 }
 
 /* ========================================================================= */
@@ -5600,7 +5647,7 @@ STM_TEST(corvus_promote_goes_again_when_its_key_is_pruned_under_it) {
 }
 
 /* A wedge while the promote wrote: STM_EWEDGED, the record is still the
- * COLD one it was, and the parts' blocks went back (PENDING), none kept. */
+ * COLD one it was, and the parts' blocks went back, free at once, none kept. */
 STM_TEST(corvus_promote_swaps_nothing_once_the_handle_wedged) {
     seal_pool sp;
     if (!seal_pool_open(&sp, "o1bwg")) return;
@@ -5623,7 +5670,7 @@ STM_TEST(corvus_promote_swaps_nothing_once_the_handle_wedged) {
            (long long)(a1 - a0), (long long)(p1 - p0),
            (unsigned long long)o1b_blocks(LEN));
     STM_ASSERT_EQ(a1, a0);
-    STM_ASSERT(p1 >= p0 + o1b_blocks(LEN));
+    STM_ASSERT_EQ(p1, p0);
     STM_ASSERT_EQ(h.calls, 1);
     stm_extent_record r = o1b_rec_at0(&sp, sp.sib.ds, f);
     STM_ASSERT_EQ(r.kind, STM_EXTENT_KIND_COLD);
@@ -5914,14 +5961,14 @@ static void o1b_acct_case(int mode)
         STM_ASSERT_EQ(h.calls, 1);
         STM_ASSERT_EQ(h.gen1, h.gen0);
         STM_ASSERT_EQ(a1, a0);                       /* nothing kept */
-        STM_ASSERT(p1 >= p0 + NB);                   /* rolled back */
+        STM_ASSERT_EQ(p1, p0);                       /* rolled back */
         break;
     case O1B_ACCT_PRUNE:
         STM_ASSERT_OK(rc);
         STM_ASSERT_EQ(h.calls, 2);
         STM_ASSERT_EQ(h.gen1, h.gen0);
         STM_ASSERT(a1 >= a0 + NB && a1 <= a0 + NB + 1u);  /* one record */
-        STM_ASSERT(p1 >= p0 + NB);                   /* try 1 rolled back */
+        STM_ASSERT_EQ(p1, p0);                       /* try 1 rolled back */
         break;
     case O1B_ACCT_COMMIT:
         STM_ASSERT_OK(rc);
@@ -5933,7 +5980,7 @@ static void o1b_acct_case(int mode)
         STM_ASSERT_ERR(rc, STM_EIO);
         STM_ASSERT_EQ(h.calls, 0);
         STM_ASSERT_EQ(a1, a0);
-        STM_ASSERT(p1 >= p0 + NB);
+        STM_ASSERT_EQ(p1, p0 + NB);    /* a device refused them: the next try lies elsewhere */
         break;
     }
     STM_ASSERT_OK(stm_fs_commit(sp.fs));
@@ -6712,8 +6759,8 @@ STM_TEST(corvus_cover_promote_goes_again_when_a_commit_closes_its_gen) {
 /* The key pruned under every unlocked try of the covering promote: four
  * tries, then the locked body (no seam call) promotes under the key
  * CURRENT at its end, holding s->lock: of the five chunk reads only its
- * one finds the lock held, and so does its write, the HOT record's only
- * one (the tries' blocks went PENDING). */
+ * one finds the lock held, and so does its write, the last of five to the
+ * HOT record's place, which each try gave back. */
 STM_TEST(corvus_cover_promote_runs_fully_locked_once_every_try_lost_its_key) {
     seal_pool sp;
     if (!seal_pool_open(&sp, "o2ex")) return;
@@ -6762,7 +6809,7 @@ STM_TEST(corvus_cover_promote_runs_fully_locked_once_every_try_lost_its_key) {
     STM_ASSERT_EQ(h.pruned, (size_t)4);
     STM_ASSERT_EQ(kt.reads, 5);
     STM_ASSERT_EQ(kt.held_reads, 1);
-    STM_ASSERT_EQ(kt.writes, 1);
+    STM_ASSERT_EQ(kt.writes, 5);
     STM_ASSERT_EQ(kt.held_writes, 1);
     stm_extent_record r = o1b_rec_at0(&sp, sp.sib.ds, f);
     STM_ASSERT_EQ(r.kind, STM_EXTENT_KIND_HOT);

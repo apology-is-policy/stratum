@@ -383,6 +383,13 @@ static stm_status write_sync(stm_bdev *d, uint64_t offset, const void *buf,
     io_observe(d, true, offset, len);
     if (atomic_load_explicit(&d->inject_writes_erofs, memory_order_relaxed))
         return STM_EROFS;
+    if (atomic_load_explicit(&d->inject_writes_thin, memory_order_relaxed)) {
+        const uint8_t *p = buf;
+        if (p[0] != 0u || memcmp(p, p + 1, len - 1u) != 0) return STM_ENOSPC;
+    }
+    if (offset < atomic_load_explicit(&d->wr_hi, memory_order_relaxed) &&
+        offset + len > atomic_load_explicit(&d->wr_lo, memory_order_relaxed))
+        return STM_EIO;
 #endif
     if (inject_should_fail(d)) return STM_EIO;
     atomic_fetch_add_explicit(&d->io_writes, 1, memory_order_relaxed);
@@ -657,6 +664,19 @@ uint32_t stm_bdev_inject_fired_count(const stm_bdev *d)
 void stm_bdev_inject_writes_read_only(stm_bdev *d, bool on)
 {
     if (d) atomic_store_explicit(&d->inject_writes_erofs, on, memory_order_relaxed);
+}
+
+void stm_bdev_inject_writes_thin(stm_bdev *d, bool on)
+{
+    if (d) atomic_store_explicit(&d->inject_writes_thin, on, memory_order_relaxed);
+}
+
+void stm_bdev_inject_write_range(stm_bdev *d, uint64_t lo, uint64_t hi)
+{
+    if (!d) return;
+    if (lo >= hi) lo = hi = 0u;
+    atomic_store_explicit(&d->wr_lo, lo, memory_order_relaxed);
+    atomic_store_explicit(&d->wr_hi, hi, memory_order_relaxed);
 }
 
 void stm_bdev_inject_read_fail_after(stm_bdev *d, int64_t n_reads)

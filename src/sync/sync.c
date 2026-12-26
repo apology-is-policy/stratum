@@ -59,6 +59,7 @@
 #include <stratum/snapshot.h>
 #include <stratum/super.h>
 #ifdef STRATUM_BUILD_TESTING_HOOKS
+#include <stratum/snapshot_testing.h>
 #include <stratum/sync_testing.h>
 #endif
 
@@ -184,12 +185,10 @@ _Static_assert(STM_SYNC_WRAPPED_KEY_LEN <= STM_KEYSCHEMA_WRAPPED_MAX,
  *
  * Invalidation-free for BOTH extent kinds:
  *   - COLD: content-addressed -> content_hash is a stable key.
- *   - HOT:  copy-on-write + a strictly-monotonic per-commit gen, so
- *           (paddrs[0], gen) is the same pair the AEAD nonce is built
- *           from -- the FS already guarantees it unique for the pool's
- *           lifetime (nonce reuse would break AEGIS). A CoW overwrite
- *           writes a NEW (paddr|gen); a freed paddr can only be reused
- *           at a strictly-greater gen. So a key never names two plaintexts.
+ *   - HOT:  (paddrs[0], gen, serial) is what the AEAD nonce is built from,
+ *           and each data write has a serial of its own (extent.h), so a key
+ *           never names two plaintexts, whatever the allocator hands out
+ *           again.
  * Both identities canonicalize to a 32-byte key + a kind tag, so one
  * cache + key space serves HOT, COLD, and snap-view reads. */
 /* #343 sizing (measured 2026-07-08, on-device go build). 16 slots hit ~51%
@@ -268,7 +267,7 @@ _Static_assert(STM_EXTENT_HASH_LEN == STM_CAS_HASH_LEN,
  * the extent write path (above the cache impl) write-populates it. */
 static void dcache_drain(stm_sync *s);
 static void dcache_key_hot(uint8_t out[STM_CAS_HASH_LEN],
-                           uint64_t paddr0, uint64_t gen);
+                           uint64_t paddr0, uint64_t gen, uint64_t serial);
 static void dcache_insert(stm_sync *s, const uint8_t key[STM_CAS_HASH_LEN],
                           uint8_t kind_tag,
                           const uint8_t *plaintext, size_t len,
@@ -339,6 +338,13 @@ struct stm_sync {
     bool       dirty_guard;
     bool       draining;
     pthread_t  drainer;
+    /* The range where a device refused this drain's write, and the block behind what
+     * takes none there, or 0 (stm_sync_drain_pass). */
+    _Atomic uint64_t drain_refused_at, drain_refused;
+    /* The ranges this drain left that wait for a commit (stm_sync_drain_spent). */
+    _Atomic uint64_t drain_spent;
+    /* The data writes sealed since the open: the last one's serial (extent.h). */
+    _Atomic uint64_t write_serial;
 
     /* Told whenever the handle wedges (stm_sync_set_wedge_hook). */
     stm_sync_wedge_fn wedge_fn;
@@ -686,7 +692,9 @@ struct stm_sync {
      * normalized) prototype of the last uberblock THIS SESSION durably
      * wrote. A commit whose would-be prototype is content-identical
      * (mod ub_gen/ub_txg/ub_final_gen — see
-     * ub_content_equal_masked) skips all I/O and gen advancement.
+     * ub_content_equal_masked) skips all I/O and gen advancement,
+     * but for one that a damaged node found since the last wants
+     * (stm_snapshot_index_wants_commit).
      * Invalid at open/create — the first commit of a session never
      * skips (reconstructing a comparable prototype from a scanned UB
      * would drag per-device identity + mount-claim gen complexity in
@@ -721,6 +729,9 @@ struct stm_sync {
      * on some device though the commit failed, and the images it names are kept
      * for the retry. */
     uint64_t          fin_begun;
+    /* The metadata primary has the uberblock written last; a quorum may stand
+     * without it. */
+    bool              primary_took;
     /* Of that reservation, by slot of the pool: the copies written first (a
      * set of labels, 0 for none tried; stm_sb_ub_write_half), kept for a
      * retry; whether this attempt wrote them, or found them on the medium;
@@ -1870,6 +1881,7 @@ static stm_status write_ub_to_all_devices(stm_sync *s,
     stm_status last_hard_err = STM_OK;   /* R14 P3-5: for diag propagation */
     uint16_t primary = 0;                /* the metadata primary */
     bool primary_short = false;
+    s->primary_took = false;
     (void)stm_alloc_get_device_id(s->alloc, &primary);
 
     /* Asked of every device before any is written. */
@@ -1914,6 +1926,7 @@ static stm_status write_ub_to_all_devices(stm_sync *s,
         stm_status sw = sync_put_copies(s, d, i, prototype_ub, slot, how);
         if (sw == STM_OK) {
             confirmed++;
+            if (i == primary) s->primary_took = true;
         } else if (sw == STM_EROFS) {
             /* RO mount: bdev refused the write. */
             ro_skipped++;
@@ -2101,6 +2114,7 @@ static stm_status sync_write_change(stm_sync *s, const sync_change *ch,
     stm_status last_hard_err = STM_OK;
     uint16_t primary = 0;
     bool primary_short = false;
+    s->primary_took = false;
     (void)stm_alloc_get_device_id(s->alloc, &primary);
 
     if (ch->kind == SYNC_CHANGE_ADD && final) {
@@ -2123,6 +2137,7 @@ static stm_status sync_write_change(stm_sync *s, const sync_change *ch,
         if (sw == STM_OK) {
             in_old++;
             in_new++;
+            if (i == primary) s->primary_took = true;
         } else {
             last_hard_err = sw;
             if (sw == STM_ERANGE && i == primary) primary_short = true;
@@ -2448,13 +2463,9 @@ stm_status stm_sync_create(stm_pool *p, stm_alloc *a,
         rc = stm_snapshot_index_set_crypt_ctx(s->snap_idx, &meta_cx);
         if (rc != STM_OK) { stm_sync_close(s); return rc; }
 
-        /* 9.7-impl-2: wire the snapshot index into the dataset index for
-         * snap-aware vt->free routing. Every per-dataset engine opened
-         * via stm_dataset_index_get_engine AFTER this point carries
-         * &slot->engine_ctx with snap_idx populated; vt->free routes
-         * superseded paddrs through stm_snapshot_index_overwrite_block
-         * (dead_list.tla::OverwriteBlock). MUST happen BEFORE any
-         * get_engine call. */
+        /* A commit asks the snapshots about each node a dataset's tree let
+         * go of (stm_dataset_index_commit_engines_flush, dead_tree.tla::Drop):
+         * before the first commit. */
         rc = stm_dataset_index_set_snap_idx(s->dataset_idx, s->snap_idx);
         if (rc != STM_OK) { stm_sync_close(s); return rc; }
 
@@ -2726,7 +2737,7 @@ static stm_status sync_reconcile_bootstrap(stm_sync *s) {
     SYNC_RECON_MARK(stm_repair_log_index_reconcile_mark(s->repair_log, sync_recon_mark, &route));
     SYNC_RECON_MARK(stm_cas_index_reconcile_mark(s->cas_idx, sync_recon_mark, &route));
     SYNC_RECON_MARK(stm_dataset_index_reconcile_mark(s->dataset_idx, sync_recon_mark, &route));
-    SYNC_RECON_MARK(stm_snapshot_index_reconcile_mark(s->snap_idx, boot, sync_recon_mark, &route));
+    SYNC_RECON_MARK(stm_snapshot_index_reconcile_mark(s->snap_idx, sync_recon_mark, &route));
     #undef SYNC_RECON_MARK
 
     /* Abort (no sweep) on either a walk-level error OR a leaf-mark rejection:
@@ -2739,7 +2750,6 @@ static stm_status sync_reconcile_bootstrap(stm_sync *s) {
     stm_status es = stm_bootstrap_reconcile_end(boot, &freed);
     if (es != STM_OK) return es;
     s->reconcile_freed_nodes = freed;
-    stm_snapshot_index_set_boot_lists_unverified(s->snap_idx, false);
     return STM_OK;
 }
 
@@ -4939,12 +4949,7 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
         si = stm_snapshot_index_set_crypt_ctx(s2->snap_idx, &meta_cx);
         if (si != STM_OK) { stm_sync_close(s2); return si; }
 
-        /* 9.7-impl-2: wire snap_idx into dataset_idx for snap-aware
-         * vt->free routing (mirrors the format-time path above; see
-         * dead_list.tla::OverwriteBlock). MUST happen BEFORE the first
-         * get_engine call — engines are opened lazily on first
-         * per-dataset metadata op, all of which fire AFTER sync_open
-         * returns. */
+        /* As in sync_create. */
         si = stm_dataset_index_set_snap_idx(s2->dataset_idx, s2->snap_idx);
         if (si != STM_OK) { stm_sync_close(s2); return si; }
 
@@ -5229,7 +5234,6 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
      * (sync_boot_owes_reconcile). Skipped on a read-only pool (no commit
      * will persist the swept bitmap, and a RO pool issues no reserves to
      * brick on). */
-    if (s2->snap_idx) stm_snapshot_index_set_boot_lists_unverified(s2->snap_idx, true);
     s2->reconcile_rc = STM_EROFS;
     if (!s2->read_only) {
         const bool owed =
@@ -5408,14 +5412,15 @@ static stm_status cas_auto_gc_sweep_locked(stm_sync *s);
 /* The trees that are images of what their indexes hold (tree_image.h). They
  * take a commit's last step together; each has its flush where its turn is.
  * A finalize can fail for memory, and each still gets its own: the first
- * failure is the one answered. */
-static stm_status sync_images_finalize(stm_sync *s)
+ * failure is the one answered. `took`: the metadata primary has the commit's final, a
+ * quorum without it says nothing of what lies there. */
+static stm_status sync_images_finalize(stm_sync *s, bool took)
 {
     const stm_status each[] = {
         stm_keyschema_finalize(s->keyschema),
         stm_alloc_roots_finalize(s->roots),
         stm_dataset_index_finalize(s->dataset_idx),
-        stm_snapshot_index_finalize(s->snap_idx),
+        stm_snapshot_index_finalize(s->snap_idx, took),
         stm_repair_log_index_finalize(s->repair_log),
         stm_cas_index_finalize(s->cas_idx),
     };
@@ -5939,10 +5944,14 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes)
      * Not while a failed attempt waits for its retry: its reservation
      * (and maybe its final) is newer on disk than the last final this
      * session acknowledged, and a rejoin can bring the roster back to
-     * that final's, so equal content does not mean nothing to write. */
+     * that final's, so equal content does not mean nothing to write.
+     *
+     * Nor while a damaged node of the lists waits for proof that the
+     * device is there (stm_snapshot_index_wants_commit). */
     if (s->have_last_fin_ub && !sync_retry_pending(s) &&
-        ub_content_equal_masked(&fin_prototype, &s->last_fin_ub)) {
-        stm_status cfs = sync_images_finalize(s);
+        ub_content_equal_masked(&fin_prototype, &s->last_fin_ub) &&
+        !stm_snapshot_index_wants_commit(s->snap_idx)) {
+        stm_status cfs = sync_images_finalize(s, false);
         stm_status efs = stm_dataset_index_commit_engines_finalize(s->dataset_idx);
         if (cfs == STM_OK) cfs = efs;
         if (cfs != STM_OK) sync_wedge_locked(s);
@@ -6075,7 +6084,7 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes)
      * reopens the engines fresh at the NEW roots. A crash in this
      * same window behaves identically (4b design §5.4 case c): new
      * trees intact, superseded nodes merely leaked. */
-    stm_status mfs = sync_images_finalize(s);
+    stm_status mfs = sync_images_finalize(s, s->primary_took);
     stm_status efs = stm_dataset_index_commit_engines_finalize(s->dataset_idx);
     if (mfs == STM_OK) mfs = efs;
     if (mfs != STM_OK) {
@@ -6148,6 +6157,11 @@ out_cancel:
         sync_images_keep(s, nodes_durable);
     else if (out_rc != STM_OK)
         sync_images_abort(s);
+    /* The entries of what only snapshots name are no image: a commit that had
+     * them on their way took them back to the last durable ones, and the
+     * allocators know of blocks that went back since. */
+    if (out_rc != STM_OK && stm_snapshot_index_lists_lost(s->snap_idx))
+        sync_wedge_locked(s);
     /* CF-4 B exit ladder. Error exits arrive with the windows still
      * armed: cancel discards the defer state WITHOUT issuing barriers —
      * correct because the final UB never landed (nothing durable names
@@ -6332,20 +6346,50 @@ static stm_status sync_alloc_reserve_upto_locked(stm_sync *s, stm_alloc *a,
     return stm_alloc_reserve_upto(a, max, out_paddr, got);
 }
 
-/* Give back a reservation of either reserve above that nothing was written
- * to; one the allocator will not take back goes PENDING, as any freed
- * range. That includes one fenced on both sides: freed at once it would be
- * a free run the commit did not count, which a write could take as a
- * piece beyond what the metadata admission claimed for it. Caller holds
+/* Whether the calling thread's data allocations are the drain's. Caller holds
  * s->lock. */
+static bool sync_drains_here_locked(const stm_sync *s, bool netfree)
+{
+    return !netfree && s->draining && pthread_equal(s->drainer, pthread_self());
+}
+
+/* Free a reservation, the drain's or another's, that is not to be used again before
+ * a commit. With or without s->lock, as sync_write_reserve_rollback. */
+static void sync_alloc_free_reserved(stm_sync *s, stm_alloc *a, bool drain,
+                                     uint64_t paddr)
+{
+    (void)(drain ? stm_alloc_free_for_drain(a, paddr, s->current_gen)
+                 : stm_alloc_free_unnamed(a, paddr, s->current_gen));
+}
+
+/* How often a device had no room for what this thread wrote outside a drain. */
+static _Thread_local uint64_t sync_device_full_here;
+
+uint64_t stm_sync_device_full_here(void)
+{
+    return sync_device_full_here;
+}
+
+/* Give back a reservation, the drain's or another's, that no record names; one
+ * the allocator will not take back goes PENDING, as any freed range. That
+ * includes one fenced on both sides: freed at once it would be a free run the
+ * commit did not count, which a write could take as a piece beyond what the
+ * metadata admission claimed for it. Whether it is free now. With or without
+ * s->lock, as sync_write_reserve_rollback. */
+static bool sync_alloc_give_back(stm_sync *s, stm_alloc *a, bool drain,
+                                 uint64_t paddr)
+{
+    stm_status us = drain ? stm_alloc_unreserve_joining_for_drain(a, paddr)
+                          : stm_alloc_unreserve_joining(a, paddr);
+    if (us != STM_OK) sync_alloc_free_reserved(s, a, drain, paddr);
+    return us == STM_OK;
+}
+
+/* sync_alloc_give_back by the thread that reserved. Caller holds s->lock. */
 static void sync_alloc_unreserve_locked(stm_sync *s, stm_alloc *a,
                                         bool netfree, uint64_t paddr)
 {
-    stm_status us = !netfree && s->draining &&
-                    pthread_equal(s->drainer, pthread_self())
-                  ? stm_alloc_unreserve_joining_for_drain(a, paddr)
-                  : stm_alloc_unreserve_joining(a, paddr);
-    if (us != STM_OK) (void)stm_alloc_free(a, paddr, s->current_gen);
+    (void)sync_alloc_give_back(s, a, sync_drains_here_locked(s, netfree), paddr);
 }
 
 /* The length sync_alloc_reserve_upto_locked would take now. */
@@ -6353,9 +6397,8 @@ static stm_status sync_alloc_peek_upto_locked(stm_sync *s, stm_alloc *a,
                                               bool netfree, uint64_t max,
                                               uint64_t *got)
 {
-    bool drain = !netfree && s->draining &&
-                 pthread_equal(s->drainer, pthread_self());
-    return stm_alloc_peek_upto(a, max, netfree, drain, got);
+    return stm_alloc_peek_upto(a, max, netfree,
+                               sync_drains_here_locked(s, netfree), got);
 }
 
 /* The room that sync_alloc_reserve_locked's reserve (or, `netfree`,
@@ -6428,6 +6471,8 @@ void stm_sync_drain_begin(stm_sync *s)
     pthread_mutex_lock(&s->lock);
     s->drainer = pthread_self();
     s->draining = true;
+    s->drain_refused = 0u;
+    s->drain_spent = 0u;
     pthread_mutex_unlock(&s->lock);
 }
 
@@ -6437,6 +6482,40 @@ void stm_sync_drain_end(stm_sync *s)
     pthread_mutex_lock(&s->lock);
     s->draining = false;
     pthread_mutex_unlock(&s->lock);
+}
+
+/* The allocator of the device that refused this drain's write, or NULL. Caller holds
+ * s->lock. */
+static stm_alloc *sync_drain_refuser_locked(const stm_sync *s)
+{
+    const uint64_t to = s->drain_refused;
+    return to != 0u ? s->allocs[stm_paddr_device(to)] : NULL;
+}
+
+stm_status stm_sync_drain_pass(stm_sync *s)
+{
+    if (!s) return STM_EINVAL;
+    pthread_mutex_lock(&s->lock);
+    stm_alloc *a = sync_drain_refuser_locked(s);
+    const stm_status rs =
+        !a ? STM_ENOENT
+           : stm_alloc_drain_pass(a, s->drain_refused_at, s->drain_refused)
+                 ? STM_OK : STM_ENOSPC;
+    pthread_mutex_unlock(&s->lock);
+    return rs;
+}
+
+void stm_sync_drain_cut(stm_sync *s)
+{
+    if (!s) return;
+    pthread_mutex_lock(&s->lock);
+    stm_alloc_drain_cut(sync_drain_refuser_locked(s));
+    pthread_mutex_unlock(&s->lock);
+}
+
+uint64_t stm_sync_drain_spent(const stm_sync *s)
+{
+    return s ? s->drain_spent : 0u;
 }
 
 uint64_t stm_sync_avail_blocks(stm_sync *s)
@@ -6467,6 +6546,11 @@ static uint64_t sync_allocs_sum(stm_sync *s, uint64_t gen,
 uint64_t stm_sync_pending_freed_by(stm_sync *s, uint64_t gen)
 {
     return sync_allocs_sum(s, gen, stm_alloc_pending_freed_by);
+}
+
+uint64_t stm_sync_pending_named_by(stm_sync *s, uint64_t gen)
+{
+    return sync_allocs_sum(s, gen, stm_alloc_pending_named_by);
 }
 
 uint64_t stm_sync_pending_free_blocks(stm_sync *s)
@@ -8756,42 +8840,13 @@ stm_status stm_sync_reconcile_status(stm_sync *s)
  * iff any present clone references the snap — the snap module then
  * refuses the delete with STM_EBUSY.
  *
- * Lock-order: caller holds snap_idx->lock; we acquire dataset_idx->lock
- * via stm_dataset_clones_count_for_snap. This cb takes the snap →
- * dataset direction.
- *
- * R158 P3-1 update: post-9.7-impl-2-routing, stm_sync_commit's
- * commit_engines_finalize takes the REVERSE direction
- * (dataset_idx → snap_idx via engine_store_free →
- * stm_snapshot_index_overwrite_bootstrap_block). The two paths are
- * inverse but cannot deadlock: both stm_sync_commit (via stm_fs_commit
- * and other public fs.c surfaces) AND stm_snapshot_delete (via
- * stm_fs_delete_snapshot) execute under fs->global EX, so they
- * serialize at the fs layer before either nested lock acquisition
- * runs. Future code that takes snap_idx->lock OR dataset_idx->lock
- * without holding fs->global EX MUST address the inversion explicitly
- * (e.g., adopt a canonical direction OR document a new serialization
- * gate). The natural-lock-order doctrine is no longer the whole story.
- *
- * R168 P3-5 update: post-9.7-impl-6d there is a THIRD acquisition
- * pattern. `sync_dataset_origin_snap_id_locked` (the data + cold
- * tier clone dispatch helper) is called under `s->lock` and briefly
- * takes + releases `dataset_idx->lock` (via stm_dataset_lookup);
- * the caller then calls `stm_snapshot_index_outside_view`, which briefly
- * takes + releases `snap_idx->lock`. The dataset
- * lock is released BEFORE the snap lock is acquired — the two
- * locks never overlap — so no NEW nested edge is introduced. The
- * pattern enumeration post-impl-6d is:
- *   (1) snap → dataset (NESTED) — sync_clone_check_cb
- *   (2) dataset → snap (NESTED) — commit_engines_finalize →
- *                                  engine_store_free
- *   (3) dataset (briefly) → snap (briefly) — non-nested; 6d data
- *                                            + cold tier clone
- *                                            dispatch
- * All three rely on `fs->global` EX serialization at the FS layer.
- * Future code that takes either lock without holding `fs->global`
- * EX MUST classify into one of these three patterns OR document a
- * new one. */
+ * Lock order: the snapshot index's lock and the dataset index's are never held
+ * together. The delete lets go of the first for this callback and looks at its
+ * snapshot again after it; a commit asks the snapshots about the nodes a tree
+ * let go of with the second let go (stm_dataset_index_commit_engines_flush);
+ * a drop of data takes them one after the other, under `s->lock`. What each of
+ * them read stays true meanwhile because creates, deletes, clones and commits
+ * exclude each other in the file system (fs->global, fs->txn). */
 typedef struct {
     uint64_t (*v)[2];          /* (clone id, origin snapshot id) */
     size_t   n, cap;
@@ -9062,6 +9117,11 @@ void stm_sync_set_read_prefetch_hook_for_test(stm_sync *s,
     pthread_mutex_unlock(&s->lock);
 }
 
+void stm_sync_set_write_serial_for_test(stm_sync *s, uint64_t last)
+{
+    if (s) atomic_store_explicit(&s->write_serial, last, memory_order_relaxed);
+}
+
 void stm_sync_set_cold_chunks_uncapped_for_test(stm_sync *s, bool on)
 {
     if (!s) return;
@@ -9208,11 +9268,8 @@ bool stm_sync_dcache_lookup_for_test(stm_sync *s,
  * under fs->global EX, and after it every op on the dataset answers
  * STM_ENOENT before it reaches a drop.
  *
- * A non-zero return is the explicit `snap_id` the engine's free
- * was given via `stm_engine_store_ctx::origin_snap_id` at engine
- * open time (impl-6c). The two paths read the SAME dataset entry
- * field, so the boot tier (engine_store_free) and the data/cold
- * tiers (this function's callers) stay in lockstep.
+ * The nodes of the clone's tree are asked for by the same field of the
+ * same entry (ds_take_node), so all three kinds go by one rule.
  *
  * Lock order: caller holds `s->lock`; this function acquires
  * `dataset_idx->lock` internally via `stm_dataset_lookup`. The
@@ -9258,14 +9315,13 @@ bool stm_sync_roots_has_for_test(stm_sync *s, uint16_t device_id)
 }
 #endif
 
-/* A snapshot's list refused a block it should hold: at its cap, or out of memory
- * to grow. The live index has already let go of the block and the snapshot's view
- * still names it, so it stays allocated with no list entry. Freeing it would lose
- * the snapshot, and a buffered write's drain cannot be refused: its write() has
- * answered. The cost is space, once a snapshot is deleted that retained blocks. */
-static stm_status sync_retain_past_dead_list(stm_sync *s, stm_status os)
+/* No entry could be made for a block a snapshot may name: no memory, or a read that
+ * failed for another reason than damage. The live index has let go of the block, so it stays
+ * allocated and nothing says why. Freeing it would lose the snapshot, and a buffered
+ * write's drain cannot be refused: its write() has answered. The cost is its space. */
+static stm_status sync_retain_unlisted(stm_sync *s, stm_status os)
 {
-    if (os != STM_ENOSPC && os != STM_ENOMEM) return os;
+    if (os == STM_EINVAL) return os;
     stm_snapshot_index_note_retained(s->snap_idx, false);
     return STM_OK;
 }
@@ -9307,27 +9363,9 @@ bool stm_sync_slot_left(const stm_sync *s, uint16_t device_id)
 
 static stm_status sync_drop_paddr_locked(stm_sync *s, uint64_t ds, uint64_t paddr,
                                          uint64_t birth_gen) {
-    /* Composes extent.tla::Overwrite-drop with dead_list.tla::OverwriteBlock
-     * AND P7-16 reflink refcount semantics:
-     *
-     * - If the allocator's refcount is > 1 (the paddr is reflink-shared
-     *   with another live extent), JUST DECREMENT — the live tree
-     *   still references the paddr through the sibling so the snap
-     *   doesn't need to capture it. Adding it to the dead-list at this
-     *   point would either (a) cause R33 P2's single-ownership defense
-     *   to refuse the SECOND drop with STM_EINVAL while the live tree
-     *   still has a sibling, OR (b) double-bookkeep so that on snap-
-     *   delete the dead_list_walk's alloc_free races with the eventual
-     *   sibling-Overwrite for the last reference.
-     *
-     * - If refcount == 1 (last live reference), fall through to the
-     *   pre-P7-16 logic: snap-with-most-recent → dead_list captures;
-     *   no-snap → alloc_free directly.
-     *
-     * dead_list.tla still models single-ownership at the spec level —
-     * R48 P1-1 documents the C-side relaxation as a forward note that
-     * dead_list.tla SHOULD be extended with multi-ref blocks for
-     * full coverage of the cohabit world. */
+    /* extent.tla's Overwrite with dead_tree.tla's Drop, and P7-16's reflinks: a
+     * block another live extent shares only loses a count. The last one to let go
+     * gives it an entry, if a snapshot names it, or frees it. */
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     if (s->drop_fail_n != 0u && --s->drop_fail_n == 0u) return s->drop_fail;
 #endif
@@ -9354,15 +9392,11 @@ static stm_status sync_drop_paddr_locked(stm_sync *s, uint64_t ds, uint64_t padd
     /* A clone's own block is in no view: it never reaches a list. */
     if (sync_dataset_origin_snap_id_locked(s, ds) != 0)
         return stm_alloc_free(s->allocs[dev_id], paddr, s->current_gen);
-    /* Born after the most recent snapshot: in no view, so it spends no entry
-     * (ARCH 8.5.5). */
-    if (stm_snapshot_index_born_after_most_recent(s->snap_idx, ds, birth_gen))
-        return stm_alloc_free(s->allocs[dev_id], paddr, s->current_gen);
-    /* Non-clone path — original routing. */
     bool should_free = false;
     stm_status os = stm_snapshot_index_overwrite_block(s->snap_idx, ds, paddr,
-                                                          &should_free);
-    if (os != STM_OK) return sync_retain_past_dead_list(s, os);
+                                                       birth_gen, s->current_gen,
+                                                       &should_free);
+    if (os != STM_OK) return sync_retain_unlisted(s, os);
     if (should_free) {
         return stm_alloc_free(s->allocs[dev_id], paddr, s->current_gen);
     }
@@ -9388,12 +9422,11 @@ static stm_status sync_drop_cold_locked(stm_sync *s, uint64_t ds,
             return stm_cas_deref(s->cas_idx, hash);
         return STM_OK;
     }
-    if (stm_snapshot_index_born_after_most_recent(s->snap_idx, ds, taken))
-        return stm_cas_deref(s->cas_idx, hash);
     bool should_deref = false;
     stm_status os = stm_snapshot_index_overwrite_cold_block(s->snap_idx, ds, hash,
+                                                            taken, s->current_gen,
                                                             &should_deref);
-    if (os != STM_OK) return sync_retain_past_dead_list(s, os);
+    if (os != STM_OK) return sync_retain_unlisted(s, os);
     return should_deref ? stm_cas_deref(s->cas_idx, hash) : STM_OK;
 }
 
@@ -9589,10 +9622,8 @@ static bool cold_overlap_cb(const stm_extent_record *e, void *cx) {
  * holds off with the dirty buffer's lock; every buffered insert takes txn
  * shared, so nothing enters the buffer between that drain and the
  * commits. A sync-layer-direct caller racing a commit stays
- * nonce-sound stamping the OLDER captured gen: (paddr, gen) can only
- * repeat if paddr was freed and re-reserved within one gen, and the
- * allocator's PENDING discipline (stm_alloc_flush sweeps only
- * free_gen < committed_gen) forbids exactly that.
+ * nonce-sound stamping the OLDER captured gen: every piece is sealed
+ * under a serial of its own, which no other write of this open has.
  * stm_extent_overwrite accepts write_gen <= idx->current_txg, so the
  * older stamp also passes its gate.
  * ------------------------------------------------------------------ */
@@ -9607,6 +9638,8 @@ typedef struct {
     uint64_t      nblocks;
     uint64_t      replicas[STM_EXTENT_MAX_REPLICAS];
     size_t        reserved_count;
+    uint64_t      serial;        /* its ciphertext's, once sealed */
+    bool          refused;       /* its place, by a device, as it was written */
 } sync_write_piece;
 
 /* Per-op write reservation, carried across the three phases. The DEK
@@ -9624,6 +9657,7 @@ typedef struct {
     sync_write_piece *many;      /* else n_pieces of them, malloc'd */
     size_t            n_pieces;
     uint64_t          write_gen; /* captured under the Phase-1 lock */
+    bool              drain;     /* its blocks are the drain's */
 } sync_write_reservation;
 
 static sync_write_piece *sync_write_pieces(sync_write_reservation *res)
@@ -9644,19 +9678,30 @@ static void sync_write_release(sync_write_reservation *res)
  * current_gen is an atomic read, and the allocator of each replica's
  * device is pinned against removal by the very reservation being
  * rolled back (a live ALLOCATED entry fails the remove path's
- * drained probe). The free gen is the CURRENT gen at rollback time
- * (the pre-RC-3 error-path semantic): the block lands PENDING and
- * re-enters circulation only after that gen commits, so an aborted
- * write's (paddr, write_gen) ciphertext is never re-minted with
- * different bytes. */
+ * drained probe). A piece is free at once, written to or not: no
+ * record names it, and the next write there seals under another
+ * serial. But one that a device refused waits for a commit (PENDING):
+ * the next write takes the first gap that fits, which would be the
+ * same place, and be refused again. Not so where the device had no room:
+ * that says nothing about the place. A drain has it back at once, since
+ * its next place lies behind (stm_sync_drain_pass), and its bytes need
+ * the room. The last goes first, as everywhere that gives several back:
+ * each then joins the free run it was cut from, where a first one
+ * stands between what was taken before and the next. */
 static void sync_write_reserve_rollback(stm_sync *s,
                                            sync_write_reservation *res)
 {
     sync_write_piece *wp = sync_write_pieces(res);
-    for (size_t k = 0; k < res->n_pieces; k++) {
-        for (size_t j = 0; j < wp[k].reserved_count; j++)
-            (void)stm_alloc_free(s->allocs[stm_paddr_device(wp[k].replicas[j])],
-                                 wp[k].replicas[j], s->current_gen);
+    for (size_t k = res->n_pieces; k-- != 0u;) {
+        bool waits = false;
+        for (size_t j = 0; j < wp[k].reserved_count; j++) {
+            stm_alloc *a = s->allocs[stm_paddr_device(wp[k].replicas[j])];
+            if (wp[k].refused && !res->drain)
+                sync_alloc_free_reserved(s, a, false, wp[k].replicas[j]);
+            else if (!sync_alloc_give_back(s, a, res->drain, wp[k].replicas[j]))
+                waits = true;
+        }
+        if (res->drain && waits) s->drain_spent++;
         wp[k].reserved_count = 0;
     }
     sync_write_release(res);
@@ -9669,7 +9714,7 @@ static void sync_write_unreserve_locked(stm_sync *s, bool netfree,
                                         sync_write_reservation *res)
 {
     sync_write_piece *wp = sync_write_pieces(res);
-    for (size_t k = 0; k < res->n_pieces; k++) {
+    for (size_t k = res->n_pieces; k-- != 0u;) {
         for (size_t j = 0; j < wp[k].reserved_count; j++)
             sync_alloc_unreserve_locked(s,
                                         s->allocs[stm_paddr_device(wp[k].replicas[j])],
@@ -9687,9 +9732,9 @@ static stm_status sync_write_reserve_piece_locked(stm_sync *s, bool netfree,
                                                   size_t tag_len,
                                                   sync_write_piece *pc)
 {
-    pc->total_bytes    = pc->len + tag_len;
-    pc->nblocks        = (pc->total_bytes + STM_UB_SIZE - 1u) / STM_UB_SIZE;
-    pc->reserved_count = 0;
+    *pc = (sync_write_piece){ .off = pc->off, .len = pc->len };
+    pc->total_bytes = pc->len + tag_len;
+    pc->nblocks     = (pc->total_bytes + STM_UB_SIZE - 1u) / STM_UB_SIZE;
     for (size_t i = 0; i < n_replicas; i++) {
         stm_status rs = netfree
             ? stm_alloc_reserve_netfree(s->allocs[dev[i]], pc->nblocks, 0,
@@ -9753,8 +9798,7 @@ static stm_status sync_write_reserve_pieces_locked(stm_sync *s, bool netfree,
             return STM_ENOSPC;
         }
         sync_write_piece *pc = &res->many[res->n_pieces];
-        pc->off = at;
-        pc->reserved_count = 0;
+        *pc = (sync_write_piece){ .off = at };
         uint64_t got = 0;
         stm_status rs = sync_alloc_reserve_upto_locked(s, s->allocs[res->dev[0]],
                                                        netfree, want + 1u,
@@ -9858,7 +9902,38 @@ static stm_status sync_write_reserve_locked(stm_sync *s, uint64_t dataset_id,
     }
 
     res->write_gen = s->current_gen;
+    res->drain     = sync_drains_here_locked(s, netfree);
     return STM_OK;
+}
+
+/* A device refused the drain's write of `total` bytes at `paddr`: write them again, there and
+ * in shorter writes from the front. Where all go through they stand. Else it is known where
+ * the place is refused, for the next one to lie behind that (stm_sync_drain_pass): what was
+ * asked at once is passed by where the range's end takes a write, and else all of the range.
+ * The same bytes, for a device that is out of room may take others. Needs no s->lock: the
+ * reservation is held. */
+static stm_status sync_drain_store_apart(stm_sync *s, stm_bdev *d, uint64_t paddr,
+                                         const uint8_t *bytes, size_t total)
+{
+    enum { AT_ONCE = 16u * STM_UB_SIZE };
+    const uint64_t block = stm_paddr_offset(paddr);
+    const uint64_t at = block * (uint64_t)STM_UB_SIZE;
+    size_t o = 0;
+    stm_status ws = STM_OK;
+    while (o < total && ws == STM_OK) {
+        const size_t n = total - o < AT_ONCE ? total - o : AT_ONCE;
+        ws = stm_bdev_write(d, at + o, bytes + o, n);
+        o += n;
+    }
+    if (ws == STM_OK) return STM_OK;
+    if (o < total) {
+        const size_t end = (total - AT_ONCE + STM_UB_SIZE - 1u) / STM_UB_SIZE * STM_UB_SIZE;
+        if (stm_bdev_write(d, at + end, bytes + end, total - end) != STM_OK) o = total;
+    }
+    s->drain_refused_at = paddr;
+    s->drain_refused = stm_paddr_make(stm_paddr_device(paddr),
+                                      block + (o + STM_UB_SIZE - 1u) / STM_UB_SIZE);
+    return ws;
 }
 
 /* Encrypt one piece and write it to every replica; `buf` is the piece's
@@ -9867,7 +9942,7 @@ static stm_status sync_write_encrypt_store_piece(stm_sync *s,
                                                  uint64_t dataset_id,
                                                  uint64_t ino, const void *buf,
                                                  const sync_write_reservation *res,
-                                                 const sync_write_piece *pc,
+                                                 sync_write_piece *pc,
                                                  void *cbuf)
 {
     stm_ad_extent ad;
@@ -9881,6 +9956,10 @@ static stm_status sync_write_encrypt_store_piece(stm_sync *s,
     ad.offset       = pc->off;
     ad.content_kind = 0;  /* file data */
 
+    pc->serial = atomic_fetch_add_explicit(&s->write_serial, 1u,
+                                           memory_order_relaxed) + 1u;
+    if (pc->serial > STM_EXTENT_SERIAL_MAX) return STM_EOVERFLOW;
+
     size_t out_len = 0;
     /* P7-10: encrypt under the dataset's CURRENT DEK rather than the
      * pool-wide metadata_key. The key_id stamped on the extent record
@@ -9890,7 +9969,7 @@ static stm_status sync_write_encrypt_store_piece(stm_sync *s,
      * stay decryptable under their original RETIRED key_id. */
     stm_status es = stm_extent_encrypt(res->mode, res->dek,
                                           pc->replicas[0], res->write_gen,
-                                          &ad, buf, pc->len,
+                                          pc->serial, &ad, buf, pc->len,
                                           cbuf, pc->total_bytes, &out_len);
     if (es != STM_OK) return es;
 
@@ -9903,7 +9982,14 @@ static stm_status sync_write_encrypt_store_piece(stm_sync *s,
         if (!target_bdev) return STM_EINVAL;
         stm_status ws = stm_bdev_write(target_bdev, byte_off, cbuf,
                                           pc->total_bytes);
-        if (ws != STM_OK) return ws;
+        if (ws != STM_OK && res->drain)
+            ws = sync_drain_store_apart(s, target_bdev, pc->replicas[i], cbuf,
+                                        pc->total_bytes);
+        if (ws != STM_OK) {
+            pc->refused = ws != STM_ENOSPC;
+            if (ws == STM_ENOSPC && !res->drain) sync_device_full_here++;
+            return ws;
+        }
     }
     return STM_OK;
 }
@@ -9918,7 +10004,7 @@ static stm_status sync_write_encrypt_store_piece(stm_sync *s,
  * caller owns the reservation (rollback on failure).
  *
  * Each piece is encrypted ONCE under its canonical replica's nonce
- * (replicas[0], write_gen) and its own offset in the AD. The same
+ * (replicas[0], write_gen, serial) and its own offset in the AD. The same
  * ciphertext+tag is written to every replica's paddr -- bptr.tla's
  * per-replica csum gate works because each replica's stored bytes are
  * independently subject to bit-rot, but the AEAD MAC is computed
@@ -9944,6 +10030,9 @@ static stm_status sync_write_encrypt_store(stm_sync *s,
                 res, &wp[k], cbuf);
     free(cbuf);
     stm_ct_memzero(res->dek, sizeof res->dek);
+    if (es == STM_OK && res->drain)
+        for (size_t i = 0; i < res->n_replicas; i++)
+            stm_alloc_drain_landed(s->allocs[res->dev[i]]);
     return es;
 }
 
@@ -10010,6 +10099,7 @@ static stm_status sync_write_index_commit_locked(stm_sync *s,
         xp[k].len      = wp[k].len;
         xp[k].paddrs   = wp[k].replicas;
         xp[k].n_paddrs = res->n_replicas;
+        xp[k].serial   = wp[k].serial;
     }
     stm_status os = stm_extent_overwrite_pieces(s->extent_idx, dataset_id,
                                                 ino, xp, res->n_pieces,
@@ -10037,14 +10127,10 @@ static stm_status sync_write_index_commit_locked(stm_sync *s,
     /* Write-populate the decrypted-extent cache: the plaintext is in hand,
      * so a later re-read of this extent becomes a hit instead of a bdev
      * read + whole-extent decrypt. Keyed exactly as the HOT read path will
-     * look it up -- (paddr0 = replicas[0], gen = write_gen), the identity
-     * stm_extent_overwrite just committed. Cache only on the success path
-     * (after the extent is committed-live): a failed write must not leave
-     * its never-live bytes servable. Key uniqueness needs no placement
-     * help -- the monotonic gen + the allocator's PENDING discipline
-     * (a freed paddr, rollback included, re-reserves only after the gen
-     * advances) already guarantee (paddr0, gen) is never reused for
-     * different bytes. */
+     * look it up -- (paddr0 = replicas[0], gen = write_gen, serial), the
+     * identity stm_extent_overwrite just committed. Cache only on the
+     * success path (after the extent is committed-live): a failed write
+     * must not leave its never-live bytes in the cache. */
     {
         /* Populate-vs-evict gate (RC-3): on the concurrent path,
          * stm_sync_evict_dek (slot replace -> dcache_drain, one s->lock
@@ -10065,7 +10151,7 @@ static stm_status sync_write_index_commit_locked(stm_sync *s,
         if (sync_dek_find(s, dataset_id, res->enc_key_id) != NULL) {
             for (size_t k = 0; k < res->n_pieces; k++) {
                 uint8_t wkey[STM_CAS_HASH_LEN];
-                dcache_key_hot(wkey, wp[k].replicas[0], res->write_gen);
+                dcache_key_hot(wkey, wp[k].replicas[0], res->write_gen, wp[k].serial);
                 dcache_insert(s, wkey, STM_EXTENT_KIND_HOT,
                               (const uint8_t *)buf + (wp[k].off - off),
                               wp[k].len, /*visible_at_birth=*/true);
@@ -10132,8 +10218,7 @@ static stm_status stm_sync_write_extent_locked(stm_sync *s,
                                               &res);
     if (rs != STM_OK) return rs;
 
-    stm_status es = sync_write_encrypt_store(s, dataset_id, ino, off,
-                                                buf, &res);
+    stm_status es = sync_write_encrypt_store(s, dataset_id, ino, off, buf, &res);
     if (es != STM_OK) {
         sync_write_reserve_rollback(s, &res);
         return es;
@@ -10181,8 +10266,8 @@ stm_status stm_sync_write_extent(stm_sync *s, uint64_t dataset_id, uint64_t ino,
      * under s->lock, so a flag raised while Phase 2 runs unlocked is
      * caught before the index commit — the write refuses, the
      * reserves roll back, and the orphaned device bytes stay
-     * unreferenced (their blocks re-enter circulation via the PENDING
-     * sweep). Strictly narrower than the pre-RC-3 window, where a
+     * unreferenced (their blocks are free again: the next write there has
+     * a serial of its own). Strictly narrower than the pre-RC-3 window, where a
      * write already past its entry guard completed fully before a
      * blocked setter could land. */
     /* RC-3 key-liveness retry: the prologue resolves the dataset's
@@ -10196,9 +10281,9 @@ stm_status stm_sync_write_extent(stm_sync *s, uint64_t dataset_id, uint64_t ino,
      * a key alive at the check is alive past the overwrite, and every
      * later sweep counts the indexed record as a live ref and skips.
      * On a pruned key the reservation rolls back and the WHOLE op
-     * retries against the fresh CURRENT key — each attempt reserves
-     * fresh paddrs (PENDING forbids same-gen reuse), so every
-     * attempt's nonce is fresh. Exhaustion needs a full rotate+sweep
+     * retries against the fresh CURRENT key — each attempt seals under
+     * a serial of its own, so its nonce is fresh at the same paddrs
+     * too. Exhaustion needs a full rotate+sweep
      * landing inside every attempt's unlocked window — reachable only
      * under a tight admin rekey storm plus heavy contention (the rc3
      * hammer manufactures exactly that) — and falls back to the
@@ -10228,8 +10313,7 @@ stm_status stm_sync_write_extent(stm_sync *s, uint64_t dataset_id, uint64_t ino,
         pthread_mutex_unlock(&s->lock);
         if (rs != STM_OK) return rs;
 
-        stm_status es = sync_write_encrypt_store(s, dataset_id, ino, off,
-                                                    buf, &res);
+        stm_status es = sync_write_encrypt_store(s, dataset_id, ino, off, buf, &res);
         if (es != STM_OK) {
             sync_write_reserve_rollback(s, &res);
             return es;
@@ -10478,50 +10562,32 @@ static void sync_unseal_failed(stm_status s, stm_status *check_err,
     else if (*dev_err == STM_OK) *dev_err = s;
 }
 
-/* Whether a device reads one of its labels' mirror slots. A backend
- * answers STM_EIO for any failure it cannot name (a dead ring, a latched
- * device, an errno outside its table), not only for a bad sector; a
- * device that reads none of its labels is down, and that is not the
- * record's failure (ZFS's vdev_probe asks the same after a failed I/O). */
-static bool sync_device_answers(stm_bdev *bd)
-{
-    uint64_t lo[STM_LABELS_PER_DEVICE];
-    if (!bd || stm_label_offsets(stm_bdev_layout_bytes(bd), lo) != STM_OK)
-        return false;
-    uint8_t probe[STM_UB_SIZE];
-    for (uint32_t l = 0; l < STM_LABELS_PER_DEVICE; l++) {
-        uint64_t off = 0;
-        if (stm_ub_slot_offset(lo[l], STM_UB_MIRROR_SLOT, &off) == STM_OK &&
-            stm_bdev_read(bd, off, probe, sizeof probe) == STM_OK)
-            return true;
-    }
-    return false;
-}
-
 /* A replica that answered STM_EIO is unreadable, except on a classifying
  * reader's last pass from a device that answers no read: that failure is
  * the device's, so the pool's. */
 static bool sync_eio_unreadable(const bool *rec_bad, bool last_pass,
                                 stm_bdev *bd)
 {
-    return !rec_bad || !last_pass || sync_device_answers(bd);
+    return !rec_bad || !last_pass || stm_bdev_reads_a_label(bd);
 }
 
 /* #343 decrypted-extent cache helpers. Caller holds s->lock. */
 
 static void dcache_key_hot(uint8_t out[STM_CAS_HASH_LEN],
-                            uint64_t paddr0, uint64_t gen) {
+                            uint64_t paddr0, uint64_t gen, uint64_t serial) {
     memset(out, 0, STM_CAS_HASH_LEN);
     le64 p = stm_store_le64(paddr0);
     le64 g = stm_store_le64(gen);
+    le64 n = stm_store_le64(serial);
     memcpy(out + 0, p.v, 8);
     memcpy(out + 8, g.v, 8);
+    memcpy(out + 16, n.v, 8);
 }
 
-/* Bucket for a (key, kind) pair. Both key kinds carry their identity in the
- * first 16 bytes (COLD: content_hash prefix; HOT: paddr0 || gen), so fold
- * those and Fibonacci-mix -- a paddr reused across generations differs only
- * in bytes [8..16), which the fold covers. */
+/* Bucket for a (key, kind) pair. The first 16 bytes tell nearly all keys apart
+ * (COLD: content_hash prefix; HOT: paddr0 || gen), so fold those and
+ * Fibonacci-mix -- a paddr reused across generations differs only in bytes
+ * [8..16), which the fold covers. */
 static uint32_t dcache_bucket(const uint8_t key[STM_CAS_HASH_LEN],
                               uint8_t kind_tag) {
     uint64_t a, b;
@@ -11017,7 +11083,7 @@ static stm_status sync_slice_bounds(const stm_extent_record *rec,
 }
 
 /* RC-2: pure dcache probe against the record's cache arm (COLD =
- * content-hash key, HOT = (paddrs[0], gen) nonce-identity key).
+ * content-hash key, HOT = (paddrs[0], gen, serial) nonce-identity key).
  * MUST be called under the caller's EBR pin — the copy-under-pin
  * contract (RC-I1); no pin management inside (nesting is forbidden).
  * Returns true on a hit with buf filled; the caller accounts. */
@@ -11046,7 +11112,7 @@ static bool sync_dcache_probe_pinned(stm_sync *s,
                                     slice_off, slice_len, buf);
     }
     uint8_t hkey[STM_CAS_HASH_LEN];
-    dcache_key_hot(hkey, rec->paddrs[0], rec->gen);
+    dcache_key_hot(hkey, rec->paddrs[0], rec->gen, rec->serial);
     return dcache_lookup_copy(s, hkey, STM_EXTENT_KIND_HOT,
                                 rec->len, slice_off, slice_len, buf);
 }
@@ -11312,7 +11378,7 @@ static stm_status sync_extent_fetch_decrypt(stm_sync *s,
      * passive fallback through replica order is the read path's
      * obligation per ARCH §7.16's recoverable-data policy).
      *
-     * Nonce is canonical (replicas[0], gen) regardless of which
+     * Nonce is canonical (replicas[0], gen, serial) regardless of which
      * replica we sourced bytes from — the cipher was computed once
      * with that nonce at write time and replicated bytewise. */
     stm_status last_err = STM_EBADTAG, dev_err = STM_OK;
@@ -11343,7 +11409,7 @@ static stm_status sync_extent_fetch_decrypt(stm_sync *s,
 
         size_t pt_out = 0;
         stm_status ds = stm_extent_decrypt(mode, dek,
-                                              rec.paddrs[0], rec.gen,
+                                              rec.paddrs[0], rec.gen, rec.serial,
                                               &ad, cbuf, total_bytes,
                                               pbuf, rec.len, &pt_out);
         if (ds == STM_OK) {
@@ -11368,7 +11434,7 @@ static stm_status sync_extent_fetch_decrypt(stm_sync *s,
             s->read_prepopulate_test_hook(s->read_prepopulate_test_ctx);
 #endif
         uint8_t hkey[STM_CAS_HASH_LEN];
-        dcache_key_hot(hkey, rec.paddrs[0], rec.gen);
+        dcache_key_hot(hkey, rec.paddrs[0], rec.gen, rec.serial);
         /* Populate-vs-evict (RC-3 -> RC-6): the DEK was copied out
          * BEFORE the decrypt, so stm_sync_evict_dek (remove slot ->
          * dcache_drain, one s->lock hold) can run entirely inside this
@@ -11852,14 +11918,13 @@ stm_status stm_sync_truncate(stm_sync *s, uint64_t dataset_id, uint64_t ino,
      * one (auto-GC at next sync_commit reclaims if it hits zero).
      *
      * R52 P3-1: nonce uniqueness. The new HOT prefix encrypts under
-     * `(replicas[0], current_gen, pool_uuid)` where replicas[0] is
-     * allocator-fresh from stm_alloc_reserve, AD = stm_ad_extent
-     * bound to (pool_uuid, dataset_id, ino, rec.off). The cold
-     * extent's CAS chunk paddrs are untouched — they continue
-     * backing the cas_idx entry under the pinned cas_rec.gen + AD =
-     * stm_ad_cas bound to (pool_uuid, content_hash). Disjoint paddr
-     * sets + disjoint AD shapes ⇒ no (paddr, gen) reuse, no AEAD-
-     * tag confusion across the swap.
+     * `(replicas[0], current_gen, its write's serial, pool_uuid)`,
+     * AD = stm_ad_extent bound to (pool_uuid, dataset_id, ino,
+     * rec.off). The cold extent's CAS chunk paddrs are untouched —
+     * they continue backing the cas_idx entry under the pinned
+     * cas_rec.gen + AD = stm_ad_cas bound to (pool_uuid,
+     * content_hash). Another serial + disjoint AD shapes ⇒ no nonce
+     * reuse, no AEAD-tag confusion across the swap.
      *
      * No new spec action — composes via cas.tla::RehydrateOnWrite
      * (the per-cold-extent deref + replacement with a fresh hot
@@ -12380,7 +12445,7 @@ stm_status stm_sync_reflink(stm_sync *s,
                                           dst_dataset_id, dst_ino,
                                           e->off, e->len,
                                           e->paddrs, e->n_replicas,
-                                          e->gen, e->key_id,
+                                          e->gen, e->serial, e->key_id,
                                           e->origin_dataset_id,
                                           e->origin_ino,
                                           e->origin_off,
@@ -12526,10 +12591,12 @@ stm_status stm_sync_reflink(stm_sync *s,
  * devices via stm_alloc_reserve and is responsible for freeing them on
  * any failure path (this function does not).
  *
- * Nonce shape mirrors hot-extent encrypt: paddrs[0] || gen ||
- * pool_uuid (LE). Uniqueness guaranteed by allocator-fresh paddrs +
- * MountGenBump-protected gen advancement. The cipher is the pool's, as for
- * hot extents.
+ * Nonce: paddrs[0] || gen || pool_uuid (LE), a tree node's, WITHOUT the
+ * serial that a hot extent's write has: unique by allocator-fresh paddrs and
+ * MountGenBump-protected gen advancement alone. So the blocks of a chunk that was
+ * sealed, landed or not, may be given out again only after a commit
+ * (stm_alloc_free, never an unreserve). The cipher is the pool's, as for hot
+ * extents.
  *
  * AEAD key: pool metadata_key (NOT a per-dataset DEK). CAS chunks are
  * cross-dataset shareable, so the AD shape per ARCH §7.6.3 deliberately
@@ -12849,7 +12916,7 @@ static stm_status cas_chunk_intern_locked(
                                                   &paddrs[i]);
         if (as != STM_OK) {
             for (size_t j = 0; j < n_reserved; j++)
-                (void)stm_alloc_free(s->allocs[dev[j]], paddrs[j], s->current_gen);
+                sync_alloc_free_reserved(s, s->allocs[dev[j]], false, paddrs[j]);
             return as;
         }
         n_reserved++;
@@ -12860,8 +12927,9 @@ static stm_status cas_chunk_intern_locked(
             s, plain, plain_len, paddrs, n_replicas,
             s->current_gen, out_hash);
     if (ws != STM_OK) {
+        if (ws == STM_ENOSPC) sync_device_full_here++;
         for (size_t j = 0; j < n_reserved; j++)
-            (void)stm_alloc_free(s->allocs[dev[j]], paddrs[j], s->current_gen);
+            sync_alloc_free_reserved(s, s->allocs[dev[j]], false, paddrs[j]);
         return ws;
     }
 
@@ -12874,7 +12942,7 @@ static stm_status cas_chunk_intern_locked(
                                       plain_len, s->current_gen);
     if (is != STM_OK) {
         for (size_t j = 0; j < n_reserved; j++)
-            (void)stm_alloc_free(s->allocs[dev[j]], paddrs[j], s->current_gen);
+            sync_alloc_free_reserved(s, s->allocs[dev[j]], false, paddrs[j]);
         return is;
     }
     *out_cas_inserted = true;
@@ -13865,19 +13933,18 @@ typedef struct {
  * s->lock. */
 static void promote_unreserve_locked(stm_sync *s, sync_promote_job *j)
 {
-    for (size_t k = 0; k < j->n_parts; k++) {
+    for (size_t k = j->n_parts; k-- != 0u;) {
         sync_write_unreserve_locked(s, false, &j->res[k]);
         stm_ct_memzero(j->res[k].dek, sizeof j->res[k].dek);
     }
     j->n_parts = 0;
 }
 
-/* The parts' blocks freed after a write may have reached them (PENDING
- * until the gen commits, sync_write_reserve_rollback). With or without
- * s->lock. */
+/* The parts' blocks go back, written to or not (sync_write_reserve_rollback).
+ * With or without s->lock. */
 static void promote_rollback(stm_sync *s, sync_promote_job *j)
 {
-    for (size_t k = 0; k < j->n_parts; k++)
+    for (size_t k = j->n_parts; k-- != 0u;)
         sync_write_reserve_rollback(s, &j->res[k]);
     j->n_parts = 0;
 }
@@ -14039,9 +14106,9 @@ static stm_status promote_read_cold(stm_sync *s, sync_promote_job *j,
     return sync_replicas_failed(rec_bad, dev_err, unread, last_err);
 }
 
-/* Encrypt each part under its reservation and write it to every replica.
- * Needs no s->lock (RC-3's Phase 2): the reservation pins its devices and
- * names blocks no other thread can. On failure the caller rolls back. */
+/* Encrypt each part under its reservation and write it to every replica. Needs no
+ * s->lock (RC-3's Phase 2): the reservation pins its devices and names blocks no other
+ * thread can. On failure the caller rolls back. */
 static stm_status promote_store_parts(stm_sync *s, sync_promote_job *j,
                                       const uint8_t *plain)
 {
@@ -14092,6 +14159,7 @@ static stm_status promote_swap_locked(stm_sync *s, sync_promote_job *j)
         const sync_write_piece *wp = sync_write_pieces(&j->res[k]);
         for (size_t p = 0; p < j->res[k].n_pieces; p++, at++) {
             pieces[at].len = wp[p].len;
+            pieces[at].serial = wp[p].serial;
             for (size_t r = 0; r < r0->n_replicas; r++)
                 pieces[at].paddrs[r] = wp[p].replicas[r];
         }
@@ -14102,7 +14170,7 @@ static stm_status promote_swap_locked(stm_sync *s, sync_promote_job *j)
         ms = stm_extent_promote_swap_to_hot(
                 s->extent_idx, C->dataset_id, C->ino, C->off, C->len, C,
                 pieces[0].paddrs, (uint8_t)r0->n_replicas,
-                /*gen=*/r0->write_gen, /*key_id=*/r0->enc_key_id,
+                /*gen=*/r0->write_gen, pieces[0].serial, /*key_id=*/r0->enc_key_id,
                 /*origin_*=*/C->dataset_id, C->ino, C->off,
                 /*link_gen=*/r0->write_gen, dropped_hash);
     else
@@ -14273,8 +14341,7 @@ static bool promote_readable(stm_sync *s, sync_promote_job *j)
  * SYNC_PROMOTE_PIECES_MAX recordsizes, then the hold that publishes them,
  * as a write's (RC-3). Returns HOLDING s->lock. Meanwhile:
  *   - a wedge or read-only flag set meanwhile is caught in the publishing
- *     hold, and the parts roll back (PENDING, a write having reached
- *     them);
+ *     hold, and the parts roll back (sync_write_reserve_rollback);
  *   - a commit may close the gen the parts were encrypted in, or their key
  *     may be rotated and pruned (stm_sync_keyschema_sweep cannot see a
  *     record not yet indexed): the parts roll back, AGAIN, so a record is
@@ -15277,14 +15344,14 @@ static bool scrub_dek_locked(stm_sync *s, const stm_extent_record *rec,
     return true;
 }
 
-/* Whether two records are one write: the same blocks, generation,
- * length, key and origin. Blocks reused by a later write come back
- * under a new generation. */
+/* Whether two records are one write: the same blocks, generation, serial,
+ * length, key and origin. */
 static bool scrub_same_write(const stm_extent_record *a,
                              const stm_extent_record *b)
 {
     if (a->kind != b->kind || a->n_replicas != b->n_replicas ||
-        a->gen != b->gen || a->len != b->len || a->key_id != b->key_id ||
+        a->gen != b->gen || a->serial != b->serial ||
+        a->len != b->len || a->key_id != b->key_id ||
         a->origin_dataset_id != b->origin_dataset_id ||
         a->origin_ino != b->origin_ino || a->origin_off != b->origin_off)
         return false;
@@ -15335,8 +15402,8 @@ static stm_status scrub_lookup_now(stm_sync *s, const stm_extent_record *rec,
  * a FAULTED allocator and rejoin does not reconcile it, so its blocks are
  * given out again under the records naming them (an open defect of that
  * path, which harms every writer). Caller holds the pool's shared lock,
- * so no device changes state, and s->lock, under which no allocator run
- * is freed. */
+ * so no device changes state, and s->lock: what a record named goes PENDING,
+ * and only a commit, under s->lock, makes it free. */
 static bool scrub_target_owned_locked(stm_sync *s, uint64_t paddr,
                                       size_t total_bytes)
 {
@@ -15360,7 +15427,8 @@ typedef struct {
 } scrub_reads;
 
 /* bptr.tla::ScanRead x NReplicas: read each replica of `rec` and
- * AEAD-verify it under the canonical (rec->paddrs[0], rec->gen) nonce,
+ * AEAD-verify it under the canonical (rec->paddrs[0], rec->gen,
+ * rec->serial) nonce,
  * keeping the first that verifies in `src`. P7-15 splits a failure into
  * an I/O error (`io_err`) and a csum-fail so the repair log's `type`
  * can carry bptr.tla's `read_outcome`. */
@@ -15384,7 +15452,7 @@ static void scrub_read_replicas(stm_sync *s, const stm_extent_record *rec,
         }
         size_t pt_out = 0;
         if (stm_extent_decrypt(s->cipher, dek, rec->paddrs[0],
-                               rec->gen, ad, cbuf, total_bytes, pbuf,
+                               rec->gen, rec->serial, ad, cbuf, total_bytes, pbuf,
                                rec->len, &pt_out) != STM_OK) {
             rd->all_ok = false;   /* csum-fail */
             continue;
@@ -15432,7 +15500,7 @@ scrub_rewrite_locked(stm_sync *s, const stm_extent_record *rec,
             stm_bdev_write(bd_j, boff_j, src, total_bytes) != STM_OK ||
             stm_bdev_read(bd_j, boff_j, back, total_bytes) != STM_OK ||
             stm_extent_decrypt(s->cipher, dek, rec->paddrs[0],
-                               rec->gen, ad, back, total_bytes, pbuf,
+                               rec->gen, rec->serial, ad, back, total_bytes, pbuf,
                                rec->len, &pt_out) != STM_OK) {
             emit_repair_log(s, target, j, source, (uint8_t)rd->picked,
                             pre_type, STM_REPAIR_RESULT_FAIL);
@@ -15533,9 +15601,9 @@ sync_scrub_verify_cb(uint64_t paddr, void *ctx)
     }
 
     /* The second look, under s->lock: is the copy still the extent's
-     * write? No block becomes free while s->lock is held (a commit
-     * sweeps freed blocks, and an unwritten reservation is given back,
-     * only under it). A record looked up at the copy's coordinates that
+     * write? What a record named goes PENDING, whoever drops it, and only a
+     * commit, under s->lock, makes it free. (A reservation is free at once,
+     * but no record named it.) A record looked up at the copy's coordinates that
      * is another write, or none, answers OK: the copy's blocks are not
      * that extent's now. A record moved to other coordinates with its
      * blocks (a key shift, a reflink sibling still naming them) is
@@ -15754,7 +15822,13 @@ stm_status stm_sync_meta_stores(stm_sync *s, stm_sync_stores *out)
         rc = stm_dataset_index_measure(s->dataset_idx, &out->datasets);
     out->clones = stm_dataset_index_clones(s->dataset_idx);
     if (rc == STM_OK && s->snap_idx)
-        rc = stm_snapshot_index_measure(s->snap_idx, &out->snapshots);
+        rc = stm_snapshot_index_measure(s->snap_idx, &out->snapshots, &out->views);
+    if (rc == STM_OK && s->snap_idx) {
+        rc = stm_snapshot_index_lists_debt(s->snap_idx, &out->lists);
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+        out->lists_last = stm_snapshot_lists_reserves_for_test(s->snap_idx);
+#endif
+    }
     if (rc == STM_OK && s->cas_idx)
         rc = stm_cas_index_measure(s->cas_idx, &out->cas, &out->unref);
     if (rc == STM_OK && s->repair_log)
@@ -15767,6 +15841,8 @@ stm_status stm_sync_meta_stores(stm_sync *s, stm_sync_stores *out)
     out->most_keys = stm_keyschema_most_of_one(s->keyschema);
     for (size_t i = 0; i < STM_POOL_DEVICES_MAX; i++)
         out->devices += s->allocs[i] != NULL;
+    const size_t slots = stm_pool_device_count(s->pool);
+    out->copies = slots < STM_EXTENT_MAX_REPLICAS ? slots : STM_EXTENT_MAX_REPLICAS;
     if (rc == STM_OK && s->allocs[0])
         rc = stm_alloc_measure(s->allocs[0], &out->alloc, &out->swept);
     pthread_mutex_unlock(&s->lock);
@@ -15779,6 +15855,11 @@ static uint64_t sync_sat_add(uint64_t a, uint64_t b)
     return a > UINT64_MAX - b ? UINT64_MAX : a + b;
 }
 
+static uint64_t sync_sat_mul(uint64_t a, uint64_t b)
+{
+    return b != 0u && a > UINT64_MAX / b ? UINT64_MAX : a * b;
+}
+
 static uint64_t sync_min(uint64_t a, uint64_t b)
 {
     return a < b ? a : b;
@@ -15786,6 +15867,49 @@ static uint64_t sync_min(uint64_t a, uint64_t b)
 
 enum { STORE_ROOTS, STORE_DATASETS, STORE_SNAPSHOTS, STORE_CAS, STORE_ALLOC,
        STORE_KEYS, STORE_CLAIMED };
+
+/* What only snapshots name: the entries made of what the datasets' trees and the
+ * data let go, one for each replica of a record, and those that go. Every entry of one commit died in its
+ * generation, later than any there is, so those of one kind and dataset come to
+ * one place of the tree. A tree no commit has written yet is written whole,
+ * whatever goes from it. */
+static stm_btree_engine_claim sync_lists_claim(const stm_sync_stores *z,
+                                               const stm_sync_store_growth *g)
+{
+    stm_btree_engine_claim c = { .dels = z->lists.fresh ? 0 : g->list_takes };
+    if (z->views != 0u || g->snapshots != 0u)
+        c.puts = sync_sat_add(sync_sat_mul(g->data_drops, z->copies),
+                              g->tree_drops);
+    const uint64_t each = stm_snapshot_list_entry_bytes();
+    c.put_bytes = c.puts > UINT64_MAX / each ? UINT64_MAX : c.puts * each;
+    const uint64_t ends = g->trees > UINT64_MAX / 3u ? UINT64_MAX : 3u * g->trees;
+    c.reach = sync_sat_add(sync_min(c.puts, ends),
+                           sync_min(c.dels, g->list_leaves));
+    return c;
+}
+
+/* Whether the claim's commit writes the lists' tree, and with it its root's record
+ * among the snapshots. Unlike a dataset's, a tree that never had an entry is not
+ * written empty. */
+static bool sync_lists_move(const stm_sync_stores *z, const stm_btree_engine_claim *c)
+{
+    const stm_btree_engine_debt *d = &z->lists;
+    return (d->n_put | d->n_del | d->msgs | c->puts | c->dels) != 0u;
+}
+
+/* The nodes it writes of that tree, and the tree after it. */
+static uint64_t sync_lists_price(const stm_sync_stores *z,
+                                 const stm_sync_store_growth *g,
+                                 stm_btree_engine_debt *after)
+{
+    const stm_btree_engine_claim c = sync_lists_claim(z, g);
+    if (!sync_lists_move(z, &c)) {
+        if (after) *after = z->lists;
+        return 0;
+    }
+    if (after) stm_btree_engine_debt_after(&z->lists, &c, after);
+    return stm_btree_engine_commit_bound(&z->lists, &c);
+}
 
 /* What `g`, and the commit itself, change in each store that `z` measures. */
 static void sync_store_claims(const stm_sync_stores *z,
@@ -15804,23 +15928,25 @@ static void sync_store_claims(const stm_sync_stores *z,
     c[STORE_DATASETS]  = (stm_tree_image_claim){
         .adds = g->datasets, .edits = sync_sat_add(g->trees, g->dataset_edits),
     };
+    const stm_btree_engine_claim lc = sync_lists_claim(z, g);
+    const bool lists = sync_lists_move(z, &lc);
     is[STORE_SNAPSHOTS] = &z->snapshots;
     c[STORE_SNAPSHOTS]  = (stm_tree_image_claim){
-        .adds  = sync_sat_add(sync_min(g->trees, z->snapshots.records),
-                              g->snapshots),
-        .edits = g->snapshot_edits,
+        .adds  = sync_sat_add(g->snapshots, lists && z->lists.fresh ? 1u : 0u),
+        .edits = sync_sat_add(g->snapshot_edits, lists && !z->lists.fresh ? 1u : 0u),
     };
     /* A chunk that loses its last reference leaves in the same commit, and
      * its blocks are freed. */
+    const uint64_t counts = sync_sat_add(g->data_drops, g->data_frees);
     is[STORE_CAS] = &z->cas;
     c[STORE_CAS]  = (stm_tree_image_claim){
         .adds  = g->chunks,
-        .edits = sync_sat_add(sync_min(g->data_drops, chunks), z->unref),
+        .edits = sync_sat_add(sync_min(counts, chunks), z->unref),
     };
     is[STORE_ALLOC] = &z->alloc;
     c[STORE_ALLOC]  = (stm_tree_image_claim){
         .adds  = g->data_pieces,
-        .edits = sync_sat_add(g->data_drops, z->unref),
+        .edits = sync_sat_add(counts, z->unref),
     };
     is[STORE_KEYS] = &z->keys;
     c[STORE_KEYS]  = (stm_tree_image_claim){ .adds = g->keys,
@@ -15867,14 +15993,16 @@ void stm_sync_meta_price(const stm_sync_stores *z, const stm_sync_store_growth *
     }
     out->after.unref   = 0;
     out->after.clones  = sync_sat_add(z->clones, g->clones);
+    out->after.views   = sync_sat_add(z->views, g->snapshots);
     /* A dataset comes with a key; any other may be the same one's. */
     out->after.most_keys = sync_sat_add(
         z->most_keys != 0u ? z->most_keys : sync_min(g->datasets, 1u),
         g->keys > g->datasets ? g->keys - g->datasets : 0u);
-    /* The trees finalize past the flush of the images, and what each supersedes
-     * goes on its newest snapshot's list then: that record is due. */
-    out->after.snapshots.due = sync_min(g->trees, sync_sat_add(
-                                   z->snapshots.records, g->snapshots));
+    out->writes = sync_sat_add(out->writes,
+                               sync_lists_price(z, g, &out->after.lists));
+    out->grows = sync_sat_add(out->grows, sync_sat_add(
+        out->after.lists.leaves - z->lists.leaves,
+        out->after.lists.internal - z->lists.internal));
     /* The nodes it has yet to get and once more all: what it takes of the
      * first the next price no longer asks for, so it is no growth here. */
     const uint64_t most = sync_repairs_most(z);
@@ -15911,6 +16039,13 @@ bool stm_sync_stores_kept_for_test(const stm_sync_stores *z,
                        (unsigned long long)keys,
                        (unsigned long long)then[i]->last_nodes,
                        (unsigned long long)nodes);
+        return false;
+    }
+    const uint64_t lists = sync_lists_price(z, g, NULL);
+    if (now->lists_last > lists) {
+        (void)snprintf(why, len, "snapshot lists: %llu nodes of %llu",
+                       (unsigned long long)now->lists_last,
+                       (unsigned long long)lists);
         return false;
     }
     const uint64_t most = sync_repairs_most(z);

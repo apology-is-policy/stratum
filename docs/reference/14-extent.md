@@ -19,10 +19,10 @@ The extent module is the bridge between:
   hydrates from `ub_extent_root`; persists every commit — P7-3).
 - **Dataset** (every regular file's data lives in this index, keyed
   by the file's dataset_id + ino).
-- **Snapshot dead-list** (extent-mutation paths that drop a live
-  paddr feed each dropped paddr through
+- **What only snapshots name** (extent-mutation paths that drop a live
+  paddr feed each dropped paddr, with the gen it was born in, through
   `stm_snapshot_index_overwrite_block` to compose with
-  `dead_list.tla::OverwriteBlock`).
+  `dead_tree.tla::Drop`).
 - **Allocator** (the new extent's paddr is reserved upstream; the
   dropped paddrs flow back through allocator-free at sync close).
 
@@ -119,12 +119,12 @@ replica sets against each other and against the records they drop).
 The pool-wide paddr-in-use and cohabit scans are compiled only with
 `STRATUM_BUILD_TESTING_HOOKS`, as an oracle that passes over a dataset
 whose tree does not read. The allocator decides a block is free, as in
-ZFS, and it is what keeps the AEAD nonce `(paddrs[0], gen)` unique
-under a dataset's DEK: `stm_alloc_reserve` hands out only a gap
+ZFS: `stm_alloc_reserve` hands out only a gap
 (allocated and PENDING entries are never handed out:
 `allocator.tla::NoDoubleAlloc`), and a freed block stays PENDING until
 a commit past its free gen, so it returns only at a later gen
-(`NoReuseInSameGen`, `NonceNeverReused`). Every live reference holds a
+(`NoReuseInSameGen`). The AEAD nonce of a data write needs neither, for
+the write has a serial (`01-crypto.md`). Every live reference holds a
 count -- the write's reservation, a reflink's `stm_alloc_ref` -- or is
 a clone's record of a block older than its origin snapshot, whose count
 the origin's lineage holds while the clone's snapshot is held
@@ -180,9 +180,10 @@ descend), then `stm_btree_engine_scan` walks every record into a
 mount scratch ctx. Validates each record's decode + runs the mount-
 time structural validator `ex_mount_validate` (cross-record
 NoOverlapWithinIno + SharedReplicasAreCohabit — partial paddr-share
-between two records is refused; whole-set match with matching
-(gen, key_id, origin_*) tuple is accepted as legitimate reflink-
-siblings). Post-condition: `current_txg` raised to
+between two records is refused; whole-set match with the same
+first block and matching (gen, serial, key_id, origin_*) tuple is
+accepted as legitimate reflink-siblings: first block, gen and serial
+are the nonce's). Post-condition: `current_txg` raised to
 `max(loaded write_gen)` per `extent.tla::BirthTxgBound`, so post-
 mount Write/Overwrite cannot stamp an extent at a gen below any
 persisted gen.
@@ -210,8 +211,7 @@ their CAS-tier storage is reclaimed separately (9.7-impl-4c-ii).
 `stm_fs_rollback_snapshot`'s `fs_rollback_reclaim_diverged_extents`
 calls it on the pre-rollback live root AND the snapshot root, then
 set-differences the two paddr sets and `stm_alloc_free`s `old \ snap`
-— the data-tier projection of `dead_list.tla::Rollback`'s
-live-divergence term. A paddr a HOT extent reflink-shares across the
+— the data half of `dead_tree.tla::Rollback`'s `since`. A paddr a HOT extent reflink-shares across the
 snapshot boundary is referenced by a snapshot-tree extent, so it
 lands in the snapshot set and the difference excludes it. An all-zero
 triple enumerates nothing (`STM_OK`, `cb` never invoked).
@@ -338,8 +338,8 @@ origin tuple. The caller (sync layer's `stm_sync_reflink`) MUST
 have already bumped allocator refcounts on each paddr — this API
 only inserts the record. In TESTING builds `cohabit_check_global_locked`
 checks extent.tla::SharedReplicasAreCohabit at insert time: a paddr can
-appear in another live record ONLY when the whole replica set +
-gen + key_id + origin tuple matches; partial overlap or whole-
+appear in another live record ONLY when the whole replica set, its
+first block, gen, serial, key_id and origin tuple match; partial overlap or whole-
 share-with-mismatched-tuple is refused with STM_EEXIST. Refusals
 also include zero (dst_ds, dst_ino, origin_ds, origin_ino), zero
 or invalid replica set, dst-overlap with an existing extent, and
@@ -440,8 +440,9 @@ login (`29-concurrency.md`).
 
 | Spec | Pins |
 |---|---|
-| `extent.tla` | `NoOverlapWithinIno` (load-bearing) — two distinct extents in the same `(ds, ino)` cannot cover overlapping byte ranges. `LengthPositive` — every extent has `len ≥ 1`. `BirthTxgBound` — `gen ≤ current_txg`. `AllExtentsInBounds` — `off + len` doesn't overflow the modeled file size cap (uint64 in C). `PaddrFreshness` — every extent's paddr is fresh from the allocator's perspective; the C impl narrows the spec's monotonic-only `used_paddrs` to "paddrs in current extents", which composes with `allocator.tla::NoReuseInSameGen` for end-to-end nonce uniqueness. |
-| `dead_list.tla` | composed at the C-impl boundary: each dropped paddr from `Overwrite` / `Truncate` / `DeleteFile` flows through `stm_snapshot_index_overwrite_block` (which realizes `dead_list.tla::OverwriteBlock`). |
+| `extent.tla` | `NoOverlapWithinIno` (load-bearing) — two distinct extents in the same `(ds, ino)` cannot cover overlapping byte ranges. `LengthPositive` — every extent has `len ≥ 1`. `BirthTxgBound` — `gen ≤ current_txg`. `AllExtentsInBounds` — `off + len` doesn't overflow the modeled file size cap (uint64 in C). `PaddrFreshness` — every extent's paddr is fresh from the allocator's perspective; the C impl narrows the spec's monotonic-only `used_paddrs` to "paddrs in current extents", which composes with `allocator.tla::NoReuseInSameGen`: what a record of this gen named is not written again before the gen commits. |
+| `data_nonce.tla` | a data write's nonce is its own by its serial (`01-crypto.md`), and a record opens what lies on its block, before and after a crash. |
+| `dead_tree.tla` | composed at the C-impl boundary: each dropped paddr from `Overwrite` / `Truncate` / `DeleteFile` flows through `stm_snapshot_index_overwrite_block` (which realizes `dead_tree.tla::Drop`). |
 | `allocator.tla` | composed at the C-impl boundary: every paddr passed to `Write` / `Overwrite` is an allocator-fresh paddr; the allocator pins `NoReuseInSameGen`. The extent module additionally pins live-disjointness across all (ds, ino). |
 
 SPEC-TO-CODE mapping (in `src/extent/extent_index.c`):
@@ -497,8 +498,10 @@ dataset trees is incremental.
 
 ```
 off  size  field
-  0    1   n_replicas       (u8)   — 1..STM_EXTENT_MAX_REPLICAS=4
-  1    7   reserved         (zero) — anti-tamper
+  0    1   kind             (u8)   — HOT; a COLD value has the chunk's hash in
+                                     place of the paddrs, no replica, no serial
+  1    1   n_replicas       (u8)   — 1..STM_EXTENT_MAX_REPLICAS=4
+  2    6   serial           (le48) — the data write's, in the nonce (v40)
   8    8   paddr_0          (le64) — always non-zero
  16    8   paddr_1          (le64) — 0 if n_replicas < 2
  24    8   paddr_2          (le64) — 0 if n_replicas < 3
@@ -517,7 +520,7 @@ off  size  field
 
 Each extent stores up to `STM_EXTENT_MAX_REPLICAS=4` paddrs; unused
 slots are zero (sentinel). `paddrs[0]` is the canonical "base" paddr
-used for AEAD nonce (`paddr_0 || gen || pool_uuid`); other replicas
+used for the AEAD nonce (with gen, serial and pool_uuid, `01-crypto.md`); other replicas
 hold bytewise-identical ciphertext+tag. The decoder enforces:
 n_replicas ∈ [1, 4]; paddrs[0..n) all non-zero; paddrs[n..4) all
 zero; pairwise distinctness within the replica set; origin_*
@@ -532,7 +535,7 @@ bytes [88..95] all-zero.
 here. `stm_sync_read_extent` reads the stamped key_id and resolves
 the matching DEK — RETIRED keys remain reachable so pre-rotation
 extents stay decryptable. The DEK is NOT in the AEAD nonce or AD;
-the nonce stays canonical `(paddrs[0], write_gen, pool_uuid)` so
+the nonce stays canonical `(paddrs[0], write_gen, serial, pool_uuid)` so
 the per-replica AEAD-tag check is unchanged. The pre-P7-10 always-
 zero `xxh` slot at offset 56 is reused for `key_id` — a v14 pool
 mounted under v15 would have `key_id=0` everywhere (semantically
@@ -628,7 +631,7 @@ layout changes.
   drop-only (drops fully-past-truncation extents). Production
   partial-shrink semantics live one layer up at
   `stm_sync_truncate`, which read+decrypt+re-encrypts the kept
-  prefix under fresh `(paddr_0, current_gen)` AEAD nonce before
+  prefix under a fresh `(paddr_0, current_gen, serial)` AEAD nonce before
   delegating to `stm_extent_truncate` for the past-extent drop. The
   spec model is in `extent.tla::Truncate` (P7-9 refinement);
   `NoOverlapWithinIno` holds across both branches.
@@ -645,8 +648,8 @@ layout changes.
 
 | Suite | Count | Coverage |
 |---|---|---|
-| `test_extent_index` | 78 | Lifecycle (create / close / advance_txg with all error paths including R34 P3-2 NULL-idx parity). Write — basic insert + lookup roundtrip; refuses zero-len, zero-args, off+len overflow, future write_gen, overlap with existing in-ino, paddr already-in-use. Overwrite — into hole returns no drops; drops one extent; drops multiple overlapping; doesn't touch other (ds, ino); refuses paddr-cycle (new_paddr equals a dropped extent); refuses paddr-collision with live extent in different (ds, ino); refuses bad args. Truncate — drops past-size extents; truncate-to-zero drops all; no drops when new_size > max extent end; doesn't touch other (ds, ino). DeleteFile — drops all in (ds, ino); idempotent on empty (ds, ino). Lookup — hole boundaries (off < extent.off, off ≥ extent.off+extent.len, off=last byte); unknown (ds, ino) returns ENOENT. Iter — returns off-ascending despite insertion order; early terminate on cb=false; filters by (ds, ino). Multi-replica write / overwrite / truncate / reflink (P7-6 / P7-16). ERRORCHECK reentry — cb-runs-under-lock smoke test. Concurrent stress — 4 workers × 256 ops each on disjoint (ds, ino) all serialize cleanly. **R34 P2-1 regression** — out-arg zeroing on `idx==NULL` early return for overwrite / truncate / delete_file. **9.7-impl-4c `collect_engine_data_paddrs_at`** (2 tests) — arg validation (NULL idx / NULL cb / dataset_id=0 / dataset-index-unattached EINVAL); all-zero "empty dataset" triple → STM_OK with cb never invoked (the real-tree walk on committed trees is covered end-to-end by `test_fs`'s rollback-reclaim integration test). **9.7-impl-4c-ii `collect_engine_cold_records_at`** (2 tests) — same arg-validation + empty-triple shape for the COLD-record collector. |
-| `test_fs` | 298 | The fs-integration suite, with the binaries split from it (`test_fs_phase8`, `test_fs_write_path`, `test_fs_identity`, `test_fs_windows`, `test_fs_frag`, `test_fs_clone`) (cross-referenced here for the data-path coverage it exercises via the extent index). Extent-relevant: write/read 4 KiB roundtrip; read-hole returns zeros; write-args validation; COW-drop routing (to alloc-free without a snapshot, to the snap dead-list with one); cross-mount durability; multi-extent per ino; **9.7-impl-4c** `fs_rollback_reclaims_diverged_data_extents`; **9.7-impl-4c-ii** `fs_rollback_reclaims_diverged_cold_extents`; **9.7-impl-4c-iii** `fs_rollback_reclaims_cleared_dead_list_cold_garbage`; **9.7-impl-4d (this chunk)** lifts the impl-4 newer-snapshot refusal and adds 6 new tests: `fs_rollback_destroys_newer_snapshot_cascade` (rolling back past a newer snap now succeeds + the newer snap is destroyed -- replaces the prior `..._refuses_when_newer_snapshot_exists` which pinned the impl-4 STM_ENOTSUPPORTED behavior); `fs_rollback_refuses_when_newer_snapshot_held` (R160 P1-1 -- pre-drain `STM_EBUSY` refusal as a true no-op; both snapshots remain PRESENT post-refusal); `fs_rollback_4d_frees_newer_snap_case_b_data_garbage` (case-(b) HOT-extent garbage in a newer snap's data dead-list IS reclaimed at rollback); `fs_rollback_4d_keeps_case_a_data_paddrs_live` (case-(a) -- a paddr in s.view that ALSO appears in a newer snap's data dead-list stays allocated; the post-rollback live tree reads through it); `fs_rollback_4d_destroys_multiple_newer_snaps` (a chain of 3 newer snaps -> all ABSENT post-rollback, target is most-recent); `fs_rollback_4d_cold_dedup_correct` (cold-tier counted subtraction -- a hash unique to the newer snap's dead-list dereffes correctly; the case-(a) hash in s.view stays at refcount 1). API-surface tests: `snapshot_collect_newer_empty_returns_ok_null` + `snapshot_collect_newer_returns_ascending_present` (ascending order, only PRESENT snaps, ABSENT slots skipped, args validation). Per-test detail lives in the fs / snapshot reference sections. |
+| `test_extent_index` | 82 | Lifecycle (create / close / advance_txg with all error paths including R34 P3-2 NULL-idx parity). Write — basic insert + lookup roundtrip; refuses zero-len, zero-args, off+len overflow, future write_gen, overlap with existing in-ino, paddr already-in-use. Overwrite — into hole returns no drops; drops one extent; drops multiple overlapping; doesn't touch other (ds, ino); refuses paddr-cycle (new_paddr equals a dropped extent); refuses paddr-collision with live extent in different (ds, ino); refuses bad args. Truncate — drops past-size extents; truncate-to-zero drops all; no drops when new_size > max extent end; doesn't touch other (ds, ino). DeleteFile — drops all in (ds, ino); idempotent on empty (ds, ino). Lookup — hole boundaries (off < extent.off, off ≥ extent.off+extent.len, off=last byte); unknown (ds, ino) returns ENOENT. Iter — returns off-ascending despite insertion order; early terminate on cb=false; filters by (ds, ino). Multi-replica write / overwrite / truncate / reflink (P7-6 / P7-16). ERRORCHECK reentry — cb-runs-under-lock smoke test. Concurrent stress — 4 workers × 256 ops each on disjoint (ds, ino) all serialize cleanly. **R34 P2-1 regression** — out-arg zeroing on `idx==NULL` early return for overwrite / truncate / delete_file. **9.7-impl-4c `collect_engine_data_paddrs_at`** (2 tests) — arg validation (NULL idx / NULL cb / dataset_id=0 / dataset-index-unattached EINVAL); all-zero "empty dataset" triple → STM_OK with cb never invoked (the real-tree walk on committed trees is covered end-to-end by `test_fs`'s rollback-reclaim integration test). **9.7-impl-4c-ii `collect_engine_cold_records_at`** (2 tests) — same arg-validation + empty-triple shape for the COLD-record collector. What a mount asks of records that share a block, field by field (`ex_validate_refuses_records_that_share_a_block_and_differ`, past the write checks by `stm_extent_put_for_test`), and the serials an encoder refuses. |
+| `test_fs` | 298 | The fs-integration suite, with the binaries split from it (`test_fs_phase8`, `test_fs_write_path`, `test_fs_identity`, `test_fs_windows`, `test_fs_frag`, `test_fs_clone`) (cross-referenced here for the data-path coverage it exercises via the extent index). Extent-relevant: write/read 4 KiB roundtrip; read-hole returns zeros; write-args validation; COW-drop routing (to alloc-free without a snapshot, to the snap dead-list with one); cross-mount durability; multi-extent per ino; **9.7-impl-4c** `fs_rollback_reclaims_diverged_data_extents`; **9.7-impl-4c-ii** `fs_rollback_reclaims_diverged_cold_extents`; **9.7-impl-4c-iii** `fs_rollback_gives_back_what_only_newer_snapshots_held_cold`; **9.7-impl-4d (this chunk)** lifts the impl-4 newer-snapshot refusal and adds 6 new tests: `fs_rollback_destroys_newer_snapshot_cascade` (rolling back past a newer snap now succeeds + the newer snap is destroyed -- replaces the prior `..._refuses_when_newer_snapshot_exists` which pinned the impl-4 STM_ENOTSUPPORTED behavior); `fs_rollback_refuses_when_newer_snapshot_held` (R160 P1-1 -- pre-drain `STM_EBUSY` refusal as a true no-op; both snapshots remain PRESENT post-refusal); `fs_rollback_4d_frees_newer_snap_case_b_data_garbage` (case-(b) HOT-extent garbage in a newer snap's data dead-list IS reclaimed at rollback); `fs_rollback_4d_keeps_case_a_data_paddrs_live` (case-(a) -- a paddr in s.view that ALSO appears in a newer snap's data dead-list stays allocated; the post-rollback live tree reads through it); `fs_rollback_4d_destroys_multiple_newer_snaps` (a chain of 3 newer snaps -> all ABSENT post-rollback, target is most-recent); `fs_rollback_4d_cold_dedup_correct` (cold-tier counted subtraction -- a hash unique to the newer snap's dead-list dereffes correctly; the case-(a) hash in s.view stays at refcount 1). API-surface tests: `snapshot_collect_newer_empty_returns_ok_null` + `snapshot_collect_newer_returns_ascending_present` (ascending order, only PRESENT snaps, ABSENT slots skipped, args validation). Per-test detail lives in the fs / snapshot reference sections. |
 
 `test_extent` (Phase 4) covers the AEAD-wrap helpers; that suite is
 unrelated to the index API and stays separate.
@@ -669,7 +672,7 @@ unrelated to the index API and stays separate.
       + bdev.write + extent_overwrite + drop-routing through
       `sync_drop_paddr_locked` (snapshot.overwrite_block → if
       free, alloc.free with device routing via stm_paddr_device).
-      Composes extent.tla::Overwrite + dead_list.tla::OverwriteBlock
+      Composes extent.tla::Overwrite + dead_tree.tla::Drop
       + allocator.tla::Free at the C-impl boundary.
 - [x] POSIX-shape `stm_fs_write` / `stm_fs_read` (P7-4): thin fs.c
       wrappers with FS_GUARD_WRITE / FS_GUARD_READ.
@@ -693,9 +696,9 @@ unrelated to the index API and stays separate.
       extent's full replica set.
 - [x] **P7-9 partial-extent shrink** at `stm_sync_truncate`:
       crossing extent is read+decrypted, kept prefix re-encrypted
-      under fresh `(paddr_0, current_gen)` AEAD nonce, original
-      drops via the COW overwrite path (replicas route through
-      dead-list / free per snapshot context). Spec refinement in
+      under a fresh `(paddr_0, current_gen, serial)` AEAD nonce, original
+      drops via the COW overwrite path (each replica gets an entry
+      or is freed, as a snapshot names it or not). Spec refinement in
       `extent.tla::Truncate` adds a second branch for the
       crossing case under fresh `replicas \cap used_paddrs = {}`.
 - [ ] Coalescing — quality-of-implementation; correctness preserved

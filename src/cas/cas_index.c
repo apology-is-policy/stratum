@@ -75,6 +75,7 @@ struct stm_cas_index {
     stm_cas_record   *records;         /* ascending by content_hash */
     size_t            n_records;
     size_t            cap_records;
+    size_t            n_unref;         /* of them, those without a reference */
     uint64_t          current_txg;
 
     stm_bdev         *bdev;
@@ -330,7 +331,7 @@ stm_status stm_cas_ref(stm_cas_index *idx,
         must_unlock(&idx->lock);
         return STM_EOVERFLOW;
     }
-    idx->records[i].refcount += 1u;
+    if (idx->records[i].refcount++ == 0u) idx->n_unref--;
     stm_tree_image_touch(&idx->image, content_hash);
     must_unlock(&idx->lock);
     return STM_OK;
@@ -338,7 +339,13 @@ stm_status stm_cas_ref(stm_cas_index *idx,
 
 stm_status stm_cas_deref(stm_cas_index *idx,
                           const uint8_t content_hash[STM_CAS_HASH_LEN]) {
-    if (!idx || !content_hash) return STM_EINVAL;
+    return stm_cas_deref_many(idx, content_hash, 1u);
+}
+
+stm_status stm_cas_deref_many(stm_cas_index *idx,
+                              const uint8_t content_hash[STM_CAS_HASH_LEN],
+                              uint64_t n) {
+    if (!idx || !content_hash || n == 0u) return STM_EINVAL;
 
     must_lock(&idx->lock);
     ptrdiff_t i = find_by_hash_locked(idx, content_hash);
@@ -346,11 +353,12 @@ stm_status stm_cas_deref(stm_cas_index *idx,
         must_unlock(&idx->lock);
         return STM_ENOENT;
     }
-    if (idx->records[i].refcount == 0u) {
+    if (idx->records[i].refcount < n) {
         must_unlock(&idx->lock);
         return STM_EINVAL;
     }
-    idx->records[i].refcount -= 1u;
+    idx->records[i].refcount -= (uint32_t)n;
+    if (idx->records[i].refcount == 0u) idx->n_unref++;
     stm_tree_image_touch(&idx->image, content_hash);
     must_unlock(&idx->lock);
     return STM_OK;
@@ -383,6 +391,7 @@ stm_status stm_cas_gc(stm_cas_index *idx,
     }
 
     records_remove_at(idx, (size_t)i);
+    idx->n_unref--;
     must_unlock(&idx->lock);
     return STM_OK;
 }
@@ -427,6 +436,15 @@ stm_status stm_cas_count(const stm_cas_index *idx, size_t *out_count) {
     *out_count = idx->n_records;
     must_unlock(lock);
     return STM_OK;
+}
+
+uint64_t stm_cas_unreferenced(const stm_cas_index *idx) {
+    if (!idx) return 0;
+    pthread_mutex_t *lock = cas_lock(idx);
+    must_lock(lock);
+    const uint64_t n = idx->n_unref;
+    must_unlock(lock);
+    return n;
 }
 
 /* =========================================================================
@@ -534,10 +552,7 @@ static stm_status cas_each(void *owner,
 
 static uint64_t cas_live(void *owner) {
     const stm_cas_index *idx = owner;
-    uint64_t n = 0;
-    for (size_t i = 0; i < idx->n_records; i++)
-        n += idx->records[i].refcount != 0u;
-    return n;
+    return idx->n_records - idx->n_unref;
 }
 
 static const stm_tree_image_source CAS_SRC = {
@@ -715,6 +730,7 @@ stm_status stm_cas_index_load(stm_cas_index *idx,
     idx->records      = lc.shadow;
     idx->n_records    = lc.shadow_len;
     idx->cap_records  = lc.shadow_cap;
+    idx->n_unref      = 0;
 
     if (lc.max_gen > idx->current_txg) {
         idx->current_txg = lc.max_gen;
@@ -750,7 +766,7 @@ stm_status stm_cas_index_measure(stm_cas_index *idx, stm_tree_image_size *out,
     stm_status s = cas_bound_locked(idx)
                  ? stm_tree_image_measure(&idx->image, CAS_VAL_LEN, out)
                  : STM_EINVAL;
-    if (s == STM_OK) *out_unref = idx->n_records - out->records;
+    if (s == STM_OK) *out_unref = idx->n_unref;
     must_unlock(&idx->lock);
     return s;
 }

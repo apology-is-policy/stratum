@@ -649,6 +649,12 @@ uint64_t stm_sync_pending_free_blocks(stm_sync *s);
 /* Of those, the ones freed at generation `gen` or before: what an op refused then
  * waits for, whatever others free meanwhile. A walk of each PENDING list. */
 uint64_t stm_sync_pending_freed_by(stm_sync *s, uint64_t gen);
+/* Of the latter, those that a record had named (stm_alloc_pending_named_by). */
+uint64_t stm_sync_pending_named_by(stm_sync *s, uint64_t gen);
+
+/* How often a device had no room (STM_ENOSPC) for data the calling thread wrote outside a
+ * drain: tells such a write's STM_ENOSPC from the pool's own. */
+uint64_t stm_sync_device_full_here(void);
 
 /* The blocks those allocators' sweeps have given back so far: more after a
  * commit than before it says that the commit swept. Same locks. */
@@ -691,8 +697,9 @@ stm_status stm_sync_meta_freed_gain(stm_sync *s, const uint64_t *paddrs,
  * Free runs over every data device now (stm_alloc_free_runs). Until the
  * next commit no write can take more pieces beyond the first of each
  * reservation than this: each such piece is a whole run, frees wait for
- * the commit, and no reserve or give-back cuts a new run. Takes the pool
- * lock shared and s->lock.
+ * the commit, and no reserve or give-back cuts a new run but one that a
+ * drain's pass was admitted (stm_sync_drain_pass). Takes the pool lock
+ * shared and s->lock.
  */
 STM_MUST_USE
 stm_status stm_sync_meta_free_runs(stm_sync *s, uint64_t *out_runs);
@@ -704,11 +711,17 @@ typedef struct {
     stm_tree_image_size datasets, snapshots, cas;
     stm_tree_image_size alloc;      /* device 0's allocator */
     stm_tree_image_size keys, repairs;
+    stm_btree_engine_debt lists;    /* what only snapshots name */
+    uint64_t views;     /* snapshots, with the deleted ones that owe entries */
     uint64_t devices;   /* with an allocator: a root each */
+    uint64_t copies;    /* of a block, at most: one a device */
     uint64_t clones;    /* datasets made of a snapshot */
     uint64_t most_keys; /* one dataset has */
     uint64_t unref;     /* chunks no record refers to, taken out and freed */
     uint64_t swept;     /* entries the last commit's sweep took, which no op claims */
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    uint64_t lists_last;    /* the last commit's nodes for `lists` */
+#endif
 } stm_sync_stores;
 
 /* Takes each store's lock in turn; the caller excludes commits. */
@@ -723,12 +736,17 @@ typedef struct {
                              * replicas of a piece stand on distinct devices */
     uint64_t data_drops;    /* extent records dropped, or shared once more: a
                              * count of a run or of a chunk goes up or down */
+    uint64_t data_frees;    /* such counts that go down where no snapshot can
+                             * name what is let go */
     uint64_t chunks;        /* cold chunks made */
     uint64_t trees;         /* datasets whose tree the commit writes: the root
-                             * in its record, and the newest snapshot's lists */
+                             * in its record */
+    uint64_t tree_drops;    /* nodes those trees let go of */
     uint64_t datasets, dataset_edits;   /* records made; changed or gone */
     uint64_t clones;        /* of those made */
     uint64_t snapshots, snapshot_edits;
+    uint64_t list_takes, list_leaves;   /* entries of deleted snapshots given
+                                         * back, and the leaves they lie in */
     uint64_t keys, key_edits;
 } stm_sync_store_growth;
 
@@ -810,7 +828,18 @@ void stm_sync_dirty_release(stm_sync *s, uint64_t nblocks);
 uint64_t stm_sync_dirty_reserved(stm_sync *s);
 void stm_sync_drain_begin(stm_sync *s);
 void stm_sync_drain_end(stm_sync *s);
-
+/* After a drain that failed: have the next one look for its place behind the one
+ * where a device refused this one's write, until the next commit (stm_alloc_drain_pass).
+ * STM_ENOENT: no place did. STM_ENOSPC: the next place is not cut out of a gap unless
+ * the caller admits one more free run in this epoch and calls stm_sync_drain_cut. */
+STM_MUST_USE
+stm_status stm_sync_drain_pass(stm_sync *s);
+void stm_sync_drain_cut(stm_sync *s);
+/* The ranges of the last drain that are free again only after a commit, though no
+ * record names them: other writers fenced them. Each is an entry of its allocator's
+ * tree until then. */
+STM_MUST_USE
+uint64_t stm_sync_drain_spent(const stm_sync *s);
 /* Wedge the handle: every later mutating call, stm_sync_commit among
  * them, answers STM_EWEDGED. One-way. Takes s->lock, so a commit either
  * finished before the wedge or refuses after it. stm_fs wedges its sync
@@ -1984,8 +2013,8 @@ stm_status stm_sync_scrub_step_with_cas_gc(stm_sync *s, stm_scrub *sc,
  * `stm_sync_write_extent` reserves blocks for a fresh extent,
  * AEAD-encrypts the plaintext, writes ciphertext+tag to disk,
  * inserts the extent record, and routes any dropped paddrs through
- * the snapshot dead-list (extent.tla::Overwrite + dead_list.tla::
- * OverwriteBlock + allocator.tla::Free composition).
+ * the snapshot index, which frees each or gives it an entry (extent.tla::
+ * Overwrite + dead_tree.tla::Drop + allocator.tla::Free).
  *
  * `stm_sync_read_extent` looks up the extent covering `off`, reads
  * ciphertext+tag, AEAD-decrypts, and copies the bytes from `off` to the
@@ -2141,11 +2170,9 @@ stm_status stm_sync_read_extent_at_snap(stm_sync *s, uint64_t dataset_id,
  * (`off < new_size < off+len`), or `size` falls in an extent's last block, it is
  * SHRUNK to `[off, new_size)` by reading + decrypting its full
  * plaintext, slicing to the kept prefix, and re-encrypting the
- * prefix under a FRESH (paddr_0, current_gen) AEAD nonce — the
- * original extent's replica paddrs flow through dead-list / free
- * per the COW path. Re-encrypting under fresh paddrs prevents
- * `(paddr, gen)` reuse: the original extent's full ciphertext and
- * the new shrunk-prefix's plaintext would otherwise share a nonce.
+ * prefix under a FRESH AEAD nonce, at fresh paddrs and with a serial
+ * of its own — the original extent's replica paddrs flow through
+ * dead-list / free per the COW path.
  * Spec: `extent.tla::Truncate`.
  *
  * MVP constraints:
@@ -2655,7 +2682,7 @@ stm_status stm_sync_recv_cold_chunk_release(
  *   2. Reserve fresh paddrs across the pool's redundancy profile
  *      from the allocator.
  *   3. AEAD-encrypt the SAME plaintext under the new (paddr_0,
- *      write_gen) nonce + stm_ad_extent + the dataset's CURRENT
+ *      write_gen, serial) nonce + stm_ad_extent + the dataset's CURRENT
  *      DEK; replicate the ciphertext+tag bytewise to every replica.
  *      write_gen is the gen the reservation was made in; the HOT
  *      record is stamped with it.
@@ -2894,10 +2921,9 @@ stm_status stm_sync_promote_policy_collect(stm_sync *s,
  * may have been written again and its blocks given to another extent
  * by two commits, so it answers only "every replica verified". Any
  * other result is judged again under `sync->lock`, without which no
- * block becomes free (a commit sweeps freed blocks, and an unwritten
- * reservation is given back, only under it): the record at the copy's
+ * block that a record named becomes free: the record at the copy's
  * (dataset, ino, offset), by the lock-free lookup, must be the copy's
- * write -- the same blocks, generation, length, key and origin --
+ * write -- the same blocks, generation, serial, length, key and origin --
  * else the cb answers OK, the copy's blocks not being that extent's
  * now. A record moved with its blocks to other coordinates (a key
  * shift, a reflink sibling) is judged at them on a later pass. An

@@ -1,10 +1,12 @@
 add_library(stm_snapshot STATIC
-    snapshot.c)
+    snapshot.c
+    dead_tree.c)
 
 target_include_directories(stm_snapshot PUBLIC
     ${CMAKE_SOURCE_DIR}/include)
 
 target_link_libraries(stm_snapshot
+    PUBLIC  stm_btree_engine stm_engine_store stm_tree_image
     PRIVATE stm_warnings stm_sanitize stm_coverage)
 
 # R46 P2-1: gate stm_snapshot_create_for_test (the chain-ordering

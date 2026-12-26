@@ -256,6 +256,18 @@ STM_TEST(cas_deref_decrements_refcount) {
     /* Decrementing past 0 — caller bug. */
     STM_ASSERT_ERR(stm_cas_deref(idx, h), STM_EINVAL);
 
+    /* Several at once: all of them, or none where there are not so many. */
+    for (int i = 0; i < 5; i++) STM_ASSERT_OK(stm_cas_ref(idx, h));
+    STM_ASSERT_ERR(stm_cas_deref_many(idx, h, 6u), STM_EINVAL);
+    STM_ASSERT_ERR(stm_cas_deref_many(idx, h, UINT64_C(1) << 32), STM_EINVAL);
+    STM_ASSERT_ERR(stm_cas_deref_many(idx, h, 0u), STM_EINVAL);
+    STM_ASSERT_OK(stm_cas_deref_many(idx, h, 3u));
+    STM_ASSERT_OK(stm_cas_lookup(idx, h, &r));
+    STM_ASSERT_EQ(r.refcount, 2u);
+    STM_ASSERT_OK(stm_cas_deref_many(idx, h, 2u));
+    STM_ASSERT_OK(stm_cas_lookup(idx, h, &r));
+    STM_ASSERT_EQ(r.refcount, 0u);
+
     stm_cas_index_close(idx);
 }
 
@@ -673,6 +685,7 @@ STM_TEST(cas_disk_all_over_the_tree_there_is) {
     stm_tree_image_fail_alloc_for_test(-1);
     STM_ASSERT_OK(stm_cas_index_measure(e.x, &z, &unref));
     STM_ASSERT_TRUE(z.all && unref == 1u);
+    STM_ASSERT_EQ(z.records, (uint64_t)(5 * N - 1));
     STM_ASSERT_TRUE(cd_commit(&e));
     STM_ASSERT_OK(cd_again(&e));
     size_t n = 0;
@@ -680,6 +693,46 @@ STM_TEST(cas_disk_all_over_the_tree_there_is) {
     STM_ASSERT_EQ(n, (size_t)(5 * N - 1));
     STM_ASSERT_EQ(cd_refs(e.x, h[40]), UINT32_MAX);
     STM_ASSERT_EQ(cd_refs(e.x, h[41]), 5u);
+    cd_close(&e);
+}
+
+/* What waits for the sweep is counted as references go and come, whole or many at
+ * once, and none is left after the sweep or a mount. */
+STM_TEST(cas_unreferenced_counts_what_the_sweep_would_take) {
+    cd_env e;
+    cd_open(&e, "unref");
+    uint8_t h[3][STM_CAS_HASH_LEN];
+    uint64_t out[4];
+    size_t n = 0;
+    for (unsigned i = 0; i < 3u; i++) {
+        const uint64_t p = 50u + i;
+        mkhash(h[i], (uint8_t)(0x21u + 0x10u * i));
+        STM_ASSERT_OK(stm_cas_insert(e.x, h[i], &p, 1, 4096, 1));
+    }
+    STM_ASSERT_EQ(stm_cas_unreferenced(NULL), 0u);
+    STM_ASSERT_EQ(stm_cas_unreferenced(e.x), 0u);
+    STM_ASSERT_OK(stm_cas_ref(e.x, h[0]));
+    STM_ASSERT_OK(stm_cas_deref(e.x, h[0]));
+    STM_ASSERT_EQ(stm_cas_unreferenced(e.x), 0u);
+    STM_ASSERT_OK(stm_cas_deref(e.x, h[0]));
+    STM_ASSERT_EQ(stm_cas_unreferenced(e.x), 1u);
+    STM_ASSERT_ERR(stm_cas_deref(e.x, h[0]), STM_EINVAL);
+    STM_ASSERT_OK(stm_cas_ref(e.x, h[1]));
+    STM_ASSERT_OK(stm_cas_deref_many(e.x, h[1], 2u));
+    STM_ASSERT_EQ(stm_cas_unreferenced(e.x), 2u);
+    STM_ASSERT_OK(stm_cas_ref(e.x, h[1]));
+    STM_ASSERT_EQ(stm_cas_unreferenced(e.x), 1u);
+    STM_ASSERT_ERR(stm_cas_gc(e.x, h[1], out, 4, &n), STM_EBUSY);
+    STM_ASSERT_EQ(stm_cas_unreferenced(e.x), 1u);
+    STM_ASSERT_OK(stm_cas_gc(e.x, h[0], out, 4, &n));
+    STM_ASSERT_EQ(stm_cas_unreferenced(e.x), 0u);
+    STM_ASSERT_OK(stm_cas_deref(e.x, h[2]));
+    STM_ASSERT_TRUE(cd_commit(&e));
+    STM_ASSERT_EQ(stm_cas_unreferenced(e.x), 1u);
+    STM_ASSERT_OK(cd_again(&e));
+    STM_ASSERT_EQ(stm_cas_unreferenced(e.x), 0u);
+    STM_ASSERT_OK(stm_cas_count(e.x, &n));
+    STM_ASSERT_EQ(n, (size_t)1);
     cd_close(&e);
 }
 

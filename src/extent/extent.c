@@ -9,20 +9,21 @@
 
 #include <string.h>
 
-/* Nonce layout (32 bytes), same shape as P4-3b's metadata nonce:
- *   paddr (8 LE) || gen (8 LE) || pool_uuid (16 LE)
- * Uniqueness of (paddr, gen, pool_uuid) follows from
- * stm_bootstrap's deferred-free + sync.tla's MountGenBump. The
- * pool_uuid prefix scopes the nonce space so cross-pool replay is
- * rejected independent of the AD check. */
-static void build_nonce(uint64_t paddr, uint64_t gen,
+/* Nonce layout (32 bytes):
+ *   paddr (8 LE) || gen (8 LE) || pool_uuid[0] (8 LE) || pool_uuid[1] ^ serial (8 LE)
+ * Within a pool the uuid is the same in every nonce, so (paddr, gen, serial)
+ * stays one to one; serials do not repeat while a pool is open, and a mount
+ * moves the gen (sync.tla's MountGenBump; data_nonce.tla). The pool_uuid
+ * scopes the nonce space so cross-pool replay is rejected independent of
+ * the AD check. */
+static void build_nonce(uint64_t paddr, uint64_t gen, uint64_t serial,
                          const uint64_t pool_uuid[2],
                          uint8_t out[STM_AEAD_NONCE_LEN])
 {
     le64 p  = stm_store_le64(paddr);
     le64 g  = stm_store_le64(gen);
     le64 u0 = stm_store_le64(pool_uuid[0]);
-    le64 u1 = stm_store_le64(pool_uuid[1]);
+    le64 u1 = stm_store_le64(pool_uuid[1] ^ serial);
     memcpy(out +  0, p.v,  8);
     memcpy(out +  8, g.v,  8);
     memcpy(out + 16, u0.v, 8);
@@ -56,7 +57,7 @@ void stm_ad_extent_pack(const stm_ad_extent *ad,
 
 stm_status stm_extent_encrypt(stm_aead_mode mode,
                                const uint8_t *key,
-                               uint64_t paddr, uint64_t gen,
+                               uint64_t paddr, uint64_t gen, uint64_t serial,
                                const stm_ad_extent *ad,
                                const void *plaintext, size_t pt_len,
                                void *out, size_t out_cap,
@@ -73,7 +74,7 @@ stm_status stm_extent_encrypt(stm_aead_mode mode,
 
     uint8_t nonce[STM_AEAD_NONCE_LEN];
     uint8_t ad_packed[STM_AD_EXTENT_PACKED_LEN];
-    build_nonce(paddr, gen, pool_uuid, nonce);
+    build_nonce(paddr, gen, serial, pool_uuid, nonce);
     stm_ad_extent_pack(ad, ad_packed);
 
     size_t written = 0;
@@ -86,7 +87,7 @@ stm_status stm_extent_encrypt(stm_aead_mode mode,
 
 stm_status stm_extent_decrypt(stm_aead_mode mode,
                                const uint8_t *key,
-                               uint64_t paddr, uint64_t gen,
+                               uint64_t paddr, uint64_t gen, uint64_t serial,
                                const stm_ad_extent *ad,
                                const void *ct_and_tag, size_t ct_and_tag_len,
                                void *out_plaintext, size_t out_pt_cap,
@@ -105,7 +106,7 @@ stm_status stm_extent_decrypt(stm_aead_mode mode,
 
     uint8_t nonce[STM_AEAD_NONCE_LEN];
     uint8_t ad_packed[STM_AD_EXTENT_PACKED_LEN];
-    build_nonce(paddr, gen, pool_uuid, nonce);
+    build_nonce(paddr, gen, serial, pool_uuid, nonce);
     stm_ad_extent_pack(ad, ad_packed);
 
     size_t written = 0;

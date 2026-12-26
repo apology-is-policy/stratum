@@ -29,6 +29,7 @@
 #include <stratum/keyfile.h>
 #include <stratum/pool.h>
 #include <stratum/snapshot.h>
+#include <stratum/snapshot_testing.h>
 #include <stratum/dirent.h>
 #include <stratum/extent_testing.h>
 #include <stratum/inode.h>
@@ -36,6 +37,7 @@
 #include <stratum/super.h>
 #include <stratum/tree_image.h>
 #include <stratum/sync.h>
+#include <stratum/sync_testing.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -45,24 +47,6 @@
 
 #define TEST_DEVICE_BYTES      (UINT64_C(16) * 1024u * 1024u)
 #define TEST_BOOTSTRAP_BYTES   (UINT64_C(8)  * 1024u * 1024u)
-
-/* P6-deadlist + P7-CAS-4c: stm_snapshot_delete now returns BOTH the
- * freed-paddr list AND the freed-cold-hash list via out-args. Tests
- * that don't exercise the dead-lists use this thin wrapper to retain
- * the single-arg ergonomics. */
-static stm_status snap_delete_simple(stm_snapshot_index *idx, uint64_t id) {
-    uint64_t *freed       = NULL;
-    size_t    n           = 0;
-    uint8_t  *cold_hashes = NULL;
-    size_t    cold_n      = 0;
-    stm_status rs = stm_snapshot_delete(idx, id, &freed, &n,
-                                          &cold_hashes, &cold_n,
-                                          /*out_boot_paddrs=*/NULL,
-                                          /*out_boot_count=*/NULL);
-    free(freed);
-    free(cold_hashes);
-    return rs;
-}
 
 static char g_tmp_path[256];
 
@@ -1874,7 +1858,7 @@ STM_TEST(sync_dataset_state_survives_mount) {
     STM_ASSERT_EQ(se.tree_root_paddr, (uint64_t)0xfed1);
     STM_ASSERT_EQ(se.hold_count, (uint32_t)1);
     /* Held → Delete refused. */
-    STM_ASSERT_ERR(snap_delete_simple(si, snap1), STM_EBUSY);
+    STM_ASSERT_ERR(stm_snapshot_delete(si, snap1), STM_EBUSY);
 
     teardown(a2, s2, pool2);
     stm_bdev_close(d);
@@ -1948,13 +1932,13 @@ STM_TEST(sync_snap_delete_refused_with_clone) {
                                               "the_clone", snap_id, &clone_id));
 
     /* Snap delete refused — clone holds the snap. */
-    STM_ASSERT_ERR(snap_delete_simple(si, snap_id), STM_EBUSY);
+    STM_ASSERT_ERR(stm_snapshot_delete(si, snap_id), STM_EBUSY);
 
     /* Promote the clone — clone no longer references the snap. */
     STM_ASSERT_OK(stm_dataset_promote(di, clone_id));
 
     /* Now snap delete succeeds. */
-    STM_ASSERT_OK(snap_delete_simple(si, snap_id));
+    STM_ASSERT_OK(stm_snapshot_delete(si, snap_id));
 
     teardown(a, s, pool);
     stm_bdev_close(d);
@@ -1982,10 +1966,10 @@ STM_TEST(sync_snap_delete_after_clone_destroy) {
                                               "c2", snap_id, &c2));
     /* Destroying ONE clone still leaves another → snap stays held. */
     STM_ASSERT_OK(stm_dataset_destroy(di, c1));
-    STM_ASSERT_ERR(snap_delete_simple(si, snap_id), STM_EBUSY);
+    STM_ASSERT_ERR(stm_snapshot_delete(si, snap_id), STM_EBUSY);
     /* Destroying the last clone releases the hold. */
     STM_ASSERT_OK(stm_dataset_destroy(di, c2));
-    STM_ASSERT_OK(snap_delete_simple(si, snap_id));
+    STM_ASSERT_OK(stm_snapshot_delete(si, snap_id));
 
     teardown(a, s, pool);
     stm_bdev_close(d);
@@ -2031,9 +2015,9 @@ STM_TEST(sync_clone_state_survives_mount) {
     STM_ASSERT_EQ(e.origin_snap_id, snap);
 
     /* cb still bound — snap delete refused. */
-    STM_ASSERT_ERR(snap_delete_simple(si, snap), STM_EBUSY);
+    STM_ASSERT_ERR(stm_snapshot_delete(si, snap), STM_EBUSY);
     STM_ASSERT_OK(stm_dataset_promote(di, clone));
-    STM_ASSERT_OK(snap_delete_simple(si, snap));
+    STM_ASSERT_OK(stm_snapshot_delete(si, snap));
 
     teardown(a2, s2, pool2);
     stm_bdev_close(d);
@@ -2041,14 +2025,9 @@ STM_TEST(sync_clone_state_survives_mount) {
 }
 
 STM_TEST(sync_impl2_routing_engine_nodes_route_to_bootstrap_dead_list) {
-    /* 9.7-impl-2-routing: engine_store_free routes superseded engine
-     * NODE paddrs through stm_snapshot_index_overwrite_bootstrap_block
-     * (option (b) — separate per-allocator-class dead-list). Verified
-     * by churning inode allocs across a snap-create boundary and
-     * asserting the snap's bootstrap_dead_list grows.
-     *
-     * dead_list.tla::OverwriteBlock spec mapping: same semantics with
-     * allocator class as a side parameter. */
+    /* An engine node a snapshot's tree still names gets an entry of the nodes'
+     * kind when the live tree replaces it, in the commit that does so
+     * (dead_tree.tla::Drop). */
     make_tmp("impl2_routing");
     stm_bdev *d = open_fresh_device();
     stm_alloc *a = NULL; stm_sync *s = NULL; stm_pool *pool = NULL;
@@ -2086,8 +2065,7 @@ STM_TEST(sync_impl2_routing_engine_nodes_route_to_bootstrap_dead_list) {
 
     /* Mutate the engine: more inode allocs force the engine to COW its
      * leaf (and possibly the root). The superseded NODE paddrs are
-     * bootstrap-allocated (16 KiB units); engine_store_free routes them
-     * through stm_snapshot_index_overwrite_bootstrap_block. */
+     * bootstrap-allocated (16 KiB units). */
     for (int i = 0; i < 3; i++) {
         uint64_t ino = 0;
         STM_ASSERT_OK(stm_inode_alloc(iidx, STM_DATASET_ROOT_ID,
@@ -2331,7 +2309,7 @@ STM_TEST(sync_a_commit_that_failed_at_any_tree_is_made_again) {
         STM_ASSERT_OK(stm_inode_alloc(stm_sync_inode_index(s), 1, 0100644, 1000,
                                       1000, &ino[k]));
         STM_ASSERT_OK(stm_snapshot_create(stm_sync_snapshot_index(s), 1, name, 0,
-                                          0, NULL, 0, &snap));
+                                          0, NULL, 1, &snap));
         STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &block));
         STM_ASSERT_OK(stm_cas_insert(stm_sync_cas_index(s), hash, &block, 1,
                                      4096, 0));
@@ -2417,7 +2395,7 @@ STM_TEST(sync_a_retry_after_a_lost_barrier_writes_its_images_again) {
             uint64_t snap = 0, block = 0;
             const uint8_t hash[STM_CAS_HASH_LEN] = { 0x17 };
             STM_ASSERT_OK(stm_snapshot_create(stm_sync_snapshot_index(s), 1, "s",
-                                              0, 0, NULL, 0, &snap));
+                                              0, 0, NULL, 1, &snap));
             STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &block));
             STM_ASSERT_OK(stm_cas_insert(stm_sync_cas_index(s), hash, &block, 1,
                                          4096, 0));
@@ -2436,12 +2414,8 @@ STM_TEST(sync_a_retry_after_a_lost_barrier_writes_its_images_again) {
                 stm_bdev_set_io_observer_for_test(d, &o);
                 STM_ASSERT_OK(stm_sync_commit(s));
                 stm_bdev_set_io_observer_for_test(d, NULL);
-                /* The snapshots are marked inside a pass alone. */
-                STM_ASSERT_OK(stm_bootstrap_reconcile_begin(stm_alloc_bootstrap(a)));
                 STM_ASSERT_OK(stm_snapshot_index_reconcile_mark(
-                    stm_sync_snapshot_index(s), stm_alloc_bootstrap(a),
-                    retry_node, &w));
-                stm_bootstrap_reconcile_abort(stm_alloc_bootstrap(a));
+                    stm_sync_snapshot_index(s), retry_node, &w));
                 STM_ASSERT_OK(stm_cas_index_reconcile_mark(
                     stm_sync_cas_index(s), retry_node, &w));
                 STM_ASSERT_OK(stm_alloc_reconcile_mark(a, retry_node, &w));
@@ -2582,7 +2556,7 @@ static each_tree put_in_each_tree(stm_alloc *a, stm_sync *s)
                                            &t.child));
     STM_ASSERT_OK(stm_sync_add_dataset_key(s, t.child, make_wk(), NULL, &t.kid));
     STM_ASSERT_OK(stm_snapshot_create(stm_sync_snapshot_index(s), 1, "s", 0, 0,
-                                      NULL, 0, &snap));
+                                      NULL, 1, &snap));
     STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &t.block));
     STM_ASSERT_OK(stm_cas_insert(stm_sync_cas_index(s), t.hash, &t.block, 1, 4096,
                                  0));
@@ -2790,6 +2764,200 @@ STM_TEST(sync_a_truncate_inside_a_cold_record_takes_one_reference) {
     STM_ASSERT_OK(stm_sync_read_extent(s, 1u, 8u, 0u, got, r.len, &n));
     STM_ASSERT_EQ(n, (size_t)r.len);
     STM_ASSERT_MEM_EQ(got, buf, r.len);
+    teardown(a, s, pool);
+    stm_bdev_close(d);
+    unlink(g_tmp_path);
+}
+
+/* Where the last write of data went: no whole number of blocks, for its tag. */
+static void serial_saw(void *ctx, bool is_write, uint64_t offset, size_t len)
+{
+    if (is_write && len % STM_UB_SIZE != 0u) *(uint64_t *)ctx = offset;
+}
+
+/* The same bytes of the same file, sealed at one address three times: the index refused
+ * the first, whose blocks are free at once, and no commit followed the second before a
+ * mount, which counts its serials from one again. No two have a nonce in common, or they
+ * would be one ciphertext. */
+STM_TEST(sync_a_place_written_again_is_sealed_under_another_nonce) {
+    enum { LEN = 8192, REFUSED = 0, LANDED, MOUNTED, HOW };
+    static uint8_t raw[HOW][LEN], got[LEN];
+    uint8_t buf[LEN];
+    uint64_t at[HOW] = { 0 }, serial[HOW] = { 0 };
+    memset(buf, 0x6d, sizeof buf);
+    make_tmp("serial_again");
+    stm_bdev *d = open_fresh_device();
+    stm_alloc *a = NULL; stm_sync *s = NULL; stm_pool *pool = NULL;
+    make_fresh_pool(d, &a, &s, &pool);
+    STM_ASSERT_OK(stm_sync_commit(s));
+    for (int how = 0; how < HOW; how++) {
+        if (how == MOUNTED) {
+            teardown(a, s, pool);
+            stm_bdev_close(d);
+            d = open_fresh_device();
+            STM_ASSERT_OK(stm_alloc_open_blank(d, &a));
+            pool = make_test_pool(d);
+            STM_ASSERT_OK(stm_sync_open(pool, a, make_wk(), NULL, NULL, &s));
+        }
+        const stm_bdev_io_observer ob = { serial_saw, &at[how] };
+        const uint64_t gen = stm_sync_current_gen(s);
+        stm_bdev_set_io_observer_for_test(d, &ob);
+        if (how == REFUSED)
+            stm_extent_fail_next_put_for_test(stm_sync_extent_index(s), 1u, STM_ENOMEM);
+        STM_ASSERT_EQ(stm_sync_write_extent(s, 1u, 9u, 0u, buf, LEN),
+                      how == REFUSED ? STM_ENOMEM : STM_OK);
+        stm_bdev_set_io_observer_for_test(d, NULL);
+        STM_ASSERT_EQ(stm_sync_current_gen(s), gen);
+        STM_ASSERT_TRUE(at[how] != 0u);
+        STM_ASSERT_EQ(at[how], at[0]);
+        STM_ASSERT_OK(stm_bdev_read(d, at[how], raw[how], LEN));
+        for (int was = 0; was < how; was++)
+            STM_ASSERT_TRUE(memcmp(raw[was], raw[how], LEN) != 0);
+        if (how == REFUSED) continue;
+        stm_extent_record r = {0};
+        size_t n = 0;
+        STM_ASSERT_OK(stm_extent_lookup_at(stm_sync_extent_index(s), 1u, 9u, 0u, &r));
+        serial[how] = r.serial;
+        stm_sync_dcache_drain_for_test(s);
+        STM_ASSERT_OK(stm_sync_read_extent(s, 1u, 9u, 0u, got, LEN, &n));
+        STM_ASSERT_EQ(n, (size_t)LEN);
+        STM_ASSERT_MEM_EQ(got, buf, LEN);
+    }
+    STM_ASSERT_EQ(serial[LANDED], 2u);
+    STM_ASSERT_EQ(serial[MOUNTED], 1u);
+    teardown(a, s, pool);
+    stm_bdev_close(d);
+    unlink(g_tmp_path);
+}
+
+/* A cold chunk has no serial: what the device refused of one is not sealed over before a
+ * commit, or the two would share a nonce. */
+STM_TEST(sync_a_chunk_refused_waits_for_a_commit) {
+    enum { LEN = 65536 };
+    static uint8_t buf[LEN], got[LEN];
+    for (size_t i = 0; i < LEN; i++) buf[i] = (uint8_t)(i * 17u + i / 239u);
+    make_tmp("chunk_again");
+    stm_bdev *d = open_fresh_device();
+    stm_alloc *a = NULL; stm_sync *s = NULL; stm_pool *pool = NULL;
+    make_fresh_pool(d, &a, &s, &pool);
+    STM_ASSERT_OK(stm_sync_write_extent(s, 1u, 7u, 0u, buf, LEN));
+    STM_ASSERT_OK(stm_sync_commit(s));
+    uint64_t at[2] = { 0 };
+    for (unsigned i = 0; i < 2u; i++) {
+        const stm_bdev_io_observer ob = { serial_saw, &at[i] };
+        stm_bdev_set_io_observer_for_test(d, &ob);
+        stm_bdev_inject_fail_after(d, i == 0u);
+        STM_ASSERT_EQ(stm_sync_migrate_to_cold(s, 1u, 7u), i == 0u ? STM_EIO : STM_OK);
+        stm_bdev_set_io_observer_for_test(d, NULL);
+    }
+    STM_ASSERT_TRUE(at[0] != 0u && at[1] != 0u && at[0] != at[1]);
+    size_t n = 0;
+    STM_ASSERT_OK(stm_sync_read_extent(s, 1u, 7u, 0u, got, 4096u, &n));
+    STM_ASSERT_MEM_EQ(got, buf, 4096u);
+    teardown(a, s, pool);
+    stm_bdev_close(d);
+    unlink(g_tmp_path);
+}
+
+/* Lets the write of data numbered `nth`, from 1, and those after it fail: of `full`, for
+ * want of room on the device. */
+typedef struct {
+    stm_bdev *d;
+    unsigned  nth;
+    bool      full;
+} pieces_break;
+
+static void pieces_stop(void *ctx, bool is_write, uint64_t offset, size_t len)
+{
+    pieces_break *w = ctx;
+    (void)offset;
+    if (!is_write || len % 4096u == 0u || w->nth == 0u || --w->nth != 0u) return;
+    if (w->full) stm_bdev_inject_writes_thin(w->d, true);
+    else         stm_bdev_inject_write_range(w->d, 0, UINT64_MAX);
+}
+
+/* A write in pieces that fails gives every one back at once. Only a piece whose place the
+ * device refused waits for a commit, and not where the device had no room for it. */
+STM_TEST(sync_a_write_in_pieces_holds_back_one_place_refused) {
+    enum { GAP = 6, NTH = 3 };
+    static uint8_t buf[65536], got[65536];
+    for (size_t i = 0; i < sizeof buf; i++) buf[i] = (uint8_t)(i * 29u + i / 251u);
+    make_tmp("pieces_back");
+    stm_bdev *d = open_fresh_device();
+    stm_alloc *a = NULL; stm_sync *s = NULL; stm_pool *pool = NULL;
+    make_fresh_pool(d, &a, &s, &pool);
+    uint64_t at[2] = { 0 };
+    for (unsigned i = 0; stm_alloc_reserve(a, GAP, 0, &at[i & 1u]) == STM_OK; i++)
+        if ((i & 1u) != 0u) STM_ASSERT_OK(stm_alloc_free(a, at[1], 1));
+    STM_ASSERT_OK(stm_sync_commit(s));
+    STM_ASSERT_OK(stm_sync_commit(s));
+    STM_ASSERT_EQ(stm_sync_pending_free_blocks(s), 0u);
+    const uint64_t room = stm_alloc_data_free_blocks(a), full = stm_sync_device_full_here();
+
+    stm_extent_fail_next_put_for_test(stm_sync_extent_index(s), 1u, STM_ECORRUPT);
+    STM_ASSERT_ERR(stm_sync_write_extent(s, 1u, 9u, 0u, buf, sizeof buf), STM_ECORRUPT);
+    STM_ASSERT_EQ(stm_sync_pending_free_blocks(s), 0u);
+    STM_ASSERT_EQ(stm_alloc_data_free_blocks(a), room);
+
+    for (unsigned thin = 0; thin < 2u; thin++) {
+        pieces_break w = { d, NTH, thin != 0u };
+        const stm_bdev_io_observer ob = { pieces_stop, &w };
+        stm_bdev_set_io_observer_for_test(d, &ob);
+        STM_ASSERT_ERR(stm_sync_write_extent(s, 1u, 9u, 0u, buf, sizeof buf),
+                       thin ? STM_ENOSPC : STM_EIO);
+        stm_bdev_set_io_observer_for_test(d, NULL);
+        stm_bdev_inject_writes_thin(d, false);
+        stm_bdev_inject_write_range(d, 0, 0);
+        STM_ASSERT_EQ(w.nth, 0u);
+        STM_ASSERT_EQ(stm_sync_pending_free_blocks(s), (uint64_t)GAP);
+        STM_ASSERT_EQ(stm_sync_pending_named_by(s, UINT64_MAX), 0u);
+        STM_ASSERT_EQ(stm_alloc_data_free_blocks(a), room - (uint64_t)GAP);
+        STM_ASSERT_EQ(stm_sync_device_full_here(), full + thin);
+    }
+
+    /* A drain's refusal is no op's. */
+    stm_bdev_inject_writes_thin(d, true);
+    stm_sync_drain_begin(s);
+    STM_ASSERT_ERR(stm_sync_write_extent(s, 1u, 9u, 0u, buf, sizeof buf), STM_ENOSPC);
+    stm_sync_drain_end(s);
+    stm_bdev_inject_writes_thin(d, false);
+    STM_ASSERT_EQ(stm_sync_device_full_here(), full + 1u);
+
+    STM_ASSERT_OK(stm_sync_write_extent(s, 1u, 9u, 0u, buf, sizeof buf));
+    STM_ASSERT_OK(stm_sync_commit(s));
+    stm_sync_dcache_drain_for_test(s);
+    for (size_t o = 0, n = 0; o < sizeof got; o += n) {
+        STM_ASSERT_OK(stm_sync_read_extent(s, 1u, 9u, o, got + o, sizeof got - o, &n));
+        STM_ASSERT_TRUE(n != 0u);
+    }
+    STM_ASSERT_MEM_EQ(got, buf, sizeof got);
+    teardown(a, s, pool);
+    stm_bdev_close(d);
+    unlink(g_tmp_path);
+}
+
+/* A record has room for so many serials and no more: the write past the last is refused,
+ * and takes nothing. */
+STM_TEST(sync_a_write_past_the_last_serial_is_refused) {
+    static uint8_t buf[4096], got[4096];
+    memset(buf, 0x6e, sizeof buf);
+    make_tmp("serial_end");
+    stm_bdev *d = open_fresh_device();
+    stm_alloc *a = NULL; stm_sync *s = NULL; stm_pool *pool = NULL;
+    make_fresh_pool(d, &a, &s, &pool);
+    stm_sync_set_write_serial_for_test(s, STM_EXTENT_SERIAL_MAX - 1u);
+    STM_ASSERT_OK(stm_sync_write_extent(s, 1u, 9u, 0u, buf, sizeof buf));
+    const uint64_t avail = stm_alloc_avail_blocks(a);
+    STM_ASSERT_ERR(stm_sync_write_extent(s, 1u, 9u, 4096u, buf, sizeof buf), STM_EOVERFLOW);
+    STM_ASSERT_EQ(stm_alloc_avail_blocks(a), avail);
+    STM_ASSERT_OK(stm_sync_commit(s));
+    stm_extent_record r = {0};
+    size_t n = 0;
+    STM_ASSERT_OK(stm_extent_lookup_at(stm_sync_extent_index(s), 1u, 9u, 0u, &r));
+    STM_ASSERT_EQ(r.serial, STM_EXTENT_SERIAL_MAX);
+    stm_sync_dcache_drain_for_test(s);
+    STM_ASSERT_OK(stm_sync_read_extent(s, 1u, 9u, 0u, got, sizeof got, &n));
+    STM_ASSERT_MEM_EQ(got, buf, sizeof got);
     teardown(a, s, pool);
     stm_bdev_close(d);
     unlink(g_tmp_path);

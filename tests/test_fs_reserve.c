@@ -9,14 +9,13 @@
 #include "test_fs_common.h"
 
 #include <stratum/alloc.h>
+#include <stratum/block_inject.h>
 #include <stratum/bootstrap.h>
-#include <stratum/btnode.h>
-#include <stratum/btree_engine.h>
-#include <stratum/cas.h>
 #include <stratum/dataset.h>
 #include <stratum/fs.h>
 #include <stratum/fs_testing.h>
 #include <stratum/snapshot.h>
+#include <stratum/snapshot_testing.h>
 #include <stratum/sync.h>
 #include <stratum/types.h>
 
@@ -124,42 +123,42 @@ static void rsv_drop_dir(stm_fs *fs, uint64_t ds, uint64_t root, unsigned k)
     STM_ASSERT_OK(stm_fs_commit(fs));
 }
 
-static bool rsv_hash_cb(const stm_cas_record *r, void *ctx)
-{
-    memcpy(ctx, r->content_hash, STM_CAS_HASH_LEN);
-    return false;
-}
-
-/* The hash of a chunk the pool holds: a file of `ds` gone cold. */
-static void rsv_chunk(stm_fs *fs, uint64_t ds, uint64_t root,
-                      uint8_t hash[STM_CAS_HASH_LEN])
-{
-    uint64_t ino = 0;
-    STM_ASSERT_OK(rsv_file(fs, ds, root, "cold", 0x33u, 64u * 1024u, &ino));
-    STM_ASSERT_OK(stm_fs_commit(fs));
-    STM_ASSERT_OK(stm_fs_migrate_to_cold(fs, ds, ino));
-    STM_ASSERT_OK(stm_fs_commit(fs));
-    memset(hash, 0, STM_CAS_HASH_LEN);
-    STM_ASSERT_OK(stm_cas_iter(stm_sync_cas_index(stm_fs_sync_for_test(fs)),
-                               rsv_hash_cb, hash));
-    static const uint8_t zero[STM_CAS_HASH_LEN];
-    STM_ASSERT_TRUE(memcmp(hash, zero, sizeof zero) != 0);
-}
-
-/* `n` references to the chunk on the lists of the newest snapshot of `ds`, as
- * so many cold records overwritten under it leave them. */
-static void rsv_list_cold(stm_fs *fs, uint64_t ds,
-                          const uint8_t hash[STM_CAS_HASH_LEN], unsigned n)
+/* The blocks at `run` go on the list of the newest snapshot of `ds`, which alone
+ * names them, as so many overwritten under it do. */
+static void rsv_list(stm_fs *fs, uint64_t ds, const uint64_t *run, size_t n)
 {
     stm_sync *sync = stm_fs_sync_for_test(fs);
+    stm_snapshot_index *idx = stm_sync_snapshot_index(sync);
+    uint64_t id = 0;
+    stm_snapshot_entry e;
+    STM_ASSERT_OK(stm_snapshot_most_recent(idx, ds, &id));
+    STM_ASSERT_OK(stm_snapshot_lookup(idx, id, &e));
     raw_claim_stores(fs, 0, n, 0);
-    for (unsigned i = 0; i < n; i++) {
-        bool deref = true;
-        STM_ASSERT_OK(stm_cas_ref(stm_sync_cas_index(sync), hash));
-        STM_ASSERT_OK(stm_snapshot_index_overwrite_cold_block(
-            stm_sync_snapshot_index(sync), ds, hash, &deref));
-        STM_ASSERT_FALSE(deref);
+    for (size_t i = 0; i < n; i++) {
+        bool now = true;
+        STM_ASSERT_OK(stm_snapshot_index_overwrite_block(
+            idx, ds, run[i], e.extent_txg - 1u, stm_sync_current_gen(sync), &now));
+        STM_ASSERT_FALSE(now);
     }
+}
+
+/* Commits until deleted snapshots owe nothing and every block they gave back is
+ * free: how many it took. */
+static unsigned rsv_settle(stm_fs *fs, unsigned most)
+{
+    stm_sync *sync = stm_fs_sync_for_test(fs);
+    unsigned n = 0;
+    do {
+        STM_ASSERT_TRUE(n < most);
+        if (n >= most) break;
+        STM_ASSERT_OK(stm_fs_commit(fs));
+        n++;
+        uint64_t reserve = 0, avail = 0;
+        stm_fs_deletes_reserve_for_test(fs, &reserve, &avail);
+        STM_ASSERT_TRUE(reserve <= avail);
+    } while (stm_snapshot_index_owes(stm_sync_snapshot_index(sync)) ||
+             stm_sync_pending_free_blocks(sync) != 0u);
+    return n;
 }
 
 /* The reserve is there; answers what is available beside it. */
@@ -174,60 +173,56 @@ static uint64_t rsv_holds(stm_fs *fs, const char *when)
     return avail > reserve ? avail - reserve : 0u;
 }
 
-/* A snapshot's delete moves its lists to the one before it, whose record gets
- * longer: out of line once past what a leaf takes, a node more. It frees
- * nothing. A full pool refuses it so, where many of them would have eaten the
- * reserve, and after that no delete at all would have been let in. The oldest's
- * moves nothing and is let in always: from it on, all of them go. */
-STM_TEST(fs_newer_snapshots_deletes_leave_the_reserve_whole) {
-    /* Two such lists fit a leaf each, and are too long for one together. */
+/* A snapshot's delete is a mark on its record, whichever it is and whatever its
+ * list holds: a full pool lets any of them go, newer ones first, and the reserve
+ * is there after each. What they held comes back with the commits. */
+STM_TEST(fs_a_full_pool_lets_any_snapshot_go) {
     enum { VIEWS = 128, LISTED = 84 };
     stm_fs_mount_opts mopts;
     stm_fs *fs = rsv_mount("rsv_newer", 4u * RSV_MIB, &mopts);
     if (!fs) return;
-    uint64_t ds = 0, root = 0, full = 0, full_root = 0, snap[VIEWS];
-    uint8_t hash[STM_CAS_HASH_LEN];
+    stm_sync *sync = stm_fs_sync_for_test(fs);
+    stm_alloc *a = stm_sync_alloc(sync, 0);
+    uint64_t ds = 0, root = 0, full = 0, full_root = 0, snap[VIEWS], run[LISTED];
     rsv_dataset(fs, "views", &ds, &root);
-    rsv_chunk(fs, ds, root, hash);
     for (unsigned i = 0; i < VIEWS; i++) {
         char nm[16];
         const int l = snprintf(nm, sizeof nm, "s%u", i);
         STM_ASSERT_OK(stm_fs_create_snapshot(fs, ds, nm, (size_t)l, &snap[i]));
-        rsv_list_cold(fs, ds, hash, LISTED);
+        raw_claim_stores(fs, LISTED, 0, 0);
+        for (unsigned k = 0; k < LISTED; k++)
+            STM_ASSERT_OK(stm_alloc_reserve(a, 1u, 0, &run[k]));
+        rsv_list(fs, ds, run, LISTED);
         STM_ASSERT_OK(stm_fs_commit(fs));
     }
     rsv_dataset(fs, "full", &full, &full_root);
     const unsigned dirs = rsv_fill(fs, full, full_root);
     const uint64_t beside = rsv_holds(fs, "full");
+    (void)rsv_settle(fs, 64u);
+    const uint64_t room = stm_sync_avail_blocks(sync);
 
-    unsigned went = 0, refused = 0;
-    for (unsigned i = 1; i < VIEWS; i += 2u) {
-        const stm_status s = stm_fs_delete_snapshot(fs, snap[i], NULL);
-        STM_ASSERT_TRUE(s == STM_OK || s == STM_ENOSPC);
-        if (s == STM_OK) { went++; snap[i] = 0; } else refused++;
-        STM_ASSERT_OK(stm_fs_commit(fs));
-        (void)rsv_holds(fs, "a newer snapshot deleted");
-    }
-    stm_test_info("%llu nodes beside the reserve, %llu after %u of %u newer "
-                  "snapshots went, %u refused", (unsigned long long)beside,
-                  (unsigned long long)rsv_holds(fs, "all asked"), went,
-                  (unsigned)VIEWS / 2u, refused);
-    STM_ASSERT_TRUE(refused > 0u);
-
-    for (unsigned i = 0; i < VIEWS; i++) {
-        if (snap[i] == 0u) continue;
-        STM_ASSERT_OK(stm_fs_delete_snapshot(fs, snap[i], NULL));
-        STM_ASSERT_OK(stm_fs_commit(fs));
-        (void)rsv_holds(fs, "the oldest snapshot deleted");
-    }
+    for (unsigned odd = 2; odd-- > 0;)
+        for (unsigned i = VIEWS; i-- > 0;) {
+            if (i % 2u != odd) continue;
+            STM_ASSERT_OK(stm_fs_delete_snapshot(fs, snap[i], NULL));
+            (void)rsv_holds(fs, "a snapshot marked");
+            STM_ASSERT_OK(stm_fs_commit(fs));
+            (void)rsv_holds(fs, "a snapshot deleted");
+        }
+    const unsigned commits = rsv_settle(fs, 1024u);
+    stm_test_info("%llu nodes beside the reserve, %llu after %u snapshots went and "
+                  "%u more commits; %llu blocks came back",
+                  (unsigned long long)beside,
+                  (unsigned long long)rsv_holds(fs, "all gone"), (unsigned)VIEWS,
+                  commits, (unsigned long long)(stm_sync_avail_blocks(sync) - room));
+    STM_ASSERT_EQ(stm_sync_avail_blocks(sync), room + 2u * VIEWS * LISTED);
     for (unsigned k = 0; k < dirs; k++) rsv_drop_dir(fs, full, full_root, k);
     rsv_done(fs);
 }
 
-/* Each dataset with a snapshot leaves that one's record due as its commit ends:
- * the nodes it wrote anew go on the list then, past the commit's own image. The
- * reserve holds the writing of all of them. */
-STM_TEST(fs_the_reserve_holds_what_a_commit_leaves_due) {
+/* With each dataset that has a snapshot the commit lists what its tree let go of.
+ * The reserve held before it holds what the lists' tree wants after it. */
+STM_TEST(fs_the_reserve_holds_through_a_commit_that_lists_nodes) {
     enum { DS = 12 };
     stm_fs_mount_opts mopts;
     stm_fs *fs = rsv_mount("rsv_due", 0, &mopts);
@@ -253,70 +248,6 @@ STM_TEST(fs_the_reserve_holds_what_a_commit_leaves_due) {
                           (unsigned long long)held, (unsigned long long)need);
         STM_ASSERT_TRUE(need <= held);
     }
-    rsv_done(fs);
-}
-
-/* The bytes of a leaf a snapshot's record takes. */
-static uint64_t rsv_record_bytes(size_t name_len, unsigned cold)
-{
-    return stm_btree_engine_leaf_bytes(8u, 104u + name_len + 32u * cold);
-}
-
-/* A rollback empties the lists of the snapshot it goes back to. Out of line
- * they took a leaf the bytes of a reference, and the record without them fits
- * inline: it takes more. Here the leaf is as full as it gets before that, so it
- * splits, and the commit writes no more than was admitted. */
-STM_TEST(fs_a_rollback_pays_for_a_record_that_comes_back_inline) {
-    enum { LISTED = 200, FILLERS = 3 };
-    const uint64_t cap = STM_BTNODE_PAYLOAD_CAP(STM_BTREE_ENGINE_NODE_SIZE);
-    stm_fs_mount_opts mopts;
-    stm_fs *fs = rsv_mount("rsv_inline", 0, &mopts);
-    if (!fs) return;
-    char name[STM_SNAP_NAME_MAX];
-    memset(name, 'n', sizeof name);
-    uint64_t dir = 0, ino = 0, target = 0, id = 0, ds[FILLERS], root[FILLERS];
-    uint8_t hash[STM_CAS_HASH_LEN];
-    rsv_dataset(fs, "back", &id, &dir);
-    const uint64_t back = id;
-    rsv_chunk(fs, back, dir, hash);
-    for (unsigned i = 0; i < FILLERS; i++) {
-        char nm[8];
-        (void)snprintf(nm, sizeof nm, "x%u", i);
-        rsv_dataset(fs, nm, &ds[i], &root[i]);
-        STM_ASSERT_OK(rsv_file(fs, ds[i], root[i], "a", 1, 4096u, &ino));
-    }
-    STM_ASSERT_OK(stm_fs_create_snapshot(fs, back, name, 200u, &target));
-    rsv_list_cold(fs, back, hash, LISTED);
-    STM_ASSERT_OK(stm_fs_commit(fs));
-
-    uint64_t left = cap - rsv_record_bytes(200u, LISTED);
-    STM_ASSERT_TRUE(rsv_record_bytes(200u, 0) >
-                    rsv_record_bytes(200u, LISTED) + 16u);
-    for (unsigned i = 0; i < FILLERS; i++) {
-        /* The last one takes what is left but for a few bytes. */
-        const uint64_t want = i + 1u < FILLERS ? left / (FILLERS - i) : left - 8u;
-        unsigned cold = 0;
-        while (rsv_record_bytes(64u, cold + 1u) <= want) cold++;
-        size_t len = 64u;
-        while (len < STM_SNAP_NAME_MAX && rsv_record_bytes(len + 1u, cold) <= want)
-            len++;
-        STM_ASSERT_OK(stm_fs_create_snapshot(fs, ds[i], name, len, &id));
-        rsv_list_cold(fs, ds[i], hash, cold);
-        STM_ASSERT_OK(stm_fs_commit(fs));
-        left -= rsv_record_bytes(len, cold);
-    }
-    stm_sync_stores z;
-    STM_ASSERT_OK(stm_sync_meta_stores(stm_fs_sync_for_test(fs), &z));
-    stm_test_info("the snapshots' leaf has %llu bytes left of %llu, %llu leaves",
-                  (unsigned long long)left, (unsigned long long)cap,
-                  (unsigned long long)z.snapshots.debt.leaves);
-    STM_ASSERT_EQ(z.snapshots.debt.leaves, 1u);
-    STM_ASSERT_TRUE(left < 100u);
-
-    STM_ASSERT_OK(stm_fs_rollback_snapshot(fs, back, target, false));
-    STM_ASSERT_OK(stm_fs_commit(fs));
-    STM_ASSERT_OK(stm_sync_meta_stores(stm_fs_sync_for_test(fs), &z));
-    STM_ASSERT_EQ(z.snapshots.debt.leaves, 2u);     /* the premise */
     rsv_done(fs);
 }
 
@@ -354,13 +285,14 @@ STM_TEST(fs_a_clone_that_filled_the_pool_can_be_destroyed) {
  * no commit asked for between them; and all the runs are free a few commits on. */
 STM_TEST(fs_a_delete_that_freed_much_does_not_hold_up_the_next) {
     enum { RUNS = 28000, STEP = 2000, VIEWS = 2, DIRS = 2,     /* two blocks each */
-           LISTED = STM_SNAP_DEAD_LIST_MAX };
+           LISTED = 256 };
     stm_fs_mount_opts mopts;
     stm_fs *fs = rsv_mount_on("rsv_next", 512u * RSV_MIB, 8u * RSV_MIB, &mopts);
     if (!fs) return;
     stm_sync *sync = stm_fs_sync_for_test(fs);
     stm_alloc *a = stm_sync_alloc(sync, 0);
     uint64_t ds = 0, root = 0, full = 0, full_root = 0, dir = 0, snap[VIEWS];
+    uint64_t listed[LISTED];
     uint64_t *run = calloc(RUNS, sizeof *run);
     STM_ASSERT(run != NULL);
     rsv_dataset(fs, "views", &ds, &root);
@@ -376,14 +308,9 @@ STM_TEST(fs_a_delete_that_freed_much_does_not_hold_up_the_next) {
         char nm[16];
         const int l = snprintf(nm, sizeof nm, "s%u", v);
         STM_ASSERT_OK(stm_fs_create_snapshot(fs, ds, nm, (size_t)l, &snap[v]));
-        raw_claim_stores(fs, 0, LISTED, 0);
-        for (unsigned k = 0; k < LISTED; k++) {
-            bool now = true;
-            STM_ASSERT_OK(stm_snapshot_index_overwrite_block(
-                stm_sync_snapshot_index(sync), ds,
-                run[(k * VIEWS + v) * (RUNS / (LISTED * VIEWS))], &now));
-            STM_ASSERT_FALSE(now);
-        }
+        for (unsigned k = 0; k < LISTED; k++)
+            listed[k] = run[(k * VIEWS + v) * (RUNS / (LISTED * VIEWS))];
+        rsv_list(fs, ds, listed, LISTED);
         STM_ASSERT_OK(stm_fs_commit(fs));
     }
     free(run);
@@ -422,14 +349,7 @@ STM_TEST(fs_a_delete_that_freed_much_does_not_hold_up_the_next) {
         STM_ASSERT_OK(stm_fs_rmdir(fs, full, full_root, (const uint8_t *)nm,
                                    (uint8_t)l));
     }
-    unsigned commits = 0;
-    for (; commits < 16u; commits++) {
-        STM_ASSERT_OK(stm_fs_commit(fs));
-        (void)rsv_holds(fs, "after the deletes");
-        if (stm_sync_pending_free_blocks(sync) == 0u) break;
-    }
-    stm_test_info("every run free after %u commits", commits + 1u);
-    STM_ASSERT_EQ(stm_sync_pending_free_blocks(sync), 0u);
+    stm_test_info("every run free after %u commits", rsv_settle(fs, 24u));
     rsv_done(fs);
 }
 
@@ -477,6 +397,94 @@ static void rsv_take_nodes(stm_fs *fs, uint64_t beside)
     STM_ASSERT_TRUE(rsv_holds(fs, "nodes taken") <= beside);
     assert_metadata_full(fs);
 }
+
+typedef struct { uint64_t at; } rsv_bad;
+
+static void rsv_no_root(struct stm_bdev *d, int phase, void *arg)
+{
+    const rsv_bad *b = arg;
+    if (phase == STM_FS_MOUNT_HOOK_SYNC_OPEN)
+        stm_bdev_inject_read_range(d, b->at, b->at + 1u, -1, STM_EIO);
+}
+
+/* The reserve is asked for without the part of the lists' tree that did not read, here
+ * all of it, and the area is filled up to that. Whether that part is taken out by a step
+ * or the device reads well again (`heals`) and it stays, what the reserve is for fits. */
+static void rsv_over_damage(bool heals)
+{
+    enum { FILES = 3000, AFTER = 8 };
+    static uint8_t b[4096];
+    stm_fs_mount_opts mopts;
+    stm_fs *fs = rsv_mount("rsv_damage", 8u * RSV_MIB, &mopts);
+    if (!fs) return;
+    uint64_t ds = 0, root = 0, other = 0, other_root = 0, snap = 0, ino = 0;
+    char nm[16];
+    rsv_dataset(fs, "views", &ds, &root);
+    rsv_dataset(fs, "other", &other, &other_root);
+    for (unsigned i = 0; i < AFTER; i++) {
+        (void)snprintf(nm, sizeof nm, "a%u", i);
+        STM_ASSERT_OK(rsv_file(fs, other, other_root, nm, 1, 4096u, &ino));
+    }
+    for (int round = 0; round < 2; round++) {
+        memset(b, 0x21 + round, sizeof b);
+        for (unsigned i = 0; i < FILES; i++)
+            STM_ASSERT_OK(stm_fs_write(fs, ds, 1000u + i, 0, b, sizeof b));
+        STM_ASSERT_OK(stm_fs_commit(fs));
+        if (round == 0) STM_ASSERT_OK(stm_fs_create_snapshot(fs, ds, "s", 1, &snap));
+    }
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    fs = NULL;
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+    if (!fs) return;
+    uint64_t at[4], whole = 0, holed = 0, avail = 0;
+    STM_ASSERT_EQ(lists_nodes_at(fs, snap, at, 4u), 4u);
+    stm_fs_deletes_reserve_for_test(fs, &whole, &avail);
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+
+    rsv_bad bad = { .at = at[0] + 5000u };
+    fs = NULL;
+    stm_fs_set_mount_open_hook_for_test(rsv_no_root, &bad);
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+    stm_fs_set_mount_open_hook_for_test(NULL, NULL);
+    if (!fs) return;
+    stm_snapshot_index *idx = stm_sync_snapshot_index(stm_fs_sync_for_test(fs));
+    STM_ASSERT_TRUE(stm_bdev_inject_read_range_fired(stm_fs_bdev_for_test(fs)) >= 2u);
+    STM_ASSERT_TRUE(stm_snapshot_index_owes(idx));
+    stm_fs_set_lists_step_for_test(fs, STM_FS_LISTS_NO_STEP);
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    stm_fs_deletes_reserve_for_test(fs, &holed, &avail);
+    if (heals) stm_bdev_inject_read_range_clear(stm_fs_bdev_for_test(fs));
+    rsv_take_nodes(fs, 0);
+    for (unsigned i = 0; i < 3u; i++) {
+        STM_ASSERT_OK(stm_fs_commit(fs));
+        (void)rsv_holds(fs, "nothing is done yet");
+    }
+    STM_ASSERT_TRUE(stm_snapshot_index_owes(idx));
+    stm_fs_set_lists_step_for_test(fs, 0);
+
+    STM_ASSERT_OK(stm_fs_delete_snapshot(fs, snap, NULL));
+    (void)rsv_holds(fs, "the snapshot marked");
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    (void)rsv_holds(fs, "a step");
+    stm_fs_stats st = {0};
+    STM_ASSERT_OK(stm_fs_stats_get(fs, &st));
+    stm_test_info("a reserve of %llu nodes, %llu without the lists; %llu went out",
+                  (unsigned long long)whole, (unsigned long long)holed,
+                  (unsigned long long)st.lists.unread);
+    STM_ASSERT_TRUE(st.lists.unread == (heals ? 0u : 1u) && !st.wedged);
+    for (unsigned i = 0; i < AFTER; i++) {
+        const int l = snprintf(nm, sizeof nm, "a%u", i);
+        STM_ASSERT_OK(stm_fs_unlink(fs, other, other_root, (const uint8_t *)nm,
+                                    (uint8_t)l));
+        STM_ASSERT_OK(stm_fs_commit(fs));
+        (void)rsv_holds(fs, "a file gone");
+    }
+    (void)rsv_settle(fs, 64u);
+    rsv_done(fs);
+}
+
+STM_TEST(fs_the_reserve_holds_over_damage_to_the_lists) { rsv_over_damage(false); }
+STM_TEST(fs_the_reserve_holds_when_the_lists_read_again) { rsv_over_damage(true); }
 
 /* Runs another hold keeps, let go of as a reclaim begins its `at`th round. */
 typedef struct {
@@ -628,8 +636,8 @@ STM_TEST(fs_a_refused_op_waits_for_the_sweeps_that_give_nodes_back) {
 }
 
 /* However many records a clone drops, the reserve holds its destroy: with an
- * allocator's tree of many leaves the two full lists of a snapshot's delete
- * touch fewer of them. */
+ * allocator's tree of many leaves the least step of a deleted snapshot touches
+ * fewer of them. */
 STM_TEST(fs_the_reserve_holds_a_clones_destroy_whatever_it_drops) {
     stm_fs_mount_opts mopts;
     stm_fs *fs = rsv_mount("rsv_price", 0, &mopts);
@@ -654,7 +662,7 @@ STM_TEST(fs_the_reserve_holds_a_clones_destroy_whatever_it_drops) {
     uint64_t most = 0;
     for (uint64_t drops = 1; drops <= 1000000u; drops *= 10u) {
         const stm_sync_store_growth g = {
-            .data_drops = drops, .dataset_edits = 1u, .snapshot_edits = 1u,
+            .data_frees = drops, .dataset_edits = 1u, .snapshot_edits = 1u,
             .key_edits = z.most_keys,
         };
         stm_sync_store_price p;
@@ -669,6 +677,17 @@ STM_TEST(fs_the_reserve_holds_a_clones_destroy_whatever_it_drops) {
                   "clone", (unsigned long long)most, (unsigned long long)reserve,
                   (unsigned long long)plain);
     STM_ASSERT_TRUE(plain < most);
+    /* Nor less than the least step of what a deleted snapshot owes, which is dearer
+     * here than any delete. */
+    STM_ASSERT_TRUE(z.views != 0u);
+    const stm_sync_store_growth step = {
+        .data_frees = 64u, .snapshot_edits = 5u, .list_takes = 64u, .list_leaves = 10u,
+    }, mark = { .snapshot_edits = 2u };
+    stm_sync_store_price sp, mp;
+    stm_sync_meta_price(&z, &step, &sp);
+    stm_sync_meta_price(&z, &mark, &mp);
+    STM_ASSERT_TRUE(sp.writes > mp.writes);
+    STM_ASSERT_EQ(plain, sp.writes);
     /* The claim that makes the first clone leaves the next that much. */
     const stm_sync_store_growth first = {
         .datasets = 1u, .clones = 1u, .snapshot_edits = 1u, .keys = 1u,

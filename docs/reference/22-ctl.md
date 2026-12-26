@@ -220,6 +220,7 @@ request in hand. Any other answer stops nothing:
 | Answer | Means | Asked again |
 |---|---|---|
 | EIO | the commit failed; or it went through, and some earlier write was lost to a damaged record of its file and no fsync has said so | goes through when only that loss was in the way |
+| ENOSPC | the pool, or a device under it, has no room for what is buffered | goes through once there is room |
 | EROFS | the pool is wedged: an earlier commit failed on the device, and the daemon takes no more writes | the same for ever; what is not on the disk by now is lost |
 
 A read-only daemon has nothing to save and stops. Each open is for reading or for writing, not both. The
@@ -373,7 +374,10 @@ Every successful admin write logs `result=ok` to /events via
   fs's event sink (`stm_fs_set_event_sink`) and `stm_ctl_destroy` removes it.
   A flush that dropped a file's run logs `write-error dataset=D ino=I gen=G
   off=O len=L status=S (...): run dropped, fsync answers EIO`, and a report
-  the 256-file bound evicts logs `... report evicted unmade`. The fs calls the
+  the 256-file bound evicts logs `... report evicted unmade`. A flush that
+  failed and kept the run logs `write-held dataset=D ino=I off=O len=L status=S
+  (...): bytes stay buffered, nothing commits until they are written`, the first
+  of each generation only. The fs calls the
   sink under its own locks, which holds because `event_mu` is a leaf.
 
 ### Reader-vs-clear snapshot invalidation (R101 P2-1 → PARALLEL-1)

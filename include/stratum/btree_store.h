@@ -125,18 +125,20 @@ stm_status stm_btree_node_decrypt(const stm_btree_crypt_ctx *cx,
  *   write    — synchronously write `len` bytes at `paddr`. Durability
  *              is caller-coordinated (fsync happens elsewhere).
  *   read     — synchronously read `len` bytes at `paddr`.
+ *   ask_again — optional. A read at `paddr` answered `why`, and what comes next
+ *              decides something by it: the next read is to come from the medium,
+ *              not from a copy on the way. false: the device reads nothing at all,
+ *              so the failure is its own and says nothing of the region. NULL: as
+ *              if true.
  */
 typedef struct {
     stm_status (*reserve)(void *ctx, uint64_t *out_paddr);
     stm_status (*free)   (void *ctx, uint64_t paddr, uint64_t free_gen);
-    /* As free, with the node's birth gen (0 unknown). NULL: the store routes
-     * nothing by birth, and free is called. */
-    stm_status (*free_born)(void *ctx, uint64_t paddr, uint64_t free_gen,
-                            uint64_t birth_gen);
     stm_status (*write)  (void *ctx, uint64_t paddr,
                           const void *buf, size_t len);
     stm_status (*read)   (void *ctx, uint64_t paddr,
                           void *buf, size_t len);
+    bool       (*ask_again)(void *ctx, uint64_t paddr, stm_status why);
 } stm_btree_store_vtable;
 
 #ifdef __cplusplus

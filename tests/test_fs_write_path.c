@@ -2262,9 +2262,10 @@ STM_TEST(fs_a_refused_transition_spends_no_buffered_block) {
 
 /* A drain that fails leaves bytes in the buffer, so the reclaim must not
  * commit after it: a transitioned file's kind flip would go durable without
- * its extent, its committed inline bytes read back as zeros. The fs wedges
- * and the image keeps the last good commit. */
-STM_TEST(fs_the_reclaim_never_commits_over_a_failed_drain) {
+ * its extent, its committed inline bytes read back as zeros. The commit fails,
+ * the image keeps the last good one, and the fs goes on: a crash finds the file
+ * as it was, a commit once the drain can go has all of it. */
+static void reclaim_over_a_failed_drain(bool crash) {
     make_tmp("reclaim_failed_drain");
     stm_fs_format_opts fopts = default_format_opts();
     STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
@@ -2290,29 +2291,43 @@ STM_TEST(fs_the_reclaim_never_commits_over_a_failed_drain) {
     struct stm_inode_value v = {0};
     STM_ASSERT_OK(stm_fs_stat(fs, 1, c, &v));
     STM_ASSERT_EQ(v.si_data_kind, (uint8_t)STM_DATA_EXTENT);
+    const uint64_t gen = stm_sync_current_gen(stm_fs_sync(fs));
     stm_fs_fail_drains_for_test(fs, STM_ENOSPC);
     STM_ASSERT_ERR(stm_fs_commit(fs), STM_ENOSPC);
     stm_fs_fail_drains_for_test(fs, STM_OK);
     stm_fs_stats st = {0};
     STM_ASSERT_OK(stm_fs_stats_get(fs, &st));
-    STM_ASSERT_TRUE(st.wedged);
-    /* a crash here: the image is what the commits left */
-    stm_fs_mark_wedged(fs);
-    (void)stm_fs_unmount(fs);
+    STM_ASSERT_TRUE(!st.wedged);
+    STM_ASSERT_EQ(stm_sync_current_gen(stm_fs_sync(fs)), gen);
+    if (crash) {        /* the image is what the commits left */
+        stm_fs_mark_wedged(fs);
+        (void)stm_fs_unmount(fs);
+    } else {
+        STM_ASSERT_OK(stm_fs_commit(fs));
+        STM_ASSERT_OK(stm_fs_unmount(fs));
+    }
     fs = NULL;
     STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
     if (!fs) return;
+    const uint64_t size = crash ? 3u : 300u;
     STM_ASSERT_OK(stm_fs_stat(fs, 1, c, &v));
-    STM_ASSERT_EQ(v.si_data_kind, (uint8_t)STM_DATA_INLINE);
-    STM_ASSERT_EQ(stm_load_le64(v.si_size), (uint64_t)3);
-    uint8_t r[3] = {0};
+    STM_ASSERT_EQ(v.si_data_kind,
+                  (uint8_t)(crash ? STM_DATA_INLINE : STM_DATA_EXTENT));
+    STM_ASSERT_EQ(stm_load_le64(v.si_size), size);
+    uint8_t r[300] = {0};
     size_t got = 0;
     STM_ASSERT_OK(stm_fs_read(fs, 1, c, 0, r, sizeof r, &got));
-    STM_ASSERT_EQ(got, sizeof r);
+    STM_ASSERT_EQ(got, (size_t)size);
     STM_ASSERT_EQ(memcmp(r, "abc", 3), 0);
+    STM_ASSERT_TRUE(crash || memcmp(r + 100, w, sizeof w) == 0);
     STM_ASSERT_OK(stm_fs_unmount(fs));
     unlink(g_tmp_path);
     unlink(g_key_path);
+}
+
+STM_TEST(fs_the_reclaim_never_commits_over_a_failed_drain) {
+    reclaim_over_a_failed_drain(true);
+    reclaim_over_a_failed_drain(false);
 }
 
 /* The pool holds what the buffer charges: buffered writes take it, an

@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
  * fs tests of what a snapshot's lists must keep: across a delete of its newer
- * neighbour, a promote, a cold list at its cap, and a clone that shares the
- * snapshot's blocks with its origin.
+ * neighbour, a promote, a mount, and a clone that shares the snapshot's blocks
+ * with its origin.
  */
 
 #include "tharness.h"
@@ -20,6 +20,7 @@
 #include <stratum/fs_testing.h>
 #include <stratum/inode.h>
 #include <stratum/snapshot.h>
+#include <stratum/snapshot_testing.h>
 #include <stratum/sync.h>
 #include <stratum/types.h>
 
@@ -111,9 +112,9 @@ static void lists_reuse_lowest_runs(stm_fs *fs, uint64_t device_bytes)
     STM_ASSERT_OK(last);
 }
 
-/* Two snapshots name a block; an overwrite puts it on the newer's list. The older
- * still names it, so deleting the newer frees nothing and the older's list takes
- * it. */
+/* Two snapshots name a block that dies after both: its entry reads as the newer's.
+ * The older still names it, so deleting the newer frees nothing, and it reads as
+ * the older's then. */
 STM_TEST(fs_deleting_a_newer_snapshot_leaves_the_older_whole) {
     static uint8_t data[LISTS_MIB], next[LISTS_MIB], out[LISTS_MIB];
     lists_fill(data, sizeof data, 1u);
@@ -160,9 +161,9 @@ STM_TEST(fs_deleting_a_newer_snapshot_leaves_the_older_whole) {
     lists_done(fs);
 }
 
-/* A rollback past a newer snapshot brings back what that snapshot's list held. The
- * block is live again, so no list may keep it: the target's later delete would free
- * it under the live file. */
+/* A rollback past a newer snapshot brings back what died after that one too. The
+ * block is live again, so its entry goes: the target's later delete would free it
+ * under the live file. */
 STM_TEST(fs_a_rollback_past_a_newer_snapshot_keeps_what_it_brings_back) {
     static uint8_t data[LISTS_MIB], next[LISTS_MIB], out[LISTS_MIB];
     lists_fill(data, sizeof data, 22u);
@@ -236,8 +237,8 @@ STM_TEST(fs_a_full_pool_can_let_go) {
     lists_done(fs);
 }
 
-/* Under a snapshot the same delete frees nothing, and still needs no new block. Past
- * the list it keeps what it drops, and the snapshot reads what it took. */
+/* Under a snapshot the same delete frees nothing, and still needs no new block; the
+ * snapshot reads what it took. */
 STM_TEST(fs_a_full_pool_under_a_snapshot_can_let_go) {
     static uint8_t chunk[64u * 1024u], out[64u * 1024u];
     lists_fill(chunk, sizeof chunk, 38u);
@@ -275,8 +276,8 @@ STM_TEST(fs_a_full_pool_under_a_snapshot_can_let_go) {
     lists_done(fs);
 }
 
-/* The other half of the move: the oldest snapshot's delete frees what it took,
- * so a block only a deleted snapshot named costs space only until then. */
+/* The other half: once the older goes too the block is free, so what only deleted
+ * snapshots named costs no space. */
 STM_TEST(fs_the_oldest_snapshots_delete_frees_what_the_newer_left) {
     static uint8_t data[LISTS_MIB], next[LISTS_MIB], out[LISTS_MIB];
     lists_fill(data, sizeof data, 4u);
@@ -375,12 +376,11 @@ STM_TEST(fs_a_promote_under_a_snapshot_keeps_its_chunk) {
     lists_done(fs);
 }
 
-/* Every file's one cold record is overwritten under a snapshot, past the cold
- * list's cap. Each overwrite is answered, whichever road its bytes take, and the
- * fs never wedges; the snapshot keeps every chunk, list or no list. */
-static void cold_past_the_list(const char *name, size_t write_len)
+/* Every file's cold record is overwritten under a snapshot. Each overwrite is
+ * answered, whichever road its bytes take, and the snapshot keeps every chunk. */
+static void cold_overwritten(const char *name, size_t write_len)
 {
-    enum { FILES = STM_SNAP_COLD_DEAD_LIST_MAX + 44u, BATCH = 8 };
+    enum { FILES = 300, BATCH = 8 };
     enum { FILE_BYTES = 16u * 1024u };
     static uint64_t inos[FILES];
     static uint8_t b[FILE_BYTES], out[FILE_BYTES], want[FILE_BYTES];
@@ -429,8 +429,7 @@ static void cold_past_the_list(const char *name, size_t write_len)
     STM_ASSERT_OK(last);
     STM_ASSERT_FALSE(st.wedged);
     STM_ASSERT_EQ(written, (unsigned)FILES);
-    /* premise: the list filled and the overwrites ran past it */
-    STM_ASSERT_EQ(listed, (size_t)STM_SNAP_COLD_DEAD_LIST_MAX);
+    STM_ASSERT_TRUE(listed >= (size_t)FILES && listed <= chunks);
 
     STM_ASSERT_OK(stm_fs_rollback_snapshot(fs, 1, snap, false));
     for (int round = 0; fs && round < 2; round++) {
@@ -449,12 +448,12 @@ static void cold_past_the_list(const char *name, size_t write_len)
     lists_done(fs);
 }
 
-STM_TEST(fs_whole_overwrites_past_a_cold_list_are_answered) {
-    cold_past_the_list("snaplist_cold_whole", (size_t)16u * 1024u);
+STM_TEST(fs_whole_overwrites_of_a_snapshots_cold_records_keep_them) {
+    cold_overwritten("snaplist_cold_whole", (size_t)16u * 1024u);
 }
 
-STM_TEST(fs_partial_overwrites_past_a_cold_list_are_answered) {
-    cold_past_the_list("snaplist_cold_part", (size_t)100u);
+STM_TEST(fs_partial_overwrites_of_a_snapshots_cold_records_keep_them) {
+    cold_overwritten("snaplist_cold_part", (size_t)100u);
 }
 
 /* A clone and its origin share what their snapshot names, so each overwrites the
@@ -985,9 +984,9 @@ STM_TEST(fs_a_clones_rewrite_leaves_the_origins_nodes) {
     lists_done(fs);
 }
 
-/* Absent snapshots are not written out, so a delete re-points the next snapshot's
- * link past the deleted one: a link to an absent snapshot once failed every later
- * mount. */
+/* A deleted snapshot is written out only as long as it owes something, so a delete
+ * re-points the next snapshot's link past it: a link to an absent snapshot once
+ * failed every later mount. */
 STM_TEST(fs_a_pool_mounts_after_a_delete_with_a_newer_snapshot) {
     enum { BYTES = 64u * 1024u };
     static uint8_t a[BYTES], b[BYTES], c[BYTES], out[BYTES];
@@ -1196,46 +1195,39 @@ STM_TEST(fs_a_rollback_keeps_a_cold_record_a_collapse_moved) {
     cold_record_moved("snaplist_collapse", 4096u, 0, STM_FS_FALLOC_FL_COLLAPSE_RANGE);
 }
 
-/* A list entry stays allocated across a mount, in a view or not. A mount that sweeps one
- * reissues it to a live tree, and the snapshot's delete then frees it from under that
- * tree. With no delete every entry here is in the older view, whose walk marks it: only
- * the moved case tells that the list itself is marked. */
-static void nodes_on_a_list(const char *name, bool moved_by_a_delete)
+/* A node with an entry stays allocated across a mount, in a view or not. A mount that
+ * sweeps one reissues it to a live tree, and what the snapshot's delete owes then frees
+ * it from under that tree. While the snapshot stands the walk of its view marks the
+ * node: only of a deleted one that still owes it is the entry all that tells. */
+static void nodes_on_a_list(const char *name, bool owed)
 {
     enum { FILES = 400, BYTES = 4096 };
     static uint8_t b[BYTES], out[BYTES];
     stm_fs_mount_opts mopts;
     stm_fs *fs = lists_mount(name, (uint64_t)64u * LISTS_MIB, TEST_BOOTSTRAP_BYTES, &mopts);
     if (!fs) return;
-    uint64_t older = 0, newer = 0;
-    size_t on_list = 0, freed = 0;
+    uint64_t snap = 0;
     memset(b, 0x11, sizeof b);
     for (unsigned i = 0; i < FILES; i++)
         STM_ASSERT_OK(stm_fs_write(fs, 1, (uint64_t)i + 100u, 0, b, sizeof b));
     STM_ASSERT_OK(stm_fs_commit(fs));
-    STM_ASSERT_OK(stm_fs_create_snapshot(fs, 1, "s1", 2, &older));
+    STM_ASSERT_OK(stm_fs_create_snapshot(fs, 1, "s1", 2, &snap));
     memset(b, 0x22, sizeof b);
     for (unsigned i = 0; i < FILES; i++)
         STM_ASSERT_OK(stm_fs_write(fs, 1, (uint64_t)i + 100u, 0, b, sizeof b));
     STM_ASSERT_OK(stm_fs_commit(fs));
-    if (moved_by_a_delete)
-        STM_ASSERT_OK(stm_fs_create_snapshot(fs, 1, "s2", 2, &newer));
-    memset(b, 0x33, sizeof b);
-    for (unsigned i = 0; i < FILES; i++)
-        STM_ASSERT_OK(stm_fs_write(fs, 1, (uint64_t)i + 100u, 0, b, sizeof b));
-    STM_ASSERT_OK(stm_fs_commit(fs));
     stm_snapshot_index *sidx = stm_sync_snapshot_index(stm_fs_sync_for_test(fs));
-    size_t before_delete = 0;
-    STM_ASSERT_OK(stm_snapshot_bootstrap_dead_list_count(sidx, older, &before_delete));
-    if (moved_by_a_delete) STM_ASSERT_OK(stm_fs_delete_snapshot(fs, newer, &freed));
-    STM_ASSERT_OK(stm_snapshot_bootstrap_dead_list_count(sidx, older, &on_list));
-    /* premise: the list holds nodes, and the delete moved some onto it */
-    STM_ASSERT_TRUE(on_list >= 1u);
-    if (moved_by_a_delete) STM_ASSERT_TRUE(on_list > before_delete);
-    STM_ASSERT_OK(stm_fs_commit(fs));
     uint64_t *listed = NULL;
     size_t n_listed = 0;
-    STM_ASSERT_OK(stm_snapshot_bootstrap_dead_list_get(sidx, older, &listed, &n_listed));
+    STM_ASSERT_OK(stm_snapshot_bootstrap_dead_list_get(sidx, snap, &listed, &n_listed));
+    STM_ASSERT_TRUE(n_listed >= 1u);
+    if (owed) {
+        size_t freed = 99u;
+        stm_fs_set_lists_step_for_test(fs, STM_FS_LISTS_NO_STEP);
+        STM_ASSERT_OK(stm_fs_delete_snapshot(fs, snap, &freed));
+        STM_ASSERT_EQ(freed, (size_t)0);
+        STM_ASSERT_OK(stm_fs_commit(fs));
+    }
 
     STM_ASSERT_OK(stm_fs_unmount(fs));
     fs = NULL;
@@ -1245,6 +1237,8 @@ static void nodes_on_a_list(const char *name, bool moved_by_a_delete)
         lists_done(NULL);
         return;
     }
+    sidx = stm_sync_snapshot_index(stm_fs_sync_for_test(fs));
+    STM_ASSERT_EQ(stm_snapshot_index_owes(sidx), owed);
     stm_bootstrap *boot = stm_alloc_bootstrap(stm_sync_alloc(stm_fs_sync_for_test(fs), 0));
     size_t gone = 0;
     for (size_t i = 0; i < n_listed; i++) {
@@ -1253,16 +1247,17 @@ static void nodes_on_a_list(const char *name, bool moved_by_a_delete)
         if (!allocated) gone++;
     }
     free(listed);
-    fprintf(stderr, "%s: on_list=%zu, %zu swept\n", name, on_list, gone);
+    fprintf(stderr, "%s: listed=%zu, %zu swept\n", name, n_listed, gone);
     STM_ASSERT_EQ(gone, (size_t)0);
 
     memset(b, 0x44, sizeof b);
     for (unsigned i = 0; i < FILES; i++)
         STM_ASSERT_OK(stm_fs_write(fs, 1, (uint64_t)i + 100u, 0, b, sizeof b));
     STM_ASSERT_OK(stm_fs_commit(fs));
-    STM_ASSERT_OK(stm_fs_delete_snapshot(fs, older, &freed));
+    if (!owed) STM_ASSERT_OK(stm_fs_delete_snapshot(fs, snap, NULL));
     STM_ASSERT_OK(stm_fs_commit(fs));
     STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_FALSE(stm_snapshot_index_owes(sidx));
     stm_status last = STM_OK;
     for (unsigned round = 0; last == STM_OK && round < 400u; round++) {
         last = stm_fs_write(fs, 1, (uint64_t)(round % 8u) + 100u, 0, b, sizeof b);
@@ -1288,114 +1283,16 @@ static void nodes_on_a_list(const char *name, bool moved_by_a_delete)
     lists_done(fs);
 }
 
-STM_TEST(fs_a_mount_keeps_a_node_a_list_holds) {
+STM_TEST(fs_a_mount_keeps_a_node_a_snapshots_list_holds) {
     nodes_on_a_list("snaplist_mark", false);
 }
 
-STM_TEST(fs_a_mount_keeps_a_node_a_delete_moved_out_of_its_view) {
-    nodes_on_a_list("snaplist_mark_moved", true);
+STM_TEST(fs_a_mount_keeps_a_node_a_deleted_snapshot_still_owes) {
+    nodes_on_a_list("snaplist_mark_owed", true);
 }
 
-/* A pool an older mount swept has entries naming a node gone free, or reissued to a live
- * tree. Either is nothing the snapshot may free: this mount lets go of them, and keeps
- * the entries that do hold a node. */
-STM_TEST(fs_a_mount_lets_go_of_a_list_entry_an_older_mount_swept) {
-    enum { FILES = 400, BYTES = 4096 };
-    static uint8_t b[BYTES], out[BYTES];
-    stm_fs_mount_opts mopts;
-    stm_fs *fs = lists_mount("snaplist_stale", TEST_DEVICE_BYTES, TEST_BOOTSTRAP_BYTES, &mopts);
-    if (!fs) return;
-    uint64_t snap = 0;
-    size_t freed = 0, real = 0, after = 0;
-    memset(b, 0x11, sizeof b);
-    for (unsigned i = 0; i < FILES; i++)
-        STM_ASSERT_OK(stm_fs_write(fs, 1, (uint64_t)i + 100u, 0, b, sizeof b));
-    STM_ASSERT_OK(stm_fs_commit(fs));
-    STM_ASSERT_OK(stm_fs_create_snapshot(fs, 1, "s", 1, &snap));
-    memset(b, 0x22, sizeof b);
-    for (unsigned i = 0; i < FILES; i++)
-        STM_ASSERT_OK(stm_fs_write(fs, 1, (uint64_t)i + 100u, 0, b, sizeof b));
-    STM_ASSERT_OK(stm_fs_commit(fs));
-    stm_sync *sync = stm_fs_sync_for_test(fs);
-    stm_snapshot_index *sidx = stm_sync_snapshot_index(sync);
-    stm_bootstrap *boot = stm_alloc_bootstrap(stm_sync_alloc(sync, 0));
-
-    /* A node gone free: swept by a later dirty commit, and it may be reissued, which is
-     * stale all the same. */
-    uint64_t free_node = 0;
-    STM_ASSERT_OK(stm_bootstrap_reserve(boot, STM_BOOTSTRAP_NODE_BLOCKS, 0, &free_node));
-    STM_ASSERT_OK(stm_bootstrap_free(boot, free_node, STM_BOOTSTRAP_NODE_BLOCKS,
-                                     stm_sync_current_gen(sync)));
-    STM_ASSERT_OK(stm_fs_commit(fs));
-    for (unsigned i = 0; i < 2u; i++) {
-        STM_ASSERT_OK(stm_fs_write(fs, 1, 99, 0, b, sizeof b));
-        STM_ASSERT_OK(stm_fs_commit(fs));
-    }
-    STM_ASSERT_OK(stm_snapshot_bootstrap_dead_list_count(sidx, snap, &real));
-    /* premise: real entries to keep, or a mount dropping the lot would pass */
-    STM_ASSERT_TRUE(real >= 1u);
-
-    /* A live tree's node: the root, born after the capture, so no view names it. */
-    stm_dataset_entry de;
-    STM_ASSERT_OK(stm_dataset_lookup(stm_sync_dataset_index(sync), 1, &de));
-    uint64_t live_node = de.di_tree_root;
-    bool should_free = false;
-    raw_claim_dead_entries(fs);
-    STM_ASSERT_OK(stm_snapshot_index_overwrite_bootstrap_block(sidx, 1, free_node, &should_free));
-    STM_ASSERT_OK(stm_snapshot_index_overwrite_bootstrap_block(sidx, 1, live_node, &should_free));
-    size_t planted = 0;
-    STM_ASSERT_OK(stm_snapshot_bootstrap_dead_list_count(sidx, snap, &planted));
-    STM_ASSERT_EQ(planted, real + 2u);
-    STM_ASSERT_OK(stm_fs_commit(fs));
-    /* premise: that commit wrote the index and left the tree, so the root is still live */
-    STM_ASSERT_OK(stm_dataset_lookup(stm_sync_dataset_index(sync), 1, &de));
-    STM_ASSERT_EQ(de.di_tree_root, live_node);
-    STM_ASSERT_OK(stm_fs_unmount(fs));
-    fs = NULL;
-
-    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
-    if (!fs) {
-        lists_done(NULL);
-        return;
-    }
-    sync = stm_fs_sync_for_test(fs);
-    sidx = stm_sync_snapshot_index(sync);
-    STM_ASSERT_OK(stm_snapshot_bootstrap_dead_list_count(sidx, snap, &after));
-    fprintf(stderr, "snaplist stale: real=%zu planted=%zu after=%zu\n", real, planted, after);
-    STM_ASSERT_EQ(after, real);
-
-    /* The delete frees what is left, and the live tree still reads. */
-    STM_ASSERT_OK(stm_fs_delete_snapshot(fs, snap, &freed));
-    STM_ASSERT_OK(stm_fs_commit(fs));
-    STM_ASSERT_OK(stm_fs_commit(fs));
-    stm_status last = STM_OK;
-    memset(b, 0x33, sizeof b);
-    for (unsigned round = 0; last == STM_OK && round < 400u; round++) {
-        last = stm_fs_write(fs, 1, (uint64_t)(round % 8u) + 100u, 0, b, sizeof b);
-        if (last == STM_OK) last = stm_fs_commit(fs);
-    }
-    STM_ASSERT_OK(last);
-    STM_ASSERT_OK(stm_fs_unmount(fs));
-    fs = NULL;
-    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
-    if (!fs) {
-        lists_done(NULL);
-        return;
-    }
-    memset(b, 0x22, sizeof b);
-    size_t bad = 0;
-    for (unsigned i = 8; i < FILES; i++) {
-        size_t n = 0;
-        memset(out, 0xa5, sizeof out);
-        stm_status rs = stm_fs_read(fs, 1, (uint64_t)i + 100u, 0, out, sizeof out, &n);
-        if (rs != STM_OK || n != sizeof out || memcmp(b, out, sizeof out) != 0) bad++;
-    }
-    STM_ASSERT_EQ(bad, (size_t)0);
-    lists_done(fs);
-}
-
-/* A clone's live tree reaches what its snapshot names: a list entry in that view is not
- * stale for being live, and stays across a mount. */
+/* A clone's live tree reaches what its snapshot names: an entry in that view stays
+ * across a mount. */
 STM_TEST(fs_a_mount_keeps_a_list_entry_a_clone_reaches_through_the_view) {
     enum { FILES = 400, BYTES = 4096 };
     static uint8_t b[BYTES];
@@ -1490,89 +1387,6 @@ STM_TEST(fs_a_rollback_refuses_a_view_naming_a_free_block) {
     lists_done(fs);
 }
 
-/* An older mount swept a node off a list, a live tree got it back, and a newer snapshot
- * captured it. The entry holds nothing, and it goes; freed by its delete, the node would
- * go from under that view and that tree. */
-STM_TEST(fs_a_mount_lets_go_of_a_list_entry_a_newer_view_captured) {
-    enum { FILES = 400, BYTES = 4096 };
-    static uint8_t b[BYTES], out[BYTES];
-    stm_fs_mount_opts mopts;
-    stm_fs *fs = lists_mount("snaplist_newer", (uint64_t)64u * LISTS_MIB, TEST_BOOTSTRAP_BYTES,
-                             &mopts);
-    if (!fs) return;
-    uint64_t s1 = 0, s2 = 0;
-    size_t freed = 0, real = 0, planted = 0, after = 0;
-    memset(b, 0x11, sizeof b);
-    for (unsigned i = 0; i < FILES; i++)
-        STM_ASSERT_OK(stm_fs_write(fs, 1, (uint64_t)i + 100u, 0, b, sizeof b));
-    STM_ASSERT_OK(stm_fs_commit(fs));
-    STM_ASSERT_OK(stm_fs_create_snapshot(fs, 1, "s1", 2, &s1));
-    memset(b, 0x22, sizeof b);
-    for (unsigned i = 0; i < FILES; i++)
-        STM_ASSERT_OK(stm_fs_write(fs, 1, (uint64_t)i + 100u, 0, b, sizeof b));
-    STM_ASSERT_OK(stm_fs_commit(fs));
-    stm_sync *sync = stm_fs_sync_for_test(fs);
-    stm_snapshot_index *sidx = stm_sync_snapshot_index(sync);
-    STM_ASSERT_OK(stm_snapshot_bootstrap_dead_list_count(sidx, s1, &real));
-    /* premise: real entries to keep, or a mount dropping the lot would pass */
-    STM_ASSERT_TRUE(real >= 1u);
-    stm_dataset_entry de;
-    STM_ASSERT_OK(stm_dataset_lookup(stm_sync_dataset_index(sync), 1, &de));
-    bool should_free = false;
-    raw_claim_dead_entries(fs);
-    STM_ASSERT_OK(stm_snapshot_index_overwrite_bootstrap_block(sidx, 1, de.di_tree_root,
-                                                               &should_free));
-    STM_ASSERT_OK(stm_snapshot_bootstrap_dead_list_count(sidx, s1, &planted));
-    STM_ASSERT_EQ(planted, real + 1u);
-    STM_ASSERT_OK(stm_fs_create_snapshot(fs, 1, "s2", 2, &s2));
-    /* premise: the newer view names the node the entry does */
-    stm_snapshot_entry e;
-    STM_ASSERT_OK(stm_snapshot_lookup(sidx, s2, &e));
-    STM_ASSERT_EQ(e.tree_root_paddr, de.di_tree_root);
-    STM_ASSERT_OK(stm_fs_unmount(fs));
-    fs = NULL;
-
-    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
-    if (!fs) {
-        lists_done(NULL);
-        return;
-    }
-    sidx = stm_sync_snapshot_index(stm_fs_sync_for_test(fs));
-    STM_ASSERT_OK(stm_snapshot_bootstrap_dead_list_count(sidx, s1, &after));
-    fprintf(stderr, "snaplist newer: real=%zu after=%zu\n", real, after);
-    STM_ASSERT_EQ(after, real);
-
-    STM_ASSERT_OK(stm_fs_delete_snapshot(fs, s1, &freed));
-    STM_ASSERT_OK(stm_fs_commit(fs));
-    STM_ASSERT_OK(stm_fs_commit(fs));
-    stm_status last = STM_OK;
-    memset(b, 0x33, sizeof b);
-    for (unsigned round = 0; last == STM_OK && round < 400u; round++) {
-        last = stm_fs_write(fs, 1, (uint64_t)(round % 8u) + 100u, 0, b, sizeof b);
-        if (last == STM_OK) last = stm_fs_commit(fs);
-    }
-    STM_ASSERT_OK(last);
-    STM_ASSERT_OK(stm_fs_unmount(fs));
-    fs = NULL;
-    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
-    if (!fs) {
-        lists_done(NULL);
-        return;
-    }
-    STM_ASSERT_OK(stm_fs_rollback_snapshot(fs, 1, s2, false));
-    memset(b, 0x22, sizeof b);
-    size_t bad = 0;
-    for (unsigned i = 0; i < FILES; i++) {
-        size_t n = 0;
-        memset(out, 0xa5, sizeof out);
-        stm_status rs = stm_fs_read(fs, 1, (uint64_t)i + 100u, 0, out, sizeof out, &n);
-        if (rs != STM_OK || n != sizeof out || memcmp(b, out, sizeof out) != 0) bad++;
-    }
-    fprintf(stderr, "snaplist newer: %zu of %u unreadable in the view\n", bad, (unsigned)FILES);
-    STM_ASSERT_EQ(bad, (size_t)0);
-    lists_done(fs);
-}
-
 /* A tree of its own that nothing here writes again: its root stands in for a node reissued
  * to something else. */
 static uint64_t lists_other_tree_root(stm_fs *fs, const char *name, const uint8_t *b, size_t n,
@@ -1590,12 +1404,11 @@ static uint64_t lists_other_tree_root(stm_fs *fs, const char *name, const uint8_
     return de.di_tree_root;
 }
 
-/* lists_unchecked's other half, one variable away: on a mount that finished, what a snapshot
- * lets go of comes back. Nothing else tells "frees nothing on an unchecked mount" from "frees
- * nothing". */
-enum lists_letgo { LETGO_DELETE, LETGO_CASCADE, LETGO_MOVED };
+/* What a snapshot named alone comes back over a mount, by whichever way it is let go:
+ * its delete, a rollback past it, a rollback past it deleted and still owing. */
+enum lists_letgo { LETGO_DELETE, LETGO_PASSED, LETGO_PASSED_OWING };
 
-static void lists_checked_frees(const char *name, enum lists_letgo how)
+static void lists_let_go(const char *name, enum lists_letgo how)
 {
     enum { FILES = 400, BYTES = 4096 };
     static uint8_t b[BYTES];
@@ -1619,7 +1432,14 @@ static void lists_checked_frees(const char *name, enum lists_letgo how)
     for (unsigned i = 0; i < FILES; i++)
         STM_ASSERT_OK(stm_fs_write(fs, 1, (uint64_t)i + 100u, 0, b, sizeof b));
     STM_ASSERT_OK(stm_fs_commit(fs));
-    if (how == LETGO_MOVED) {
+    uint64_t *listed = NULL;
+    size_t n_listed = 0;
+    STM_ASSERT_OK(stm_snapshot_bootstrap_dead_list_get(
+        stm_sync_snapshot_index(stm_fs_sync_for_test(fs)),
+        how == LETGO_DELETE ? s1 : s2, &listed, &n_listed));
+    STM_ASSERT_TRUE(n_listed >= 1u);
+    if (how == LETGO_PASSED_OWING) {
+        stm_fs_set_lists_step_for_test(fs, STM_FS_LISTS_NO_STEP);
         STM_ASSERT_OK(stm_fs_delete_snapshot(fs, s2, &freed));
         STM_ASSERT_OK(stm_fs_commit(fs));
     }
@@ -1627,26 +1447,22 @@ static void lists_checked_frees(const char *name, enum lists_letgo how)
     fs = NULL;
     STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
     if (!fs) {
+        free(listed);
         lists_done(NULL);
         return;
     }
     stm_sync *sync = stm_fs_sync_for_test(fs);
-    stm_snapshot_index *sidx = stm_sync_snapshot_index(sync);
     stm_bootstrap *boot = stm_alloc_bootstrap(stm_sync_alloc(sync, 0));
     stm_bootstrap_stats bs;
     STM_ASSERT_OK(stm_bootstrap_stats_get(boot, &bs));
-    /* premises: the pass finished, and on a healthy pool it has nothing to take back */
-    STM_ASSERT_TRUE(!stm_snapshot_index_boot_lists_unverified(sidx));
+    /* premise: on a healthy pool the mount's pass has nothing to take back */
     STM_ASSERT_EQ(bs.restored_nodes, 0u);
-    uint64_t *listed = NULL;
-    size_t n_listed = 0;
-    STM_ASSERT_OK(stm_snapshot_bootstrap_dead_list_get(sidx, how == LETGO_CASCADE ? s2 : s1,
-                                                       &listed, &n_listed));
-    STM_ASSERT_TRUE(n_listed >= 1u);
     if (how == LETGO_DELETE) {
         STM_ASSERT_OK(stm_fs_delete_snapshot(fs, s1, &freed));
     } else {
+        stm_fs_set_lists_step_for_test(fs, STM_FS_LISTS_NO_STEP);
         STM_ASSERT_OK(stm_fs_rollback_snapshot(fs, 1, s1, false));
+        STM_ASSERT_FALSE(stm_snapshot_index_owes(stm_sync_snapshot_index(sync)));
     }
     STM_ASSERT_OK(stm_fs_commit(fs));
     STM_ASSERT_OK(stm_fs_commit(fs));
@@ -1662,16 +1478,16 @@ static void lists_checked_frees(const char *name, enum lists_letgo how)
     lists_done(fs);
 }
 
-STM_TEST(fs_a_delete_frees_a_node_off_a_list_a_mount_checked) {
-    lists_checked_frees("snaplist_chk_del", LETGO_DELETE);
+STM_TEST(fs_a_delete_after_a_mount_frees_the_nodes_it_listed) {
+    lists_let_go("snaplist_go_del", LETGO_DELETE);
 }
 
 STM_TEST(fs_a_rollback_frees_a_node_only_a_newer_snapshot_held) {
-    lists_checked_frees("snaplist_chk_cascade", LETGO_CASCADE);
+    lists_let_go("snaplist_go_passed", LETGO_PASSED);
 }
 
-STM_TEST(fs_a_rollback_frees_a_node_a_delete_moved_onto_its_list) {
-    lists_checked_frees("snaplist_chk_moved", LETGO_MOVED);
+STM_TEST(fs_a_rollback_frees_a_node_a_deleted_snapshot_still_owes) {
+    lists_let_go("snaplist_go_owing", LETGO_PASSED_OWING);
 }
 
 /* What an older mount's sweep and an older delete could leave: a tree on a free node, whole
@@ -1733,57 +1549,43 @@ STM_TEST(fs_a_mount_takes_back_a_free_node_a_tree_names) {
     lists_done(fs);
 }
 
-/* A mount that cannot read a view cannot tell a stale entry from a real one, and deleting a
- * snapshot is what one does with a damaged pool. Nothing frees a node off a list then. */
-static void lists_unchecked(const char *name, bool rollback)
-{
-    enum { BYTES = 4096 };
+/* Deleting a snapshot is what one does with a damaged pool. A delete reads no tree but
+ * the entries': with the newer view's root gone, both snapshots go and give back all
+ * they named alone, and the live files read. */
+STM_TEST(fs_a_damaged_view_holds_nothing_back) {
+    enum { FILES = 400, BYTES = 4096 };
     static const uint8_t junk[BYTES] = { 0x5a };
-    static uint8_t b[BYTES], first[BYTES], out[BYTES];
+    static uint8_t b[BYTES], out[BYTES];
     stm_fs_mount_opts mopts;
-    stm_fs *fs = lists_mount(name, TEST_DEVICE_BYTES, TEST_BOOTSTRAP_BYTES, &mopts);
+    stm_fs *fs = lists_mount("snaplist_damaged", (uint64_t)64u * LISTS_MIB,
+                             TEST_BOOTSTRAP_BYTES, &mopts);
     if (!fs) return;
-    memset(b, 0x11, sizeof b);
-    memcpy(first, b, sizeof first);
-    uint64_t s1 = 0, s2 = 0, ds_a = 0, ds_b = 0;
-    uint64_t on_s1 = lists_other_tree_root(fs, "ta", b, sizeof b, &ds_a);
-    uint64_t on_s2 = lists_other_tree_root(fs, "tb", b, sizeof b, &ds_b);
-    STM_ASSERT_OK(stm_fs_write(fs, 1, 100, 0, b, sizeof b));
-    STM_ASSERT_OK(stm_fs_commit(fs));
-    STM_ASSERT_OK(stm_fs_create_snapshot(fs, 1, "s1", 2, &s1));
-    stm_sync *sync = stm_fs_sync_for_test(fs);
-    stm_snapshot_index *sidx = stm_sync_snapshot_index(sync);
-    bool should_free = false;
-    STM_ASSERT_OK(stm_snapshot_index_overwrite_bootstrap_block(sidx, 1, on_s1, &should_free));
-    memset(b, 0x22, sizeof b);
-    STM_ASSERT_OK(stm_fs_write(fs, 1, 100, 0, b, sizeof b));
-    STM_ASSERT_OK(stm_fs_commit(fs));
-    STM_ASSERT_OK(stm_fs_create_snapshot(fs, 1, "s2", 2, &s2));
+    uint64_t snap[2] = { 0, 0 };
+    size_t dead = 0, freed = 0;
+    for (unsigned round = 0; round < 3u; round++) {
+        memset(b, (int)(0x11u * (round + 1u)), sizeof b);
+        for (unsigned i = 0; i < FILES; i++)
+            STM_ASSERT_OK(stm_fs_write(fs, 1, (uint64_t)i + 100u, 0, b, sizeof b));
+        STM_ASSERT_OK(stm_fs_commit(fs));
+        if (round < 2u)
+            STM_ASSERT_OK(stm_fs_create_snapshot(fs, 1, round ? "s2" : "s1", 2, &snap[round]));
+    }
     stm_snapshot_entry e;
-    STM_ASSERT_OK(stm_snapshot_lookup(sidx, s2, &e));
-    STM_ASSERT_OK(stm_snapshot_index_overwrite_bootstrap_block(sidx, 1, on_s2, &should_free));
-    memset(b, 0x33, sizeof b);
-    STM_ASSERT_OK(stm_fs_write(fs, 1, 100, 0, b, sizeof b));
-    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_snapshot_lookup(stm_sync_snapshot_index(stm_fs_sync_for_test(fs)),
+                                      snap[1], &e));
     stm_dataset_entry de;
-    STM_ASSERT_OK(stm_dataset_lookup(stm_sync_dataset_index(sync), 1, &de));
+    STM_ASSERT_OK(stm_dataset_lookup(stm_sync_dataset_index(stm_fs_sync_for_test(fs)), 1, &de));
     /* premise: only the view stands on the node about to be damaged */
     STM_ASSERT_TRUE(e.tree_root_paddr != 0 && de.di_tree_root != e.tree_root_paddr);
-    /* premise: the planted entries still root their trees, or the read below says nothing */
-    stm_dataset_entry planted;
-    STM_ASSERT_OK(stm_dataset_lookup(stm_sync_dataset_index(sync), ds_a, &planted));
-    STM_ASSERT_EQ(planted.di_tree_root, on_s1);
-    STM_ASSERT_OK(stm_dataset_lookup(stm_sync_dataset_index(sync), ds_b, &planted));
-    STM_ASSERT_EQ(planted.di_tree_root, on_s2);
     STM_ASSERT_OK(stm_fs_unmount(fs));
     fs = NULL;
 
     int fd = open(g_tmp_path, O_WRONLY);
     STM_ASSERT_TRUE(fd >= 0);
     if (fd >= 0) {
-        ssize_t wrote = pwrite(fd, junk, sizeof junk,
-                               (off_t)(stm_paddr_offset(e.tree_root_paddr) * 4096u));
-        STM_ASSERT_TRUE(wrote == (ssize_t)sizeof junk);
+        STM_ASSERT_TRUE(pwrite(fd, junk, sizeof junk,
+                               (off_t)(stm_paddr_offset(e.tree_root_paddr) * 4096u)) ==
+                        (ssize_t)sizeof junk);
         close(fd);
     }
     STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
@@ -1791,54 +1593,31 @@ static void lists_unchecked(const char *name, bool rollback)
         lists_done(NULL);
         return;
     }
-    sync = stm_fs_sync_for_test(fs);
-    sidx = stm_sync_snapshot_index(sync);
-    /* premise: the pass did not finish */
-    STM_ASSERT_TRUE(stm_snapshot_index_boot_lists_unverified(sidx));
-    size_t freed = 0;
-    if (rollback) {
-        STM_ASSERT_OK(stm_fs_rollback_snapshot(fs, 1, s1, false));
-    } else {
-        STM_ASSERT_OK(stm_fs_delete_snapshot(fs, s1, &freed));
-    }
-    for (unsigned round = 0; round < 64u; round++) {
-        STM_ASSERT_OK(stm_fs_write(fs, 1, 99, 0, b, sizeof b));
+    stm_snapshot_index *sidx = stm_sync_snapshot_index(stm_fs_sync_for_test(fs));
+    for (unsigned i = 0; i < 2u; i++) {
+        size_t blocks = 0, nodes = 0;
+        STM_ASSERT_OK(stm_snapshot_dead_list_count(sidx, snap[i], &blocks));
+        STM_ASSERT_OK(stm_snapshot_bootstrap_dead_list_count(sidx, snap[i], &nodes));
+        STM_ASSERT_TRUE(blocks >= (size_t)FILES && nodes >= 1u);
+        dead = blocks + nodes;
+        STM_ASSERT_OK(stm_fs_delete_snapshot(fs, snap[i], &freed));
+        fprintf(stderr, "snaplist damaged: %zu listed, %zu freed\n", dead, freed);
+        STM_ASSERT_EQ(freed, dead);
         STM_ASSERT_OK(stm_fs_commit(fs));
     }
-    stm_bootstrap *boot = stm_alloc_bootstrap(stm_sync_alloc(sync, 0));
-    bool held_s1 = false, held_s2 = false;
-    STM_ASSERT_OK(stm_bootstrap_is_allocated(boot, on_s1, &held_s1));
-    STM_ASSERT_OK(stm_bootstrap_is_allocated(boot, on_s2, &held_s2));
-    STM_ASSERT_TRUE(held_s1);
-    STM_ASSERT_TRUE(held_s2);
-    /* A bit proves little: a freed node reissued has it set again. Its tree's read from a
-     * fresh mount cannot be satisfied by that. */
-    STM_ASSERT_OK(stm_fs_unmount(fs));
-    fs = NULL;
-    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
-    if (!fs) {
-        lists_done(NULL);
-        return;
-    }
-    uint64_t trees[2] = { ds_a, ds_b };
+    stm_fs_stats st = {0};
+    STM_ASSERT_OK(stm_fs_stats_get(fs, &st));
+    STM_ASSERT_EQ(st.lists.deleting, 0u);
+    STM_ASSERT_EQ(st.lists.unread, 0u);
     size_t bad = 0;
-    for (unsigned i = 0; i < 2u; i++) {
+    for (unsigned i = 0; i < FILES; i++) {
         size_t n = 0;
         memset(out, 0xa5, sizeof out);
-        stm_status rs = stm_fs_read(fs, trees[i], 1, 0, out, sizeof out, &n);
-        if (rs != STM_OK || n != sizeof out || memcmp(first, out, sizeof out) != 0) bad++;
+        stm_status rs = stm_fs_read(fs, 1, (uint64_t)i + 100u, 0, out, sizeof out, &n);
+        if (rs != STM_OK || n != sizeof out || memcmp(b, out, sizeof out) != 0) bad++;
     }
-    fprintf(stderr, "%s: %zu of 2 trees unreadable\n", name, bad);
     STM_ASSERT_EQ(bad, (size_t)0);
     lists_done(fs);
-}
-
-STM_TEST(fs_a_delete_frees_no_node_off_a_list_no_mount_could_check) {
-    lists_unchecked("snaplist_unchk_del", false);
-}
-
-STM_TEST(fs_a_rollback_frees_no_node_off_a_list_no_mount_could_check) {
-    lists_unchecked("snaplist_unchk_rb", true);
 }
 
 STM_TEST_MAIN("fs_snapshot_lists")

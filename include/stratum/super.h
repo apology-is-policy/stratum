@@ -179,7 +179,7 @@ extern "C" {
  *   off 52 : le32 clen_and_comp
  *   off 56 : le64 xxh
  * The C impl AEAD-encrypts each extent's plaintext once with
- * (paddr_0, gen) as nonce and writes bytewise-identical
+ * (paddr_0, gen, serial) as nonce and writes bytewise-identical
  * ciphertext+tag to every paddr_i. The scrub β cb's replica-walk
  * (bptr.tla::ScanRead × RewriteReplica) reads each replica
  * independently, csum-gates per-replica, and rewrites bad replicas
@@ -577,12 +577,18 @@ extern "C" {
  * `ub_reserved_hdr`: what the whole pool is sealed with, chosen when it is made.
  * No upgrade path (vote 68): a v38 pool is refused and created again.
  *
+ * v39->v40 (votes 53, 55, 63): what the live trees let go of while a snapshot
+ * names it is entries of one tree (dead_tree.h) in place of three lists in each
+ * snapshot's record, of 256 at most. A record holds how far the delete of its
+ * snapshot came, and the record of id 0 that tree's root. No upgrade path (vote
+ * 68): a v39 pool is refused and created again.
+ *
  * See `docs/phase-9.7-design.md` section 3.1 / section 3.3 + section 4 + section 5 for the
  * staging. */
-#define STM_UB_VERSION        39u
+#define STM_UB_VERSION        40u
 
 /* The oldest version this build reads. */
-#define STM_UB_VERSION_MIN_COMPAT  39u
+#define STM_UB_VERSION_MIN_COMPAT  40u
 
 /* Fixed sizes. */
 #define STM_UB_SIZE           4096u                      /* one uberblock */
@@ -1236,6 +1242,14 @@ stm_status stm_label_offsets(uint64_t device_bytes,
 STM_MUST_USE
 stm_status stm_ub_slot_offset(uint64_t label_offset, uint32_t slot_idx,
                                uint64_t *out_byte_offset);
+
+/* Whether the device reads one of its labels' mirror slots. A backend answers
+ * STM_EIO for any failure it cannot name (a dead ring, a latched device, an errno
+ * outside its table), not only for a bad sector; a device that reads none of its
+ * labels is down, and that is no record's or node's failure (ZFS's vdev_probe asks
+ * the same after a failed I/O). */
+struct stm_bdev;
+bool stm_bdev_reads_a_label(struct stm_bdev *bd);
 
 /* Round-robin slot for commit gen `gen`: gen mod STM_UB_SLOTS_PER_LABEL. */
 static inline uint32_t stm_ub_ring_slot(uint64_t gen) {

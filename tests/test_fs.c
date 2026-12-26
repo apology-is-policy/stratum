@@ -1476,31 +1476,20 @@ STM_TEST(fs_io_buffered_read_offset_in_hole) {
     unlink(g_tmp_path);
 }
 
-/* Area F (I/O-error recovery contract): a TRANSIENT bdev write EIO
- * during the dirty-buffer flush -- the extent-write half of
- * stm_fs_commit -- is RECOVERABLE. The flush failure leaves the
- * buffered ranges in-RAM (fs.c:1505 "the inode's buffered ranges
- * remain in-RAM for retry") and does NOT wedge the fs; only a failed
- * sync_commit (the tree-write half) wedges (R154 -- pinned by
- * test_crash_inject.c::r154_failed_commit_wedges_fs). Once the
- * transient clears, a retried stm_fs_commit succeeds and the data is
- * byte-intact -- no silent loss.
+/* Area F (I/O-error recovery contract): a write error in the dirty-buffer
+ * flush, the extent-write half of stm_fs_commit, is RECOVERABLE. One
+ * refused write costs nothing: the drain writes the run again where it is
+ * and the commit succeeds. A device that takes nothing fails the commit,
+ * but the buffered ranges stay in RAM and the fs is not wedged; only a
+ * failed sync_commit (the tree-write half) wedges it (R154, pinned by
+ * test_crash_inject.c::r154_failed_commit_wedges_fs). Once the device is
+ * back, a retried commit succeeds and the data is byte-intact.
  *
- * This is the FS-layer half of the Area F recovery contract -- the
- * property the bdev_thylacine in-place re-init (the #2 fix) relies on.
- * A bdev that RECOVERS from a transient virtio fault (re-init resets
- * the rings) instead of latching d->failed permanently lets the FS's
- * existing retry path complete. The posix backend's fault injection is
- * transient by construction (fires once, then proceeds), so it models
- * exactly the recovered-bdev case. bdev_thylacine itself is
- * Thylacine-only (not host-compilable -- #error-guarded on
- * __NR_mmio_create); its re-init fix is verified by the in-guest
- * go-build E2E, with this test pinning the FS-side contract it depends
- * on.
- *
- * Non-vacuous: if the extent-flush failure wedged the fs, the
- * not-wedged assertion fails; if a failed flush dropped the buffered
- * data, the post-recovery byte-check fails. */
+ * This is the FS-layer half of the contract the bdev_thylacine in-place
+ * re-init relies on: a bdev that RECOVERS from a transient virtio fault
+ * instead of latching d->failed lets the retry path complete. That backend
+ * is Thylacine-only (#error-guarded on __NR_mmio_create); its re-init is
+ * verified by the in-guest go-build E2E. */
 STM_TEST(fs_io_transient_write_eio_flush_recovers) {
     make_tmp("xient_eio");
     stm_fs_format_opts fopts = default_format_opts();
@@ -1531,31 +1520,33 @@ STM_TEST(fs_io_transient_write_eio_flush_recovers) {
         STM_ASSERT_OK(stm_fs_write(fs, 1, fino, off, chunk, sizeof chunk));
     }
 
-    /* Arm the bdev so the FIRST state-changing op of the next commit
-     * fails once. fs_flush_all (the dirty-buffer drain -> extent writes)
-     * runs BEFORE sync_commit's tree/UB writes, so op 1 is the file's
-     * extent WRITE -- the recoverable path. */
+    /* The device takes no write: the commit fails in the flush, which runs
+     * before sync_commit's tree/UB writes, and wedges nothing. */
     stm_bdev *bdev = stm_fs_bdev_for_test(fs);
     STM_ASSERT(bdev != NULL);
-    stm_bdev_inject_fail_after(bdev, 1);
-
-    /* The commit fails with the injected I/O error. */
-    stm_status cs = stm_fs_commit(fs);
-    STM_ASSERT(cs != STM_OK);
-    STM_ASSERT_EQ(stm_bdev_inject_fired_count(bdev), 1u);
-
-    /* The flush-failure path does NOT wedge -- buffered data stays
-     * in-RAM for retry. (A wedge here would be the bug.) */
+    stm_bdev_inject_write_range(bdev, 0u, fopts.device_size_bytes);
+    STM_ASSERT_ERR(stm_fs_commit(fs), STM_EIO);
     stm_fs_stats st;
     STM_ASSERT_OK(stm_fs_stats_get(fs, &st));
     STM_ASSERT_EQ(st.wedged, false);
 
-    /* Transient cleared (the inject fired once): a retried commit
-     * succeeds against the recovered bdev. */
+    /* It is back: the retried commit writes what stayed buffered. */
+    stm_bdev_inject_write_range(bdev, 0u, 0u);
     STM_ASSERT_OK(stm_fs_commit(fs));
 
-    /* Data is byte-intact across the transient -- no silent loss. */
-    for (uint64_t off = 0; off < LEN; off += 4096u) {
+    /* One write refused and no more, the file's extent write: the same
+     * commit writes the run again. */
+    for (uint64_t off = 0; off < LEN; off += (uint64_t)sizeof chunk) {
+        for (uint64_t i = 0; i < sizeof chunk; i++)
+            chunk[i] = (uint8_t)((off + i) & 0xFF);
+        STM_ASSERT_OK(stm_fs_write(fs, 1, fino, LEN + off, chunk, sizeof chunk));
+    }
+    stm_bdev_inject_fail_after(bdev, 1);
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_EQ(stm_bdev_inject_fired_count(bdev), 1u);
+
+    /* Data is byte-intact across both -- no silent loss. */
+    for (uint64_t off = 0; off < 2u * LEN; off += 4096u) {
         uint8_t out[4096] = {0};
         STM_ASSERT_OK(read_full(fs, 1, fino, off, out, sizeof out));
         for (uint64_t i = 0; i < sizeof out; i++)
@@ -1834,10 +1825,10 @@ STM_TEST(fs_rollback_reverts_dirent_and_inode) {
 
 /* 9.7-impl-4 (R160 P2-2): the dead-list-corruption scenario the chunk
  * exists to prevent, end-to-end. After a rollback to S the live tree IS
- * S's tree; if S's dead-lists were not cleared, deleting S would free
- * blocks the live tree still references. stm_snapshot_clear_dead_lists
- * (called by the rollback) prevents that — so a post-rollback delete-S
- * frees nothing live and the data stays readable + verifies clean. */
+ * S's tree; if what died since S kept its entries, deleting S would free
+ * blocks the live tree still references. The rollback takes them
+ * (stm_snapshot_rollback_lists), so a post-rollback delete-S frees nothing
+ * live and the data stays readable + verifies clean. */
 STM_TEST(fs_rollback_then_delete_snapshot_no_live_block_freed) {
     make_tmp("rb_del_snap");
     stm_fs_format_opts fopts = default_format_opts();
@@ -2182,7 +2173,7 @@ STM_TEST(fs_io_cow_without_snapshot_frees_old_paddr) {
 STM_TEST(fs_io_cow_with_snapshot_routes_to_dead_list) {
     /* A snapshot is in flight: overwriting an extent must NOT free
      * the old paddr — it must go into the most-recent snap's
-     * dead-list (dead_list.tla::OverwriteBlock). Verify by checking
+     * dead-list (dead_tree.tla::Drop). Verify by checking
      * stm_snapshot_dead_list_count went up by 1 after the
      * overwrite. */
     make_tmp("io_cow_snap");
@@ -4002,28 +3993,11 @@ STM_TEST(fs_rollback_reclaims_diverged_cold_extents) {
     unlink(g_key_path);
 }
 
-/* 9.7-impl-4c-iii — pin the differential between 4c-ii's live-divergence
- * reclaim and 4c-iii's dead-list garbage reclaim. The 4c-ii test above
- * puts only case-(a) (snap_view-resurrecting) entries on the dead-list;
- * 4c-iii fires on those zero times (snap_unique cancels dead_S) so the
- * 4c-ii test runs through 4c-iii as a no-op.
- *
- * THIS test puts case-(b) garbage on the dead-list — cold records that
- * impl-2's COW routing dumped onto S's cold dead-list because S was
- * most-recent at drop time, but which were NEVER in S's view. Their
- * deferred-deref obligations would leak forever without 4c-iii. The
- * test mixes case-(a) and case-(b) in one rollback:
- *   - case-(a): truncate of an inode that IS in snap_view.
- *   - case-(b): write+migrate of fresh post-snap inodes, then truncate.
- *
- * Expected:
- *   - CAS count drops by exactly the case-(b) count (the case-(b)
- *     hashes deref to 0 → auto-GC reclaims their chunks).
- *   - The case-(a) chunk stays alive AND its file reads back the snap
- *     plaintext post-rollback (proves no over-deref on the case-(a)
- *     entry; if 4c-iii naively dereffed all of dead_S, the case-(a)
- *     chunk would auto-GC and the read would surface STM_ECORRUPT). */
-STM_TEST(fs_rollback_reclaims_cleared_dead_list_cold_garbage) {
+/* A rollback finds two kinds of cold entries later than its target: of what the target
+ * names, whose reference goes back to the live tree, and of what only a newer snapshot
+ * named, whose reference goes. Both in one rollback, and no chunk is taken for the
+ * other. */
+STM_TEST(fs_rollback_gives_back_what_only_newer_snapshots_held_cold) {
     make_tmp("rb_reclaim_cdl_cold");
     stm_fs_format_opts fopts = default_format_opts();
     STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
@@ -4034,8 +4008,6 @@ STM_TEST(fs_rollback_reclaims_cleared_dead_list_cold_garbage) {
     stm_cas_index *cas = stm_sync_cas_index(stm_fs_sync_for_test(fs));
     STM_ASSERT(cas != NULL);
 
-    /* Pre-snap: write+migrate inode 1 cold. refcount(H1) = 1; this
-     * record will be in snap_view (case-(a) anchor). */
     uint8_t c1[4096];
     for (size_t i = 0; i < sizeof c1; i++) c1[i] = (uint8_t)((i * 13) & 0xFF);
     STM_ASSERT_OK(stm_fs_write(fs, 1, 1, 0, c1, sizeof c1));
@@ -4048,17 +4020,6 @@ STM_TEST(fs_rollback_reclaims_cleared_dead_list_cold_garbage) {
     STM_ASSERT_OK(stm_cas_count(cas, &cas_n0));
     STM_ASSERT_EQ(cas_n0, (size_t)1);
 
-    /* Post-snap:
-     *   - case-(a) — truncate inode 1: R1 was in snap_view → drop
-     *     routes to dead_S(H1) (deref deferred). refcount(H1) stays at
-     *     1 (live → 0, dead → 1, total 1). 4c-iii: dead(H1)=1 -
-     *     snap_unique(H1)=1 = 0 derefs.
-     *   - case-(b): write+migrate inodes 20+21 (TWO fresh cold records
-     *     H20, H21 never in snap_view), which a newer snapshot N captures,
-     *     so each truncate leaves an entry on N's list; N's delete moves
-     *     them down: dead_S(H20) += 1, dead_S(H21) += 1. refcount(H20)=1,
-     *     refcount(H21)=1 each via the dead-list. 4c-iii: dead-snap_
-     *     unique = 1-0 = 1 deref each. refcount drops to 0 → auto-GC. */
     STM_ASSERT_OK(raw_truncate(fs, 1, 1, 0, NULL));
 
     uint8_t c20[4096], c21[4096];
@@ -4069,46 +4030,28 @@ STM_TEST(fs_rollback_reclaims_cleared_dead_list_cold_garbage) {
     STM_ASSERT_OK(stm_fs_write(fs, 1, 21, 0, c21, sizeof c21));
     STM_ASSERT_OK(stm_fs_migrate_to_cold(fs, 1, 21));
     uint64_t newer_id = 0;
-    size_t newer_freed = 0;
     STM_ASSERT_OK(stm_fs_create_snapshot(fs, 1, "N", 1, &newer_id));
     STM_ASSERT_OK(raw_truncate(fs, 1, 20, 0, NULL));
     STM_ASSERT_OK(raw_truncate(fs, 1, 21, 0, NULL));
-    STM_ASSERT_OK(stm_fs_delete_snapshot(fs, newer_id, &newer_freed));
     STM_ASSERT_OK(stm_fs_commit(fs));
 
-    /* Pre-rollback: H1 (refcount 1 via dead_S), H20 + H21 (refcount 1
-     * each via dead_S). Total 3 CAS entries. */
+    /* Each of the three has the reference of its entry and no other. */
     size_t cas_n1 = 0;
     STM_ASSERT_OK(stm_cas_count(cas, &cas_n1));
     STM_ASSERT_EQ(cas_n1, (size_t)3);
 
-    /* Roll back. */
+    /* Two entries go back with N, the first one's file lives again. */
     STM_ASSERT_OK(stm_fs_rollback_snapshot(fs, 1, snap_id, /*force=*/false));
 
-    /* THE 4c-iii DIFFERENTIAL: CAS count drops from 3 to 1.
-     *   - H20 + H21: case-(b) garbage. 4c-iii derefs each once →
-     *     refcount=0 → auto-GC at the rollback commit. CAS count -= 2.
-     *   - H1: case-(a). 4c-iii derefs 0 times (snap_unique(H1)=1
-     *     cancels dead_S(H1)=1). Post-swap R1 is live again →
-     *     refcount(H1) = 1 (live in snap's tree).
-     *
-     * Without 4c-iii: CAS count would stay at 3 — H20 and H21 would
-     * leak as dangling refcount=1 entries that no live path references
-     * but `stm_cas_deref` was never called on. */
     size_t cas_n2 = 0;
     STM_ASSERT_OK(stm_cas_count(cas, &cas_n2));
     STM_ASSERT_EQ(cas_n2, (size_t)1);
 
-    /* The surviving entry is H1 with refcount=1 (R1 live in
-     * post-rollback tree). */
     mtc_capture_t cap = { .got = false };
     STM_ASSERT_OK(stm_cas_iter(cas, mtc_capture_first_cb, &cap));
     STM_ASSERT_TRUE(cap.got);
     STM_ASSERT_EQ(cap.rec.refcount, 1u);
 
-    /* The case-(a) chunk is readable — proves 4c-iii did NOT over-deref
-     * the dead_S(H1) entry. Without the snap_unique adjustment, H1
-     * would have refcount=0 + auto-GC'd and the read would fail. */
     uint8_t out[4096] = {0};
     size_t got = 0;
     STM_ASSERT_OK(stm_fs_read(fs, 1, 1, 0, out, sizeof out, &got));
@@ -4116,10 +4059,7 @@ STM_TEST(fs_rollback_reclaims_cleared_dead_list_cold_garbage) {
     STM_ASSERT_MEM_EQ(c1, out, sizeof c1);
     STM_ASSERT_OK(stm_fs_verify(fs));
 
-    /* Reissue the reclaimed CAS chunk paddrs through fresh cold writes —
-     * if the case-(a) chunk had been wrongly reclaimed, those writes
-     * would overwrite the storage R1 still references. Re-read of R1
-     * is then the canary for any over-deref. */
+    /* New chunks take the place of the two; the live one keeps its own. */
     for (uint64_t k = 0; k < 3; k++) {
         uint8_t fresh[4096];
         memset(fresh, (int)(0x90u + k), sizeof fresh);
@@ -4132,7 +4072,6 @@ STM_TEST(fs_rollback_reclaims_cleared_dead_list_cold_garbage) {
     STM_ASSERT_MEM_EQ(c1, out, sizeof c1);
     STM_ASSERT_OK(stm_fs_verify(fs));
 
-    /* Durable across a remount. */
     STM_ASSERT_OK(stm_fs_unmount(fs));
     fs = NULL;
     STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
@@ -5363,9 +5302,8 @@ STM_TEST(fs_snap_holds_cold_extent_after_overwrite) {
 }
 
 STM_TEST(fs_snap_delete_releases_cold_dead) {
-    /* Continuation: delete the snap. cold-dead-list returned to caller;
-     * caller calls stm_cas_deref per hash. CAS refcount drops to 0 →
-     * auto-GC reclaims at next sync_commit. */
+    /* Continuation: delete the snap. It gives its reference to the chunk back:
+     * the CAS refcount drops to 0 and the next commit reclaims it. */
     make_tmp("p4c_snap_delete_cold");
     stm_fs_format_opts fopts = default_format_opts();
     STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
@@ -5395,24 +5333,12 @@ STM_TEST(fs_snap_delete_releases_cold_dead) {
     /* Drop the cold extent. Snap captures hash. */
     STM_ASSERT_OK(stm_fs_write(fs, 1, 1, 0, plain2, sizeof plain2));
 
-    /* Delete snap. caller derefs each cold hash. */
-    uint64_t *freed_paddrs = NULL; size_t n_paddrs = 0;
-    uint8_t  *freed_hashes = NULL; size_t n_hashes = 0;
-    raw_claim_snapshot_delete(fs, 64);
-    STM_ASSERT_OK(stm_snapshot_delete(snap_idx, snap_id,
-                                          &freed_paddrs, &n_paddrs,
-                                          &freed_hashes, &n_hashes,
-                                          /*out_boot_paddrs=*/NULL,
-                                          /*out_boot_count=*/NULL));
-    STM_ASSERT_EQ(n_hashes, (size_t)1);
-    STM_ASSERT_TRUE(freed_hashes != NULL);
-    /* Caller-side: deref each hash. */
-    for (size_t i = 0; i < n_hashes; i++) {
-        STM_ASSERT_OK(stm_cas_deref(cas, freed_hashes + i * STM_SNAP_HASH_LEN));
-    }
-    /* Caller frees buffers. */
-    free(freed_paddrs);
-    free(freed_hashes);
+    size_t listed = 0;
+    STM_ASSERT_OK(stm_snapshot_cold_dead_list_count(snap_idx, snap_id, &listed));
+    STM_ASSERT_EQ(listed, (size_t)1);
+    size_t freed = 0;
+    STM_ASSERT_OK(stm_fs_delete_snapshot(fs, snap_id, &freed));
+    STM_ASSERT_TRUE(freed >= 1u);
 
     /* Refcount=0 now; auto-GC at next commit reclaims. */
     STM_ASSERT_OK(stm_fs_commit(fs));
@@ -5599,23 +5525,10 @@ STM_TEST(fs_snap_intra_cow_shared_hash_no_leak) {
     STM_ASSERT_OK(stm_cas_count(cas, &cas_after_overwrite));
     STM_ASSERT_EQ(cas_after_overwrite, cas_after_migrate);
 
-    /* Delete snap; caller derefs each hash (with multiplicity).
-     * After all derefs, refcount on each unique hash drops to 0;
-     * auto-GC at next commit reclaims everything. */
-    uint64_t *freed_paddrs = NULL; size_t n_paddrs = 0;
-    uint8_t  *freed_hashes = NULL; size_t n_hashes = 0;
-    raw_claim_snapshot_delete(fs, 64);
-    STM_ASSERT_OK(stm_snapshot_delete(snap_idx, snap_id,
-                                          &freed_paddrs, &n_paddrs,
-                                          &freed_hashes, &n_hashes,
-                                          /*out_boot_paddrs=*/NULL,
-                                          /*out_boot_count=*/NULL));
-    STM_ASSERT_EQ(n_hashes, (size_t)cnt.cold_count);
-    for (size_t i = 0; i < n_hashes; i++) {
-        STM_ASSERT_OK(stm_cas_deref(cas, freed_hashes + i * STM_SNAP_HASH_LEN));
-    }
-    free(freed_paddrs);
-    free(freed_hashes);
+    /* Each of them comes back at the delete, and with the last the chunks go. */
+    size_t freed = 0;
+    STM_ASSERT_OK(stm_fs_delete_snapshot(fs, snap_id, &freed));
+    STM_ASSERT_TRUE(freed >= cnt.cold_count);
 
     STM_ASSERT_OK(stm_fs_commit(fs));
     size_t cas_final = 999;
@@ -5646,20 +5559,20 @@ STM_TEST(fs_snap_overwrite_cold_block_arg_validation) {
     memset(hash_nz, 0xAB, sizeof hash_nz);
     uint8_t hash_zero[STM_SNAP_HASH_LEN] = {0};
 
-    STM_ASSERT_ERR(stm_snapshot_index_overwrite_cold_block(NULL, 1, hash_nz, &sd),
+    STM_ASSERT_ERR(stm_snapshot_index_overwrite_cold_block(NULL, 1, hash_nz, 1, 1, &sd),
                        STM_EINVAL);
-    STM_ASSERT_ERR(stm_snapshot_index_overwrite_cold_block(snap_idx, 1, hash_nz, NULL),
+    STM_ASSERT_ERR(stm_snapshot_index_overwrite_cold_block(snap_idx, 1, hash_nz, 1, 1, NULL),
                        STM_EINVAL);
-    STM_ASSERT_ERR(stm_snapshot_index_overwrite_cold_block(snap_idx, 0, hash_nz, &sd),
+    STM_ASSERT_ERR(stm_snapshot_index_overwrite_cold_block(snap_idx, 0, hash_nz, 1, 1, &sd),
                        STM_EINVAL);
-    STM_ASSERT_ERR(stm_snapshot_index_overwrite_cold_block(snap_idx, 1, NULL, &sd),
+    STM_ASSERT_ERR(stm_snapshot_index_overwrite_cold_block(snap_idx, 1, NULL, 1, 1, &sd),
                        STM_EINVAL);
-    STM_ASSERT_ERR(stm_snapshot_index_overwrite_cold_block(snap_idx, 1, hash_zero, &sd),
+    STM_ASSERT_ERR(stm_snapshot_index_overwrite_cold_block(snap_idx, 1, hash_zero, 1, 1, &sd),
                        STM_EINVAL);
 
     /* No snap → out_should_deref=true and STM_OK. */
     raw_claim_stores(fs, 0, 1, 0);
-    STM_ASSERT_OK(stm_snapshot_index_overwrite_cold_block(snap_idx, 1, hash_nz, &sd));
+    STM_ASSERT_OK(stm_snapshot_index_overwrite_cold_block(snap_idx, 1, hash_nz, 1, 1, &sd));
     STM_ASSERT_TRUE(sd == true);
 
     STM_ASSERT_OK(stm_fs_unmount(fs));
@@ -5688,82 +5601,12 @@ STM_TEST(fs_p7cas4_cold_dead_list_count_refuses_id_zero) {
     unlink(g_key_path);
 }
 
-STM_TEST(fs_p7cas4_cold_dead_list_stops_at_its_cap) {
-    /* The list takes STM_SNAP_COLD_DEAD_LIST_MAX entries and answers the next
-     * STM_ENOSPC. Drives the list directly via the public API to avoid needing
-     * 256 cold-record-drops in the test. */
-    make_tmp("p4_list_cap");
-    stm_fs_format_opts fopts = default_format_opts();
-    STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
-    stm_fs_mount_opts mopts = rw_mount_opts();
-    stm_fs *fs = NULL;
-    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
-    stm_sync *sync = stm_fs_sync_for_test(fs);
-    stm_snapshot_index *snap_idx = stm_sync_snapshot_index(sync);
-
-    /* Create a snap so it can be the most-recent. */
-    uint64_t snap_id = 0;
-    STM_ASSERT_OK(stm_fs_commit(fs));
-    raw_claim_stores(fs, 0, 0, 1);
-    STM_ASSERT_OK(stm_snapshot_create(snap_idx, /*ds=*/1, "p4_resv",
-                                          /*tree_root=*/0xCAFE,
-                                          0, NULL,
-                                          stm_sync_current_gen(sync),
-                                          &snap_id));
-
-    /* Drive the cold-dead-list to capacity - 2 via direct API. */
-    const size_t TARGET = (size_t)STM_SNAP_COLD_DEAD_LIST_MAX - 2u;
-    for (size_t i = 0; i < TARGET; i++) {
-        uint8_t h[STM_SNAP_HASH_LEN] = {0};
-        h[0] = 0xAA;
-        h[1] = (uint8_t)((i >> 8) & 0xFFu);
-        h[2] = (uint8_t)(i & 0xFFu);
-        bool sd = true;
-        raw_claim_stores(fs, 0, 1, 0);
-        STM_ASSERT_OK(stm_snapshot_index_overwrite_cold_block(
-                snap_idx, /*ds=*/1, h, &sd));
-        /* Snap exists → captured into list, no direct-deref. */
-        STM_ASSERT_TRUE(sd == false);
-    }
-
-    size_t cdc = 0;
-    STM_ASSERT_OK(stm_snapshot_cold_dead_list_count(snap_idx, snap_id, &cdc));
-    STM_ASSERT_EQ(cdc, TARGET);
-
-    /* Append 2 more, to the cap. */
-    for (size_t i = 0; i < 2; i++) {
-        uint8_t h[STM_SNAP_HASH_LEN] = {0};
-        h[0] = 0xBB;
-        h[1] = (uint8_t)i;
-        bool sd = true;
-        raw_claim_stores(fs, 0, 1, 0);
-        STM_ASSERT_OK(stm_snapshot_index_overwrite_cold_block(
-                snap_idx, /*ds=*/1, h, &sd));
-        STM_ASSERT_TRUE(sd == false);
-    }
-    STM_ASSERT_OK(stm_snapshot_cold_dead_list_count(snap_idx, snap_id, &cdc));
-    STM_ASSERT_EQ(cdc, (size_t)STM_SNAP_COLD_DEAD_LIST_MAX);
-
-    /* The 257th. */
-    {
-        uint8_t h[STM_SNAP_HASH_LEN] = {0};
-        h[0] = 0xCC;
-        bool sd = true;
-        STM_ASSERT_ERR(stm_snapshot_index_overwrite_cold_block(
-                snap_idx, /*ds=*/1, h, &sd), STM_ENOSPC);
-    }
-
-    STM_ASSERT_OK(stm_fs_unmount(fs));
-    unlink(g_tmp_path);
-    unlink(g_key_path);
-}
-
-STM_TEST(fs_p7cas4_overwrite_past_a_full_cold_list_keeps_the_chunk) {
-    /* An overwrite that drops a cold record past a full list is answered: it may
-     * be a buffered write's drain, whose write() has already answered, and a
-     * refusal there wedges the fs. The record goes, and the snapshot's chunk stays
-     * referenced with no list entry, counted. */
-    make_tmp("p4_overwrite_full");
+STM_TEST(fs_p7cas4_overwrite_with_no_room_for_an_entry_keeps_the_chunk) {
+    /* An overwrite that drops a cold record and gets no entry for it is answered:
+     * it may be a buffered write's drain, whose write() has already answered, and
+     * a refusal there wedges the fs. The record goes, and the snapshot's chunk
+     * stays referenced with no entry, counted. */
+    make_tmp("p4_overwrite_noentry");
     stm_fs_format_opts fopts = default_format_opts();
     STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
     stm_fs_mount_opts mopts = rw_mount_opts();
@@ -5792,19 +5635,6 @@ STM_TEST(fs_p7cas4_overwrite_past_a_full_cold_list_keeps_the_chunk) {
                                           stm_sync_current_gen(sync),
                                           &snap_id));
 
-    /* Drive snap's cold-dead-list to exact cap via direct API. */
-    for (size_t i = 0; i < (size_t)STM_SNAP_COLD_DEAD_LIST_MAX; i++) {
-        uint8_t h[STM_SNAP_HASH_LEN] = {0};
-        h[0] = 0xDD;
-        h[1] = (uint8_t)((i >> 8) & 0xFFu);
-        h[2] = (uint8_t)(i & 0xFFu);
-        bool sd = true;
-        raw_claim_stores(fs, 0, 1, 0);
-        STM_ASSERT_OK(stm_snapshot_index_overwrite_cold_block(
-                snap_idx, 1, h, &sd));
-        STM_ASSERT_TRUE(sd == false);
-    }
-
     /* Capture pre-state. */
     size_t cas_pre = 0;
     STM_ASSERT_OK(stm_cas_count(cas, &cas_pre));
@@ -5816,9 +5646,9 @@ STM_TEST(fs_p7cas4_overwrite_past_a_full_cold_list_keeps_the_chunk) {
     STM_ASSERT_OK(stm_fs_read(fs, 1, 1, 0, out, sizeof out, &got));
     STM_ASSERT_MEM_EQ(plain, out, sizeof out);
 
-    /* Overwrite: drops the cold record, past the list. */
     uint8_t plain2[4096];
     for (size_t i = 0; i < sizeof plain2; i++) plain2[i] = 0x55;
+    stm_snapshot_lists_fail_for_test(snap_idx, STM_ENOMEM, STM_OK);
     STM_ASSERT_OK(stm_fs_write(fs, 1, 1, 0, plain2, sizeof plain2));
     STM_ASSERT_OK(stm_fs_commit(fs));
 
@@ -5826,25 +5656,24 @@ STM_TEST(fs_p7cas4_overwrite_past_a_full_cold_list_keeps_the_chunk) {
     STM_ASSERT_OK(stm_fs_read(fs, 1, 1, 0, out, sizeof out, &got));
     STM_ASSERT_MEM_EQ(plain2, out, sizeof out);
 
-    /* The chunk stays, and the list is where it was. */
     size_t cas_post = 0;
     STM_ASSERT_OK(stm_cas_count(cas, &cas_post));
     STM_ASSERT_EQ(cas_post, cas_pre);
-    size_t cdc = 0;
+    size_t cdc = 99;
     STM_ASSERT_OK(stm_snapshot_cold_dead_list_count(snap_idx, snap_id, &cdc));
-    STM_ASSERT_EQ(cdc, (size_t)STM_SNAP_COLD_DEAD_LIST_MAX);
-    uint64_t retained = 0;
-    stm_snapshot_index_retained(snap_idx, &retained, NULL);
-    STM_ASSERT_EQ(retained, (uint64_t)1);
+    STM_ASSERT_EQ(cdc, (size_t)0);
+    stm_snapshot_lists_stats ls;
+    stm_snapshot_index_lists_stats(snap_idx, &ls);
+    STM_ASSERT_EQ(ls.retained_blocks, (uint64_t)1);
 
     STM_ASSERT_OK(stm_fs_unmount(fs));
     unlink(g_tmp_path);
     unlink(g_key_path);
 }
 
-STM_TEST(fs_p7cas4_truncate_past_a_full_cold_list_keeps_the_chunk) {
-    /* As the overwrite: a cut past the list is answered, and the chunk stays. */
-    make_tmp("p4_trunc_full");
+STM_TEST(fs_p7cas4_truncate_with_no_room_for_an_entry_keeps_the_chunk) {
+    /* As the overwrite: the cut is answered, and the chunk stays. */
+    make_tmp("p4_trunc_noentry");
     stm_fs_format_opts fopts = default_format_opts();
     STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
     stm_fs_mount_opts mopts = rw_mount_opts();
@@ -5870,30 +5699,18 @@ STM_TEST(fs_p7cas4_truncate_past_a_full_cold_list_keeps_the_chunk) {
                                           stm_sync_current_gen(sync),
                                           &snap_id));
 
-    for (size_t i = 0; i < (size_t)STM_SNAP_COLD_DEAD_LIST_MAX; i++) {
-        uint8_t h[STM_SNAP_HASH_LEN] = {0};
-        h[0] = 0xEE;
-        h[1] = (uint8_t)((i >> 8) & 0xFFu);
-        h[2] = (uint8_t)(i & 0xFFu);
-        bool sd = true;
-        raw_claim_stores(fs, 0, 1, 0);
-        STM_ASSERT_OK(stm_snapshot_index_overwrite_cold_block(
-                snap_idx, 1, h, &sd));
-        STM_ASSERT_TRUE(sd == false);
-    }
-
     size_t cas_pre = 0;
     STM_ASSERT_OK(stm_cas_count(cas, &cas_pre));
 
-    /* Truncate to 0: drops the cold extent, past the list. */
+    stm_snapshot_lists_fail_for_test(snap_idx, STM_ENOMEM, STM_OK);
     STM_ASSERT_OK(raw_truncate(fs, 1, 1, /*new_size=*/0, NULL));
 
     size_t cas_post = 0;
     STM_ASSERT_OK(stm_cas_count(cas, &cas_post));
     STM_ASSERT_EQ(cas_post, cas_pre);
-    uint64_t retained = 0;
-    stm_snapshot_index_retained(snap_idx, &retained, NULL);
-    STM_ASSERT_EQ(retained, (uint64_t)1);
+    stm_snapshot_lists_stats ls;
+    stm_snapshot_index_lists_stats(snap_idx, &ls);
+    STM_ASSERT_EQ(ls.retained_blocks, (uint64_t)1);
 
     STM_ASSERT_OK(stm_fs_unmount(fs));
     unlink(g_tmp_path);
@@ -6009,11 +5826,10 @@ STM_TEST(fs_p7cas4_gc_reorder_refbumped_entry_keeps_paddrs_alloc) {
     unlink(g_key_path);
 }
 
-STM_TEST(fs_p7cas4_r55_truncate_crossing_cold_with_near_full_snap) {
+STM_TEST(fs_p7cas4_r55_truncate_crossing_cold_with_one_entry_refused) {
     /* R55 P2-2's shape: a cut crossing cold extent_a [0, 8192) with cold extent_b
-     * past it, and one list slot free. The prefix write's drop of extent_a takes
-     * the slot, and the body's drop of extent_b finds none. Both are answered and
-     * neither chunk goes: extent_b's reference stays held, counted. */
+     * past it, and the first of the two drops gets no entry. Both are answered and
+     * neither chunk goes: the one without an entry stays held, counted. */
     make_tmp("p4_r55_trunc_combined_cap");
     stm_fs_format_opts fopts = default_format_opts();
     STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
@@ -6052,24 +5868,11 @@ STM_TEST(fs_p7cas4_r55_truncate_crossing_cold_with_near_full_snap) {
                                           stm_sync_current_gen(sync),
                                           &snap_id));
 
-    /* Drive snap's cold-dead-list to (cap - 1). */
-    const size_t TARGET = (size_t)STM_SNAP_COLD_DEAD_LIST_MAX - 1u;
-    for (size_t i = 0; i < TARGET; i++) {
-        uint8_t h[STM_SNAP_HASH_LEN] = {0};
-        h[0] = 0xF0;
-        h[1] = (uint8_t)((i >> 8) & 0xFFu);
-        h[2] = (uint8_t)(i & 0xFFu);
-        bool sd = true;
-        raw_claim_stores(fs, 0, 1, 0);
-        STM_ASSERT_OK(stm_snapshot_index_overwrite_cold_block(
-                snap_idx, 1, h, &sd));
-        STM_ASSERT_TRUE(sd == false);
-    }
-
     size_t cas_pre = 0;
     STM_ASSERT_OK(stm_cas_count(cas, &cas_pre));
     STM_ASSERT_EQ(cas_pre, (size_t)2);
 
+    stm_snapshot_lists_fail_for_test(snap_idx, STM_ENOMEM, STM_OK);
     STM_ASSERT_OK(raw_truncate(fs, 1, 1, /*new_size=*/4096, NULL));
 
     /* The kept prefix reads. */
@@ -6078,16 +5881,16 @@ STM_TEST(fs_p7cas4_r55_truncate_crossing_cold_with_near_full_snap) {
     STM_ASSERT_OK(stm_fs_read(fs, 1, 1, 0, out_a, sizeof out_a, &got_a));
     STM_ASSERT_MEM_EQ(plain_a, out_a, sizeof out_a);
 
-    /* Both chunks stay; the list is at its cap, and one reference is past it. */
+    /* Both chunks stay, one of them by its entry. */
     size_t cas_post = 0;
     STM_ASSERT_OK(stm_cas_count(cas, &cas_post));
     STM_ASSERT_EQ(cas_post, cas_pre);
     size_t cdc = 0;
     STM_ASSERT_OK(stm_snapshot_cold_dead_list_count(snap_idx, snap_id, &cdc));
-    STM_ASSERT_EQ(cdc, (size_t)STM_SNAP_COLD_DEAD_LIST_MAX);
-    uint64_t retained = 0;
-    stm_snapshot_index_retained(snap_idx, &retained, NULL);
-    STM_ASSERT_EQ(retained, (uint64_t)1);
+    STM_ASSERT_EQ(cdc, (size_t)1);
+    stm_snapshot_lists_stats ls;
+    stm_snapshot_index_lists_stats(snap_idx, &ls);
+    STM_ASSERT_EQ(ls.retained_blocks, (uint64_t)1);
 
     STM_ASSERT_OK(stm_fs_unmount(fs));
     unlink(g_tmp_path);
@@ -11536,16 +11339,11 @@ STM_TEST(fs_snaps_parent_readdir_lists_every_snapshot_after_a_mount)
         stm_sync_snapshot_index(stm_fs_sync_for_test(fs));
     STM_ASSERT(sidx != NULL);
     for (uint64_t i = 1; i <= 250; i++) {
-        uint64_t id = 0, *f = NULL;
-        uint8_t *c = NULL;
-        size_t nf = 0, nc = 0;
-        raw_claim_snapshot_delete(fs, 0);
-        STM_ASSERT_OK(stm_snapshot_create(sidx, 1, "pad", 0, 0, NULL, 0, &id));
+        uint64_t id = 0;
+        raw_claim_snapshot_delete(fs);
+        STM_ASSERT_OK(stm_snapshot_create(sidx, 1, "pad", 0, 0, NULL, 1, &id));
         STM_ASSERT_EQ(id, i);
-        STM_ASSERT_OK(stm_snapshot_delete(sidx, id, &f, &nf, &c, &nc, NULL,
-                                          NULL));
-        free(f);
-        free(c);
+        STM_ASSERT_OK(stm_snapshot_delete(sidx, id));
     }
     char name[16];
     for (uint64_t i = 251; i <= 260; i++) {
@@ -12664,6 +12462,30 @@ STM_TEST(fs_a_landed_hold_clears_while_a_later_run_stays_buffered) {
             STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
         }
     }
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
+/* A drain that one file fails for a reason of its own writes the others. */
+STM_TEST(fs_a_file_a_drain_cannot_index_holds_up_no_other) {
+    stm_fs *fs = x6_fresh("r14_index");
+    if (!fs) return;
+    enum { N = 5 };
+    uint64_t inos[N];
+    stm_fs_stats was, now;
+    memset(&was, 0, sizeof was);
+    memset(&now, 0, sizeof now);
+    x6_make_files(fs, inos, N);
+    x6_dirty(fs, inos, 0, N, 'm');
+    STM_ASSERT_OK(stm_fs_stats_get(fs, &was));
+    stm_extent_fail_next_put_for_test(
+        stm_sync_extent_index(stm_fs_sync_for_test(fs)), 1u, STM_ECORRUPT);
+    STM_ASSERT_ERR(stm_fs_commit(fs), STM_ECORRUPT);
+    STM_ASSERT_OK(stm_fs_stats_get(fs, &now));
+    STM_ASSERT_EQ(now.data_dirty_reserved_blocks * (uint64_t)N,
+                  was.data_dirty_reserved_blocks);
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
     unlink(g_tmp_path);
     unlink(g_key_path);
 }

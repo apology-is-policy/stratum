@@ -811,6 +811,7 @@ stm_status stm_dirty_buffer_fill_and_overlay(stm_dirty_buffer *buf,
 
 struct stm_dirty_buffer_drain_view {
     const stm_dbuf_inode *e;
+    bool                 *over;     /* the pass ends with this inode */
 };
 
 void stm_dirty_buffer_view_overlay(const stm_dirty_buffer_drain_view *view,
@@ -826,6 +827,10 @@ bool stm_dirty_buffer_view_holds(const stm_dirty_buffer_drain_view *view,
     return view && off < view->e->held_end;
 }
 
+void stm_dirty_buffer_view_end_pass(const stm_dirty_buffer_drain_view *view)
+{
+    if (view) *view->over = true;
+}
 
 /* Drops the first `cut` bytes of a range whose head a drain wrote. The
  * charge stays: the rest lies inside the cover it was taken for. Caller
@@ -878,7 +883,7 @@ static void trim_range_head(stm_dirty_buffer *buf, stm_dbuf_inode *e,
 static stm_status drain_inode_coalesced_locked(stm_dirty_buffer *buf,
                                                   stm_dbuf_inode *e,
                                                   stm_dirty_buffer_drain_cb cb,
-                                                  void *user)
+                                                  void *user, bool *over)
 {
     const uint64_t ds = e->dataset_id, ino = e->ino;
     const uint64_t BLK = (uint64_t)STM_UB_SIZE;
@@ -919,7 +924,7 @@ static stm_status drain_inode_coalesced_locked(stm_dirty_buffer *buf,
             }
         }
 
-        stm_dirty_buffer_drain_view view = { e };
+        stm_dirty_buffer_drain_view view = { e, over };
         uint64_t upto = run_start + run_len;
         e->writes++;
         stm_status crc = cb(user, ds, ino, run_start, run_len, emit_data,
@@ -967,7 +972,8 @@ stm_status stm_dirty_buffer_drain_ino(stm_dirty_buffer *buf,
         pthread_mutex_unlock(&buf->mu);
         return STM_OK;
     }
-    stm_status rc = drain_inode_coalesced_locked(buf, e, cb, user);
+    bool over = false;
+    stm_status rc = drain_inode_coalesced_locked(buf, e, cb, user, &over);
     if (e->head == NULL) {
         /* Fully drained — destroy entry. */
         destroy_inode_locked(buf, e);
@@ -984,14 +990,15 @@ static stm_status drain_inodes(stm_dirty_buffer *buf, bool one,
     if (!buf || !cb) return STM_EINVAL;
     pthread_mutex_lock(&buf->mu);
     stm_status first_err = STM_OK;
+    bool over = false;
     /* Per-inode iteration uses the same pop-on-success semantics as
      * drain_ino — see the comment block there for the rationale. */
     for (uint32_t b = 0; b < STM_DBUF_BUCKETS; b++) {
         stm_dbuf_inode *e = buf->buckets[b];
-        while (e) {
+        while (e && !over) {
             stm_dbuf_inode *next = e->bucket_next;
             if (one && e->dataset_id != dataset_id) { e = next; continue; }
-            stm_status rc = drain_inode_coalesced_locked(buf, e, cb, user);
+            stm_status rc = drain_inode_coalesced_locked(buf, e, cb, user, &over);
             if (e->head == NULL) {
                 destroy_inode_locked(buf, e);
             } else {

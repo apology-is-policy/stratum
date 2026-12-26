@@ -16,12 +16,11 @@
  *   - No extent manager — the caller owns paddrs, no on-disk
  *     index. Phase 6's extent-layer elaborates.
  *
- * Nonce construction matches P4-3b's metadata-node wrapper
- * (paddr || gen || pool_uuid). Safe: bootstrap's deferred-free
- * guarantees (paddr, gen) unique within a pool's lifetime. This is
- * a subset of ARCH §7.4.1's (paddr, txg, seq_in_txg, reserved,
- * pool_uuid-high) — see phase4-status.md "Known deltas from ARCH"
- * for the rationale.
+ * Nonce: paddr || gen || pool_uuid, the serial of the write XORed into the
+ * uuid's second word. A pool counts its data writes from one while it is open
+ * (stm_sync), and each mount moves the gen, so (gen, serial) names one write
+ * whatever the allocator hands out again: the blocks of a write that failed may
+ * be written again before a commit.
  */
 #ifndef STRATUM_V2_EXTENT_H
 #define STRATUM_V2_EXTENT_H
@@ -74,7 +73,7 @@ void stm_ad_extent_pack(const stm_ad_extent *ad,
  * `out` (of `out_cap` bytes). `out_cap` must be at least
  * `pt_len + stm_aead_tag_len(mode)`.
  *
- * Nonce bound to (paddr, gen, cx->pool_uuid). AD bound to the
+ * Nonce bound to (paddr, gen, serial, ad->pool_uuid). AD bound to the
  * caller's `ad` struct.
  *
  * Returns STM_OK on success, STM_ERANGE if out_cap is too small,
@@ -83,7 +82,7 @@ void stm_ad_extent_pack(const stm_ad_extent *ad,
 STM_MUST_USE
 stm_status stm_extent_encrypt(stm_aead_mode mode,
                                const uint8_t *key,
-                               uint64_t paddr, uint64_t gen,
+                               uint64_t paddr, uint64_t gen, uint64_t serial,
                                const stm_ad_extent *ad,
                                const void *plaintext, size_t pt_len,
                                void *out, size_t out_cap,
@@ -95,13 +94,13 @@ stm_status stm_extent_encrypt(stm_aead_mode mode,
  * `ct_and_tag_len - stm_aead_tag_len(mode)`.
  *
  * Returns STM_EBADTAG if the AD or nonce mismatches what the
- * encrypt call used (tampered ciphertext, wrong paddr / gen / AD
- * field).
+ * encrypt call used (tampered ciphertext, wrong paddr / gen / serial /
+ * AD field).
  */
 STM_MUST_USE
 stm_status stm_extent_decrypt(stm_aead_mode mode,
                                const uint8_t *key,
-                               uint64_t paddr, uint64_t gen,
+                               uint64_t paddr, uint64_t gen, uint64_t serial,
                                const stm_ad_extent *ad,
                                const void *ct_and_tag, size_t ct_and_tag_len,
                                void *out_plaintext, size_t out_pt_cap,
@@ -129,7 +128,9 @@ stm_status stm_extent_decrypt(stm_aead_mode mode,
  *     monotonic `used_paddrs` to "paddrs in current extents"; this
  *     pins the safety property the spec actually needs and composes
  *     with allocator-level cross-gen reuse (allocator.tla::
- *     NoReuseInSameGen) for end-to-end (paddr, gen) nonce uniqueness.
+ *     NoReuseInSameGen): a block that a record of this gen named is not
+ *     written again before the gen commits. The nonce rests on the
+ *     serial (data_nonce.tla).
  *
  * Storage backend (P7-2): in-RAM linear array of extent records.
  * O(n) lookup; persistent storage (per-inode Bε-tree under
@@ -155,13 +156,16 @@ stm_status stm_extent_decrypt(stm_aead_mode mode,
  * Composition with snapshots: when Overwrite / Truncate / DeleteFile
  * drop a live extent, the dropped paddr flows to the snapshot dead-
  * list machinery via `stm_snapshot_index_overwrite_block` (per
- * dead_list.tla::OverwriteBlock). The extent module returns dropped
+ * dead_tree.tla::Drop). The extent module returns dropped
  * paddrs to the caller; the caller routes each to the snapshot index.
  *
  * Thread safety: every public API holds an internal pthread mutex
  * for the duration of the call. ERRORCHECK type — contract violations
  * (cb-from-iter reentrancy) abort with EDEADLK.
  * ========================================================================= */
+
+/* A serial has the six bytes that a HOT value had to spare. */
+#define STM_EXTENT_SERIAL_MAX ((UINT64_C(1) << 48) - 1u)
 
 /* Maximum number of replica paddrs per extent (P7-6 / v13). Sized at
  * 4 to comfortably cover mirror-N pools up to N=4 without a record
@@ -215,7 +219,7 @@ typedef enum {
  *
  * Replication semantics (P7-6): each replica holds a bytewise-
  * identical copy of the AEAD ciphertext+tag of the same plaintext,
- * encrypted ONCE with the canonical nonce (paddrs[0], gen). The
+ * encrypted ONCE with the canonical nonce (paddrs[0], gen, serial). The
  * scrub β cb walks the replica array; on AEAD-tag failure at any
  * replica, rewrites from a verified replica per bptr.tla.
  */
@@ -233,6 +237,7 @@ typedef struct {
     uint64_t paddrs[STM_EXTENT_MAX_REPLICAS];     /* HOT: valid 0..n_replicas-1; COLD: zeros */
     uint8_t  content_hash[STM_EXTENT_HASH_LEN];   /* COLD: BLAKE3-256; HOT: zeros */
     uint64_t gen;                                 /* write_gen; nonce uniqueness */
+    uint64_t serial;                              /* HOT: the write's (nonce); COLD: 0 */
     /* P7-10: key_id of the dataset DEK that AEAD-encrypted the extent.
      * Resolved at read time via stm_sync_get_dek(dataset_id, key_id).
      * key_id 0 is the dataset's first DEK; rotation advances by 1.
@@ -378,7 +383,7 @@ stm_status stm_extent_write(stm_extent_index *idx,
  *     in every dropped extent's replica set, flattened (caller owns;
  *     MUST `free()`). Caller MUST route each via
  *     `stm_snapshot_index_overwrite_block` (composes with
- *     dead_list.tla::OverwriteBlock).
+ *     dead_tree.tla::Drop).
  *   - *out_n_dropped is the array length (sum of replica counts of
  *     dropped extents).
  *   - When zero extents were dropped (overwrite into a hole),
@@ -409,6 +414,7 @@ typedef struct {
     uint64_t        len;
     const uint64_t *paddrs;
     size_t          n_paddrs;
+    uint64_t        serial;
 } stm_extent_piece;
 
 /*
@@ -638,7 +644,7 @@ stm_status stm_extent_reflink(stm_extent_index *idx,
                                 uint64_t dst_dataset_id, uint64_t dst_ino,
                                 uint64_t dst_off, uint64_t len,
                                 const uint64_t *paddrs, size_t n_paddrs,
-                                uint64_t gen, uint64_t key_id,
+                                uint64_t gen, uint64_t serial, uint64_t key_id,
                                 uint64_t origin_dataset_id,
                                 uint64_t origin_ino,
                                 uint64_t origin_off,
@@ -762,7 +768,7 @@ stm_status stm_extent_migrate_to_cold(stm_extent_index *idx,
  * The caller has already (a) read+decrypted the cold chunk's
  * plaintext via the source CAS replicas + pool metadata key + stm_ad_cas,
  * (b) reserved fresh `new_paddrs` from the allocator, and (c) AEAD-
- * encrypted the same plaintext under the new (paddr_0, gen) nonce +
+ * encrypted the same plaintext under the new (paddr_0, gen, serial) nonce +
  * stm_ad_extent + the dataset's CURRENT DEK, and (d) replicated the
  * ciphertext bytewise to all `new_paddrs`. This API mutates the
  * extent-tree only.
@@ -816,7 +822,8 @@ stm_status stm_extent_promote_swap_to_hot(stm_extent_index *idx,
                                             const stm_extent_record *expect,
                                             const uint64_t *new_paddrs,
                                             uint8_t n_replicas,
-                                            uint64_t gen, uint64_t key_id,
+                                            uint64_t gen, uint64_t serial,
+                                            uint64_t key_id,
                                             uint64_t origin_dataset_id,
                                             uint64_t origin_ino,
                                             uint64_t origin_off,
@@ -836,6 +843,7 @@ bool stm_extent_same_record(const stm_extent_record *a,
  */
 typedef struct {
     uint64_t len;
+    uint64_t serial;
     uint64_t paddrs[STM_EXTENT_MAX_REPLICAS];
 } stm_extent_hot_piece;
 

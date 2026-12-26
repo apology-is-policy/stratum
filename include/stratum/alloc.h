@@ -338,12 +338,15 @@ stm_status stm_alloc_peek_upto(stm_alloc *a, uint64_t max_nblocks,
                                uint64_t *out_nblocks);
 
 /*
- * Give back a range reserved here that nothing was written to: it is
- * free at once, not PENDING, since no committed state names it and no
- * ciphertext was sealed under its address, and the gap it came from is
- * whole again. STM_ENOENT: no range starts at `paddr`; STM_EINVAL: the
- * range is not at refcount 1. The drain gives back its own with the
- * _for_drain form, which also takes them out of its blocks in flight.
+ * Give back a range reserved here that no record names: it is free at once,
+ * not PENDING, and the gap it came from is whole again. For one that was
+ * written to only where each write has a nonce of its own whatever its
+ * address, as data has (extent.h) and a metadata node or a cold chunk has
+ * not. STM_ENOENT: no range starts at `paddr`; STM_EINVAL: the range is not
+ * at refcount 1. The drain gives back its own with the _for_drain form, which
+ * also takes them out of its blocks in flight, and frees one that has to go
+ * PENDING with stm_alloc_free_for_drain, for the same reason: what the range
+ * was to hold is still buffered, and needs others.
  */
 STM_MUST_USE
 stm_status stm_alloc_unreserve(stm_alloc *a, uint64_t paddr);
@@ -360,6 +363,28 @@ STM_MUST_USE
 stm_status stm_alloc_unreserve_joining(stm_alloc *a, uint64_t paddr);
 STM_MUST_USE
 stm_status stm_alloc_unreserve_joining_for_drain(stm_alloc *a, uint64_t paddr);
+
+/*
+ * A range of the drain's that begins at `from` took no write before `to`: until the
+ * next flush the drain's places are looked for behind that. The first time from `to`
+ * on, then as far behind it as the places refused in a row reach, so that a patch of
+ * the device costs about the logarithm of its length. Each time the search has started
+ * again from the front, half as far as in the lap before; where that is in front of the
+ * row's first range, a new row begins. stm_alloc_drain_landed ends the row.
+ * Where nothing is free behind the mark a reserve starts at the front again; one of
+ * more than 2 blocks answers STM_ENOSPC as long as a shorter run lies behind, for its
+ * caller can have pieces.
+ *
+ * A range cut out of a gap at the mark leaves the free blocks in front of it as a free
+ * run that was none before, and a later write could take that as a piece no claim
+ * counted. False says that no such run is admitted: then a gap across the mark is left
+ * out, unless the caller admits one and says so (stm_alloc_drain_cut). It serves until
+ * a range has made it, and again once that range is given back and joins the front.
+ */
+STM_MUST_USE
+bool stm_alloc_drain_pass(stm_alloc *a, uint64_t from, uint64_t to);
+void stm_alloc_drain_cut(stm_alloc *a);
+void stm_alloc_drain_landed(stm_alloc *a);
 
 void stm_alloc_set_guarded(stm_alloc *a, bool guarded);
 STM_MUST_USE
@@ -415,6 +440,13 @@ uint64_t stm_alloc_avail_netfree_blocks(const stm_alloc *a);
  */
 STM_MUST_USE
 stm_status stm_alloc_free(stm_alloc *a, uint64_t paddr, uint64_t free_gen);
+/* As that, a reservation given up, that no record ever named: it waits as any other range,
+ * and stm_alloc_pending_named_by leaves it out. A mount forgets which those were. */
+STM_MUST_USE
+stm_status stm_alloc_free_unnamed(stm_alloc *a, uint64_t paddr, uint64_t free_gen);
+/* As the latter, a range that stm_alloc_reserve_for_drain took. */
+STM_MUST_USE
+stm_status stm_alloc_free_for_drain(stm_alloc *a, uint64_t paddr, uint64_t free_gen);
 
 /*
  * Bump refcount on an allocated range. Models `allocator.tla`'s `Ref`.
@@ -492,6 +524,8 @@ uint64_t stm_alloc_serial(const stm_alloc *a);
  * freed at generation `gen` or before. */
 uint64_t stm_alloc_pending_unheld_blocks(const stm_alloc *a);
 uint64_t stm_alloc_pending_freed_by(const stm_alloc *a, uint64_t gen);
+/* Of the latter, those that a record had named (stm_alloc_free_unnamed). */
+uint64_t stm_alloc_pending_named_by(const stm_alloc *a, uint64_t gen);
 
 /* The blocks the sweeps of this handle have given back so far. */
 uint64_t stm_alloc_swept_blocks(const stm_alloc *a);

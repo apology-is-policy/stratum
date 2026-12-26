@@ -2565,6 +2565,7 @@ STM_TEST(scrub_repair_seam_fires_outside_the_lock) {
 typedef struct {
     mirror2_extent_fx *fx;
     bool       same_gen;      /* written again before any commit */
+    bool       same_place;    /* and on its old blocks, given back at once */
     int        fired;
     stm_status st;
     stm_extent_record now;    /* the record at the extent's coordinates */
@@ -2578,6 +2579,15 @@ static void t87_again_hook_body(void *arg)
     stm_sync *s = h->fx->s;
     uint8_t w[SRB_LEN];
     srb_fill(w, 1u, 1u);
+    if (h->same_place) {
+        uint64_t *dp = NULL;
+        size_t dn = 0;
+        h->st = stm_extent_delete_file(stm_sync_extent_index(s), 1u, 1u, &dp, &dn);
+        for (size_t i = 0; i < dn && h->st == STM_OK; i++)
+            h->st = stm_alloc_unreserve(stm_sync_alloc(s, stm_paddr_device(dp[i])), dp[i]);
+        free(dp);
+        if (h->st != STM_OK) return;
+    }
     h->st = stm_sync_write_extent(s, 1u, 1u, 0u, w, SRB_LEN);
     if (!h->same_gen) {
         if (h->st == STM_OK) h->st = stm_sync_commit(s);
@@ -2589,7 +2599,7 @@ static void t87_again_hook_body(void *arg)
     if (h->st == STM_OK)
         h->st = stm_extent_lookup_at(stm_sync_extent_index(s), 1u, 1u, 0u,
                                      &h->now);
-    if (h->st == STM_OK && h->same_gen)
+    if (h->st == STM_OK && h->same_gen && !h->same_place)
         /* The copy's replica 1 fails; its block is nobody's yet. */
         corrupt_replica_on_disk(h->fx->paths[1], h->fx->extent_rec.paddrs[1]);
     if (h->st == STM_OK)
@@ -2601,7 +2611,7 @@ static void t87_again_hook(void *arg)
     srb_off_thread(t87_again_hook_body, arg);
 }
 
-static void t87_again_case(const char *tag, bool same_gen)
+static void t87_again_case(const char *tag, bool same_gen, bool same_place)
 {
     mirror2_extent_fx fx;
     mirror2_extent_setup(&fx, tag);
@@ -2613,6 +2623,7 @@ static void t87_again_case(const char *tag, bool same_gen)
     memset(&h, 0, sizeof h);
     h.fx = &fx;
     h.same_gen = same_gen;
+    h.same_place = same_place;
     h.st = STM_EINVAL;
     stm_scrub *sc = NULL;
     STM_ASSERT_OK(stm_scrub_create(fx.s, &sc));
@@ -2643,13 +2654,14 @@ static void t87_again_case(const char *tag, bool same_gen)
                   (unsigned long long)st.blocks_unrepairable);
 
     /* The premise: back on the old blocks under a new generation, or at
-     * new blocks under the old one. */
+     * new blocks under the old one, or both old but for the serial. */
     STM_ASSERT_EQ(h.fired, 1);
     STM_ASSERT_OK(h.st);
     if (same_gen) {
         STM_ASSERT_EQ(h.now.gen, old.gen);
-        STM_ASSERT(h.now.paddrs[0] != old.paddrs[0]);
-        STM_ASSERT(h.now.paddrs[1] != old.paddrs[1]);
+        STM_ASSERT(h.now.serial != old.serial);
+        STM_ASSERT((h.now.paddrs[0] == old.paddrs[0]) == same_place);
+        STM_ASSERT((h.now.paddrs[1] == old.paddrs[1]) == same_place);
     } else {
         STM_ASSERT(h.now.gen != old.gen);
         STM_ASSERT_EQ(h.now.paddrs[0], old.paddrs[0]);
@@ -2684,11 +2696,15 @@ static void t87_again_case(const char *tag, bool same_gen)
 }
 
 STM_TEST(scrub_extent_back_on_its_old_blocks_is_not_called_lost) {
-    t87_again_case("again_back", false);
+    t87_again_case("again_back", false, false);
+}
+
+STM_TEST(scrub_extent_back_in_its_generation_is_not_called_lost) {
+    t87_again_case("again_serial", true, true);
 }
 
 STM_TEST(scrub_extent_written_again_in_its_generation_is_not_repaired) {
-    t87_again_case("again_gen", true);
+    t87_again_case("again_gen", true, false);
 }
 
 /* A replica on a device that is not ONLINE is not rewritten: the

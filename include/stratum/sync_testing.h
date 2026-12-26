@@ -176,6 +176,9 @@ void stm_sync_set_read_prefetch_hook_for_test(stm_sync *s,
  */
 void stm_sync_set_cas_admits_sealed_for_test(stm_sync *s, bool on);
 
+/* `last` stands for the serial of the last data write (extent.h). */
+void stm_sync_set_write_serial_for_test(stm_sync *s, uint64_t last);
+
 /*
  * on=true lets the cold tier make chunks longer than the recordsize, as it
  * did before it capped them, so a test can build the records an older pool

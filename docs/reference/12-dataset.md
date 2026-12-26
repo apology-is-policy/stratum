@@ -417,10 +417,9 @@ nothing of it to commit. Then:
   reports one that did not complete, whatever stopped it;
 - while a tree does not walk whole, no mount completes the pass, so
   the metadata nodes each mount's last commit freed (open rebuilds no
-  pending free), crash orphans, and the node-list frees every snapshot
-  delete or rollback lets go of for a later good mount (snapshot.h
-  `boot_lists_unverified`) stay allocated: metadata leaks for as long as
-  the dataset stays damaged;
+  pending free) and crash orphans stay allocated: metadata leaks for as long
+  as the dataset stays damaged. What a deleted snapshot held goes back all the
+  same, by its entries (`13-snapshot.md`);
 - `stm_dataset_index_set_engine_root` refuses it `STM_ECORRUPT`. The way
   out is a destroy (below): it frees what reads of the damaged tree,
   and once no tree that fails is left the next mount's pass completes
@@ -656,7 +655,7 @@ so that none of its nodes passes for one of another tree.
 | Suite | Count | Coverage |
 |---|---|---|
 | `test_dataset` | 89 | Each kind of change alone in its commit, every record compared with the tree after it, and what changes nothing writes nothing (v38); the records go back with their engines, whichever is aborted first, and a kept flush is not answered for engines that are gone. Lifecycle (create/destroy/rename/move w/ all error paths); concurrent Create stress (8 threads × 100 ops); IdMonotonic / BirthTxgMonotonic / SiblingNameUnique / ForestStructure / RootInvariant; property API (5 props × 3 kinds × inherit-walk); STM_PROP_PROMOTE_DECAY_WINDOW chain inheritance + explicit-zero-as-legal-value (P7-CAS-12); property-mutation gen counter advance on each mutation type + no-advance on idempotent / failed mutation + NULL-defensive read (P7-CAS-14); clone create + arg validation + sibling-collision; promote semantics; clones_count_for_snap; persist roundtrip including pool defaults, ABSENT slots, properties (all 5 slots in v22 layout), clones, and post-mount counters; idempotent commit; tamper detection (csum/key/gen); next_id + current_txg seeding from on-disk + UB. 9.7-impl-1c per-dataset engine substrate (9 tests): EINVAL on NULL / dataset_id=0; storage+crypt-unbound EINVAL; ENOENT on missing dataset; lazy create + cached-handle on second get; insert/lookup roundtrip on the opened engine; engine instances distinct per dataset (D1 invariant); close + re-open; close idempotent on never-opened slot; destroy closes engine → subsequent get ENOENT; index close releases all open engines without leaking. 9.7-impl-4 `set_engine_root` (2 tests): triple round-trips through lookup + NULL-csum⇒zero; arg validation (NULL idx / dataset_id=0 / unknown dataset). 9.7-impl-4b `collect_engine_paddrs_at` (2 tests): arg validation (NULL idx / NULL cb / dataset_id=0 / storage-unbound EINVAL); all-zero "empty dataset" triple → STM_OK with cb never invoked. 9.7-impl-4c `scan_engine_range_at` (2 tests): arg validation (NULL idx / NULL cb / dataset_id=0 / NULL-key-nonzero-length / storage-unbound EINVAL); all-zero "empty dataset" triple → STM_OK with cb never invoked. |
-| `test_sync` | 61 | Mount/unmount roundtrip via sync handle; snap delete refused with clone (cb wires through); destroy-all-clones unblocks delete; clone state survives mount with cb rehydration. |
+| `test_sync` | 65 | Mount/unmount roundtrip via sync handle; snap delete refused with clone (cb wires through); destroy-all-clones unblocks delete; clone state survives mount with cb rehydration. |
 
 ## Status
 

@@ -230,6 +230,13 @@ STM_MUST_USE
 stm_status stm_cas_ref(stm_cas_index *idx,
                         const uint8_t content_hash[STM_CAS_HASH_LEN]);
 
+/* The references of `n` records at once; more than there are is STM_EINVAL, and
+ * changes nothing. */
+STM_MUST_USE
+stm_status stm_cas_deref_many(stm_cas_index *idx,
+                              const uint8_t content_hash[STM_CAS_HASH_LEN],
+                              uint64_t n);
+
 /*
  * Decrement the refcount of an existing CAS entry. The entry remains in
  * the index even if refcount hits 0; explicit GC via `stm_cas_gc` is
@@ -317,6 +324,10 @@ stm_status stm_cas_iter(const stm_cas_index *idx,
  */
 STM_MUST_USE
 stm_status stm_cas_count(const stm_cas_index *idx, size_t *out_count);
+
+/* How many of them have no reference left. Their blocks are neither free nor
+ * pending: the next commit's sweep takes the entries out and frees them. */
+uint64_t stm_cas_unreferenced(const stm_cas_index *idx);
 
 /* ========================================================================= */
 /* Persistence (P7-CAS, v18).                                                  */

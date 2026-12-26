@@ -1115,6 +1115,59 @@ index, sync's read and scrub paths), use the trylocked form and go
 again after `stm_btree_engine_backoff` while it answers `STM_EBUSY`.
 No caller bounds its tries: each waits on the sealer's progress.
 
+### A tree with a node that does not read
+
+A commit reads nodes no op asked for: the neighbour of a child that has become low, to see
+whether the two make one, and the only child of a root. A merge saves room and no more, so
+where that node cannot be read, for whatever reason, the child stays as it is and the commit
+goes on: otherwise one damaged leaf would wedge the pool at every delete beside it.
+
+An engine whose tree may lose a part and serve with the rest is told so before its first use
+(`stm_btree_engine_go_past_unreadable`; the serial path only; the snapshots' dead lists are
+the one such tree). Six things change for it.
+
+- **A reading** (`node_read`, whoever asks) that ends in damage, `STM_ECORRUPT`, `STM_EBADTAG` or
+  `STM_EIO`, is made once more; damaged twice, the node is noted (`left_out`). From then on it
+  is left out: whatever comes to it gets `STM_ECORRUPT` and the medium is not asked, also if
+  it would read again. A price, a claim and a measure that were taken without the node so
+  hold until a cut has looked at it. A child that reads and is not what its parent says is
+  left out the same way. Any other error is the asking op's, and nothing is noted.
+  `stm_btree_engine_left_out` says how many notes there are, made before the last commit and
+  since.
+- **After each of the two readings the store is asked** whether it says anything of the node
+  (`ask_again` of the vtable; a store without one is taken at its word). The one over a device
+  drops what the system has cached of it, so that the second reading comes from the medium
+  (Linux; macOS has no such call), and for `STM_EIO` reads a label: a device that reads none is
+  away, and its error is the op's. A label that reads proves less: a cache below the device may
+  have answered. So a note is not yet a verdict.
+- **The debt** leaves out a noted internal node with everything under it, where another engine
+  answers the error. What is not counted must not be written, or the bound is none: so what
+  stands in memory of a tree without changes is counted from there and not read. An op comes to
+  it whatever the medium says by now, and the node is sound. A root left out counts as the one
+  leaf a cut puts in its place.
+- **The walk over the nodes** (`stm_btree_engine_walk_paddrs`) goes on past damage and answers
+  `STM_ECORRUPT` at its end, so one walk notes all there is.
+- **A cut** takes damaged nodes out of the tree, each with everything under it: the parent
+  loses the child and the key beside it, so the range goes to a neighbour; a node left
+  without a child goes too, and a tree left without a node becomes an empty leaf. It costs a
+  commit what one delete does, and the debt is counted anew after that commit. The nodes are
+  not freed: nothing under a damaged one is known, so the owner's sweep of what no tree names
+  has them all. `stm_btree_engine_cut_unreadable` takes those on the way to a key range;
+  `stm_btree_engine_cut_left_out` takes the noted ones wherever they lie, and reads internal
+  nodes and no leaf but those. A noted node that is in memory with changes is not cut: the
+  commit writes it elsewhere.
+- **Before a node goes it is read once more** (`cut_looks`), and one that reads stays. The note
+  goes, the node stays in memory, so that whoever asked for the cut gets there without another
+  reading, and the debt is counted anew after the commit, an idle one too: nobody had counted
+  what is under it. For the same reason `stm_btree_engine_cut_left_out` goes no further down
+  there: a cut writes the way to the node it takes. It looks only at what was noted before the
+  last commit (`left_ripe`), and passes over a node noted since with all that is under it. The
+  notes of before stay in both cases. Between the readings that condemned a node and the one that cuts it
+  so lies a commit. A finalize with nothing to write asks no device for anything, so the owner
+  sees to it that the commit after a find writes (`out_since`), and an owner of several devices
+  says of one that the device of this tree did not take it
+  (`stm_btree_engine_commit_unproven`): only a device that is there takes one.
+
 ### The blocking forms
 
 `stm_btree_engine_{lookup,insert,delete,scan_range}_or_lock(eng, ebr,

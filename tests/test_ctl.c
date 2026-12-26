@@ -20,6 +20,7 @@
 #include <stratum/pool.h>
 #include <stratum/scrub.h>          /* P9-CTL-1d-scrub-read */
 #include <stratum/snapshot.h>       /* P9-CTL-1d-actions-snapshot-create */
+#include <stratum/snapshot_testing.h>
 #include <stratum/send_recv.h>     /* STM_SEND_VERSION */
 #include <stratum/super.h>          /* STM_UB_VERSION + STM_DEV_*_ */
 #include <stratum/sync.h>           /* stm_sync_pool */
@@ -1667,7 +1668,7 @@ STM_TEST(ctl_snapshots_listing_is_whole_past_a_thousand_and_a_delete)
         uint64_t id = 0;
         snprintf(name, sizeof name, "s%u", (unsigned)i);
         STM_ASSERT_OK(stm_snapshot_create(sidx, i % 2u ? 1u : two, name, 0, 0,
-                                          NULL, 0, &id));
+                                          NULL, 1, &id));
         STM_ASSERT_EQ(id, i);
     }
 
@@ -1680,13 +1681,7 @@ STM_TEST(ctl_snapshots_listing_is_whole_past_a_thousand_and_a_delete)
     ctl_dir_open(&d, fs, 3, path);
     STM_ASSERT(ctl_dir_page(&d, &cookie, seen, sizeof seen, &other));
     STM_ASSERT_EQ(seen[5], 1u);
-    uint64_t *freed = NULL;
-    uint8_t *chunks = NULL;
-    size_t nf = 0, nc = 0;
-    STM_ASSERT_OK(stm_snapshot_delete(sidx, 5, &freed, &nf, &chunks, &nc, NULL,
-                                      NULL));
-    free(freed);
-    free(chunks);
+    STM_ASSERT_OK(stm_snapshot_delete(sidx, 5));
     while (ctl_dir_page(&d, &cookie, seen, sizeof seen, &other)) { }
     size_t wrong = 0;
     for (uint64_t id = 1; id <= N; id++)
@@ -5620,6 +5615,46 @@ STM_TEST(ctl_e1_metrics_prometheus_body_has_fs_gauges_when_attached)
              "stratum_pool_wedged{pool=\"%s\"} 0\n", f.uuid_hex);
     STM_ASSERT(strstr(body, want) != NULL);
 
+    destroy_metrics_fixture(f);
+}
+
+/* What deleted snapshots owe, and what their lists lost or could not give back: five
+ * numbers, each its own line in /state and in the metrics. */
+STM_TEST(ctl_what_deleted_snapshots_owe_is_told)
+{
+    metrics_fixture f = make_metrics_fixture("ctl_owed", 1000);
+    stm_snapshot_index *idx = stm_sync_snapshot_index(stm_fs_sync_for_test(f.fs));
+    uint64_t snap = 0;
+    static uint8_t b[4096];
+    memset(b, 0x71, sizeof b);
+    STM_ASSERT_OK(stm_fs_write(f.fs, 1, 700u, 0, b, sizeof b));
+    STM_ASSERT_OK(stm_fs_create_snapshot(f.fs, 1, "s", 1, &snap));
+    STM_ASSERT_OK(stm_fs_write(f.fs, 1, 700u, 0, b, sizeof b));
+    stm_fs_set_lists_step_for_test(f.fs, STM_FS_LISTS_NO_STEP);
+    STM_ASSERT_OK(stm_fs_delete_snapshot(f.fs, snap, NULL));
+    stm_fs_set_lists_step_for_test(f.fs, 0);
+    for (unsigned i = 0; i < 2u; i++) stm_snapshot_index_note_retained(idx, false);
+    for (unsigned i = 0; i < 3u; i++) stm_snapshot_index_note_retained(idx, true);
+    stm_snapshot_lists_stay_unread_for_test(idx, STM_EAGAIN);
+    for (unsigned i = 0; i < 4u; i++) STM_ASSERT_OK(stm_fs_commit(f.fs));
+    static const struct { const char *state, *metric; unsigned n; } line[] = {
+        { "snapshots-deleting", "stratum_pool_snapshots_deleting", 1u },
+        { "retained-blocks",    "stratum_pool_retained_blocks_total", 2u },
+        { "retained-nodes",     "stratum_pool_retained_nodes_total", 3u },
+        { "lists-unread",       "stratum_pool_lists_unread_total", 0u },
+        { "lists-steps-failed", "stratum_pool_lists_steps_failed_total", 4u },
+    };
+    char state[2048], body[16 * 1024], want[256];
+    STM_ASSERT(read_root_file(f.s, 10, 12, "state", state, sizeof state) > 0);
+    STM_ASSERT(read_prometheus_body(&f, 2, 11, body, sizeof body) > 0);
+    for (size_t i = 0; i < sizeof line / sizeof line[0]; i++) {
+        (void)snprintf(want, sizeof want, "\n%s: %u\n", line[i].state, line[i].n);
+        STM_ASSERT(strstr(state, want) != NULL);
+        (void)snprintf(want, sizeof want, "\n%s{pool=\"%s\"} %u\n", line[i].metric,
+                       f.uuid_hex, line[i].n);
+        STM_ASSERT(strstr(body, want) != NULL);
+    }
+    stm_snapshot_lists_stay_unread_for_test(idx, STM_OK);
     destroy_metrics_fixture(f);
 }
 

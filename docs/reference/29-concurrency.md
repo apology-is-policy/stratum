@@ -143,7 +143,9 @@ fs->global                  (stm_rwlock; EX compound, SH per-inode +
                              spans: a writer's {insert or extent; iset},
                              a namespace op's mutations and a data op's
                              extent change + inode update; EX: the ENOSPC
-                             reclaim's drain->commit; section 29.6)
+                             reclaim's drain->commit; section 29.6. An op
+                             refused for room also takes it SH and lets go at
+                             once, to wait for a commit that runs)
    -> subsystem idx->lock   (inode idx->lock -> dataset idx->lock; R175 SA-3)
    -> engine serial_mu      (serial APIs + serial scans + the mini's trylock)
    -> engine commit_mu      (chain fold/commit; load_root_locked single-flight)
@@ -239,7 +241,7 @@ stops answering, holds up the commit and not the report of it. The sync
 copies its info under `info_lock` where it changes (create, open, a
 commit's publish), the allocator its counters under `pub_lock` at every
 release of `alloc->lock`; the attach table's slots, the dataset count and
-the snapshot lists' flag are atomics. A commit's changes show as each
+the snapshot lists' four counts are atomics. A commit's changes show as each
 module releases them: the space figures move when the allocator's own part
 returns, its sweep done, and the sync's gen and roots at the publish, once
 the uberblocks are written. A scrub's status is copied out the same way, since a step holds
@@ -668,8 +670,8 @@ stages:
   re-encrypt) composes the same three helpers under its caller's single
   lock span, sequence-equivalent to the old monolith. The captured
   `write_gen` feeds the encrypt nonce, the record stamp, and the dcache
-  key — nonce-unique across a phase-straddling gen advance because the
-  allocator's PENDING discipline forbids same-gen paddr reuse. THE new
+  key; nonce-unique across a phase-straddling gen advance, for every
+  sealed piece has a serial of its own (`01-crypto.md`). THE new
   obligation the split opens: `stm_sync_keyschema_sweep` can prune the
   resolved CURRENT key mid-window (the zero-refs gate cannot see an
   un-indexed in-flight write) — closed by the epilogue's keyschema

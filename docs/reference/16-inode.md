@@ -54,7 +54,7 @@ The inode module is the foundational Phase 8 layer:
   rollback floors that make that so are RAM only (below), so a
   rollback followed by a remount can issue a discarded `(ino, gen)`
   again. No key or nonce derives from `si_gen` today (the data AEAD
-  nonce is `(paddr, commit gen, pool_uuid)`); a key chain over
+  nonce is `(paddr, commit gen, pool_uuid, serial)`); a key chain over
   `(ino, gen)` would need the floors made durable first.
 - **NFS file handles** (P8-POSIX-7c): `name_to_handle_at` /
   `open_by_handle_at` encode `(ds, ino, gen)` and re-resolve through
@@ -321,7 +321,10 @@ list, until `stm_inode_left_settle` says what became of it:
 
 A full sweep with nothing else left is offered what others have in hand: its
 own free waits for theirs at the inode's pin, so its op does not answer
-while a sweep's free that may make the room still runs. A last close that
+while a sweep's free that may make the room still runs. The inode goes first
+and its blocks after it, under the same pin, so a free that finds it gone
+waits for that pin too (`stm_inode_pin_wait`): `GONE` says that the room is
+there. A last close that
 runs is in no hand. It has not answered, so an op of another connection may
 come before it; one of the same connection waits for it in the daemon's pool
 (reference/29, CF2-I9).

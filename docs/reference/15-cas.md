@@ -62,6 +62,8 @@ stm_status stm_cas_lookup(const stm_cas_index *idx,
 stm_status stm_cas_iter  (const stm_cas_index *idx,
                             stm_cas_iter_cb cb, void *ctx);
 stm_status stm_cas_count (const stm_cas_index *idx, size_t *out_count);
+uint64_t   stm_cas_unreferenced(const stm_cas_index *idx);  /* of them, those the
+                                                  sweep would take: refcount 0 */
 
 /* Persistence. */
 stm_status stm_cas_index_set_storage(stm_cas_index *idx,
@@ -803,7 +805,7 @@ Per COLD extent at `(ds, ino, off)`:
 2. Reserve fresh HOT paddrs from the allocator (one per
    replica per the pool's redundancy profile).
 3. Resolve the dataset's CURRENT DEK + key_id; AEAD-encrypt
-   the SAME plaintext under the new `(paddrs[0], write_gen)`
+   the SAME plaintext under the new `(paddrs[0], write_gen, serial)`
    nonce + stm_ad_extent, write_gen being the gen the
    reservation was made in.
 4. `bdev_write` the ciphertext+tag to every fresh replica.
@@ -1186,7 +1188,7 @@ The Phase 2 crossing-extent flow:
 3. `stm_sync_write_extent_locked(rec.off, plain, prefix_len)` —
    reserves fresh paddrs from the allocator, encrypts the prefix
    under stm_ad_extent + dataset DEK at fresh
-   `(paddrs[0], current_gen)` AEAD nonce.
+   `(paddrs[0], current_gen, serial)` AEAD nonce.
 
 Inside `stm_sync_write_extent_locked`:
 - `cold_overlap_cb` pre-scan (P7-CAS-2) captures the cold
@@ -1211,49 +1213,19 @@ of `extent_overwrite`'s drop — semantically equivalent to
 
 
 
-**Snapshot interaction (P7-CAS-4c)**: closes the P7-CAS-2 MVP gap.
-Each PRESENT snapshot now carries a per-snap cold-dead-list (mirror
-of the existing paddr dead-list) — a flat byte buffer of N×32-byte
-content_hash values for cold extents that were dropped from the
-LIVE dataset DURING this snap's lifetime. The CAS refcount on each
-captured hash stays bumped while the snap holds it; refcount only
-drops at snap-delete (when the cold-dead-list is handed back to the
-caller for stm_cas_deref routing), at which point auto-GC at the
-next sync_commit reclaims the chunk if refcount hits zero.
+**Snapshot interaction.** A cold record the live tree drops while a snapshot names it
+keeps its reference: `stm_snapshot_index_overwrite_cold_block(idx, ds, hash, taken, died,
+*out_should_deref)` makes an entry for it (`13-snapshot.md`, Dead lists), and the reference
+goes when no snapshot is left that could read the record, in a step after its delete.
+Records that share a hash and both gens share an entry, which counts them. With no
+snapshot in between, `out_should_deref` is true and the caller derefs at once
+(`stm_sync_write_extent_locked`'s and `stm_sync_truncate`'s drops, and a promote's). The
+undo paths of reflink and migrate call `stm_cas_deref` themselves: the failing operation
+has just inserted those records, and no snapshot has them.
 
-Routing: `stm_sync_write_extent_locked`'s rehydrate-on-write
-bookend + `stm_sync_truncate`'s past-/crossing-extent bookends
-call `stm_snapshot_index_overwrite_cold_block(idx, ds, hash,
-*out_should_deref)` for each dropped hash. If a most-recent
-PRESENT snap exists for `ds`, the hash appends to that snap's
-cold-dead-list and `out_should_deref=false`; otherwise
-`out_should_deref=true` and the caller calls `stm_cas_deref`
-directly. Reflink + migrate rollback paths keep direct
-`stm_cas_deref` calls — those records were JUST inserted by the
-failing operation and have not been captured by any snap yet, so
-snap-routing doesn't apply.
+An auto-GC sweep at the commit takes out the chunks whose last reference went.
 
-`stm_snapshot_delete` returns BOTH dead-lists: paddrs (existing)
-and the new cold-hash buffer. The caller iterates the cold buffer
-in 32-byte strides calling `stm_cas_deref` per entry to release
-the CAS refcount.
-
-Format break STM_UB_VERSION 18 → 19: snap value layout grows past
-the dead_paddrs[] tail with `cold_dead_count` (le32) +
-`cold_dead_hashes[N][32]`. New cap `STM_SNAP_COLD_DEAD_LIST_MAX
-= 256`. See `13-snapshot.md` for the full on-disk encoding.
-
-Spec coverage: `dead_list.tla` extended with parallel cold-tier
-model (`live_cold_extents`, `extent_hash`, `snap_cold_dead`,
-`cold_dereffed`, `used_cold_extents`); new actions `WriteCold` +
-`OverwriteCold`; SnapDelete drains snap_cold_dead → cold_dereffed.
-New invariants: `ColdExtentsTrackedSomewhere`,
-`LiveColdDisjointFromDead`, `LiveColdDisjointFromDereffed`,
-`DereffedColdDisjointFromDead`, `ColdSingleOwnership`. Two new
-buggy variants (`BuggyOverwriteColdForgetsDead`,
-`BuggyDeleteColdForgetsDeref`) both fire
-`ColdExtentsTrackedSomewhere`. dead_list.cfg green at 4.11M
-distinct states / depth 21 / 27s.
+Spec coverage: `dead_tree.tla` for who names what, `cold_rollback.tla` for the counts.
 
 ## FastCDC sub-chunking (P7-CAS-4b)
 
@@ -1540,7 +1512,6 @@ precondition broadens the state space modestly).
 | Snapshot-CAS hash refcount integration | ✅ P7-CAS-4c | — |
 | Auto-GC reorder (cas_gc-then-alloc_free) | ✅ P7-CAS-4 (R51 P3-2) | — |
 | Auto-GC FAULTED/REMOVED-device alloc_free skip | ✅ P7-CAS-4 (R51 P3-4) | — |
-| Cold-dead-list capacity pre-check | ✅ P7-CAS-4 (R54 P3-2) | — |
 | Out-of-band CAS GC entry point (`stm_sync_cas_gc_sweep`) | ✅ P7-CAS-5 | — |
 | Scrub-orchestrator wrapper (`stm_sync_scrub_step_with_cas_gc`) | ✅ P7-CAS-6 | — |
 | Migration policy heuristic (NOVEL #6 v1) | — | post-P7-CAS-6 |
