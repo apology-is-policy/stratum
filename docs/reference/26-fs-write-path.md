@@ -300,11 +300,20 @@ up or a chunk of this generation that no record refers to: the commit would writ
 full device for nothing (`fs_what_a_full_host_refuses_brings_on_no_commit`,
 `fs_what_a_migrate_stored_on_a_full_host_brings_on_no_commit`).
 
-Two limits. A commit writes metadata, and where that needs a hole on the full device it
-fails, which wedges the fs until the next mount: that holds for the commits named here as
-for any other. And places given up wait for a commit, so with none between, enough refused
-tries use up the pool with them (in a pool of 64 MiB about 50 of 1 MiB). Then it is the
-pool that refuses, and the op commits for them.
+The limits of this. A commit writes metadata, and where that needs a hole on the full
+device it fails, which wedges the fs until the next mount: that holds for the commits
+named here as for any other. And refused tries bring one on after all where enough of
+them follow each other with no commit between, by either of two ways:
+
+- The chunk that a refused migrate had room for in the pool waits for a commit, as does a
+  piece of a write that a peer had fenced in. When they fill the pool it is the pool that
+  refuses, and the op commits for them: the 54th migrate of 1 MiB in a pool of 64 MiB with
+  8 MiB of metadata.
+- What an op may write of metadata is admitted before it tries, and stays admitted until
+  the next commit, also when the try was refused. When the metadata area has no room for
+  one more, the op commits (`fs_press_commit`). With nothing else to write that commit
+  writes nothing; with one file created before, it was the 956th write of 1 MiB there, and
+  the 2,253rd with 16 MiB of metadata.
 
 All of this takes a write that has answered to be over. A store that answers with an
 error and puts the bytes down later (a network's, below the device) could put them on

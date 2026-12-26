@@ -226,7 +226,7 @@ deferred data (CF-4 C audit, the withdrawn concern).
 
 fsync-ENOSPC durability nuance (CF-4 C audit F2): the flush-internal reclaim
 pops+commits successfully-drained runs before it retries, so a `stm_fs_commit`
-that still returns `STM_ENOSPC` (a genuinely-full pool) leaves the
+that still returns `STM_ENOSPC` (a full pool, or a full device) leaves the
 drained-so-far runs **durable** — a torn-partial file (si_size set at
 write-time, only part of the extents durable → sparse holes past the drained
 prefix) is exposed on a crash after such a failed fsync. This is POSIX-legal

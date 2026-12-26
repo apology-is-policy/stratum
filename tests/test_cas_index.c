@@ -707,7 +707,7 @@ STM_TEST(cas_unreferenced_counts_what_the_sweep_would_take) {
     for (unsigned i = 0; i < 3u; i++) {
         const uint64_t p = 50u + i;
         mkhash(h[i], (uint8_t)(0x21u + 0x10u * i));
-        STM_ASSERT_OK(stm_cas_insert(e.x, h[i], &p, 1, 4096, 5u + i));
+        STM_ASSERT_OK(stm_cas_insert(e.x, h[i], &p, 1, 4096, i == 0u ? 6u : i == 1u ? 5u : 7u));
     }
     STM_ASSERT_EQ(stm_cas_unreferenced(NULL), 0u);
     STM_ASSERT_EQ(stm_cas_unreferenced_before(NULL, UINT64_MAX), 0u);

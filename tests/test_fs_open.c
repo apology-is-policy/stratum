@@ -2515,8 +2515,8 @@ static void fo_peer_behind(void *ctx, bool is_write, uint64_t offset, size_t len
 
 /* On a host that is full, a write past the buffer, a truncate and a migrate are refused, and
  * that is all: what they leave waiting brings on no commit, which would write to the device
- * that has no room, fail, and wedge the fs. So each time, as long as what waits leaves the
- * pool room: past that the pool refuses, and an op commits for it. */
+ * that has no room, fail, and wedge the fs. So each time, as long as what waits and what
+ * was admitted leave the pool room (docs/reference/26 has the numbers). */
 STM_TEST(fs_what_a_full_host_refuses_brings_on_no_commit) {
     enum { MIB = 1024 * 1024, KEEP = MIB / 2 + 100 };
     fo x = fo_up_sized("fo_full_host", 8u * (uint64_t)MIB, 64u * (uint64_t)MIB);

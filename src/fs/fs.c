@@ -9459,9 +9459,10 @@ static bool fs_reclaim_due(stm_fs *fs, uint64_t by, bool full)
 {
     const uint64_t waits = full ? stm_sync_pending_named_by(fs->sync, by)
                                 : stm_sync_pending_freed_by(fs->sync, by);
-    const uint64_t before = full ? stm_sync_current_gen(fs->sync) : UINT64_MAX;
-    return waits != 0u || fs_lists_owe(fs) ||
-           stm_cas_unreferenced_before(stm_sync_cas_index(fs->sync), before) != 0u;
+    if (waits != 0u || fs_lists_owe(fs)) return true;
+    const stm_cas_index *cold = stm_sync_cas_index(fs->sync);
+    return (full ? stm_cas_unreferenced_before(cold, stm_sync_current_gen(fs->sync))
+                 : stm_cas_unreferenced(cold)) != 0u;
 }
 
 /* CF-4 C: the reclaim-on-ENOSPC backstop (cf-4c-design.md §4.2). A data-
