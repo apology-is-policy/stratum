@@ -36,8 +36,9 @@
  *        aligned ops via the page allocator; this is a safe floor.)
  *   B-2  At most one virtqueue request in flight per bdev. The
  *        per-bdev mutex enforces.
- *   B-3  All kobj handles (mmio, irq, dma) acquired in open are
- *        released in close. Partial-init failures unwind cleanly.
+ *   B-3  All kobj handles (mmio, irq, dma) and their mappings that open
+ *        acquired are released in close, and by an open that fails, after
+ *        a reset of the device: it writes into the DMA pages until then.
  *   B-4  avail.idx counts requests modulo 2^16, as the device's own
  *        index does; every index comparison is wrap-safe. A device
  *        re-init resets both ends to 0, and zeroes the ring before the
@@ -45,9 +46,10 @@
  *   B-5  DSB SY at submission time guarantees all descriptor + ring
  *        writes are visible to the device before the virtqueue
  *        notification kicks the doorbell.
- *   B-6  The MMIO bank claim + map happens once at open; we do not
- *        re-claim across re-opens (single-bdev process model for the
- *        boot stratumd).
+ *   B-6  A bdev holds one page of the MMIO bank, the one its disk's slot
+ *        is in, from open to close. A claim is exclusive, so two processes
+ *        can each serve a disk if the disks are in slots of different
+ *        pages (8 slots a page).
  *
  * The driver is intentionally minimal: no discard support; no resize.
  * VIRTIO_BLK_F_FLUSH is negotiated when the device offers it, and
@@ -90,12 +92,13 @@
 #define VIRTIO_MMIO_BASE_PA          0x0a000000ull
 #define VIRTIO_MMIO_SLOT_STRIDE      0x200ull
 #define VIRTIO_MMIO_NUM_SLOTS        32u
-#define VIRTIO_MMIO_NUM_PAGES        ((uint64_t)VIRTIO_MMIO_NUM_SLOTS * VIRTIO_MMIO_SLOT_STRIDE / THYLA_PAGE_SIZE)
+#define VIRTIO_MMIO_SLOTS_PER_PAGE   ((uint32_t)(THYLA_PAGE_SIZE / VIRTIO_MMIO_SLOT_STRIDE))
 #define VIRTIO_MMIO_GIC_SPI_BASE     16u
 #define VIRTIO_MMIO_GIC_INTID_BASE   (32u + VIRTIO_MMIO_GIC_SPI_BASE)
 
 /* User-VA layout. Chosen disjoint from stratumd's other mappings:
- *   0x00500000.. 4 pages   MMIO bank          (R+W, no exec)
+ *   0x00500000.. 4 pages   MMIO bank, of which the claimed page is mapped
+ *                                             (R+W, no exec)
  *   0x00600000.. 1 page    ring DMA           (R+W)
  *   0x00700000.. 256 pages data DMA (1 MiB)   (R+W)
  *
@@ -163,6 +166,10 @@
  * cache and honors VIRTIO_BLK_T_FLUSH. Negotiating it lets op_fsync issue a
  * real durability barrier instead of relying on the launch cache mode. */
 #define VIRTIO_BLK_F_FLUSH_BIT       (1u << 9)
+
+/* VIRTIO_BLK_F_RO (feature bit 5, bank 0): every write fails. It is read,
+ * not negotiated. */
+#define VIRTIO_BLK_F_RO_BIT          (1u << 5)
 
 /* Request kind for the single-virtqueue submit path. READ/WRITE carry a
  * data descriptor; FLUSH is a header->status chain with no data. */
@@ -265,6 +272,7 @@ typedef struct {
     bool             lock_inited;
 
     /* kobj handles. -1 sentinel = not yet allocated. */
+    int64_t          mmio_handle;
     int64_t          irq_handle;
     int64_t          ring_handle;
     int64_t          data_handle;
@@ -273,9 +281,13 @@ typedef struct {
     uint64_t         ring_pa;
     uint64_t         data_pa;
 
-    /* MMIO bank state. mmio_pages_mapped tracks how many pages we
-     * successfully mapped; close() unmaps only that prefix. */
-    bool             mmio_bank_claimed;
+    /* Where each is mapped. 0 = not mapped. */
+    uint64_t         mmio_va;
+    uint64_t         ring_va;
+    uint64_t         data_va;
+
+    /* The device has been told of the DMA pages. */
+    bool             dma_known;
 
     /* Selected virtio-blk slot. */
     uint64_t         slot_va;
@@ -350,6 +362,19 @@ static inline int64_t t_dma_map(int64_t handle, uint64_t vaddr, uint32_t prot)
     return syscall(__NR_dma_map, (long)handle, vaddr, (long)prot);
 }
 
+/* A page of the MMIO bank or a DMA buffer, by the address and the length it
+ * was mapped with. */
+static inline int64_t t_unmap(uint64_t vaddr, uint64_t size)
+{
+    return syscall(__NR_munmap, vaddr, size);
+}
+
+/* A handle is no file descriptor of the C library's, so this is not close(). */
+static inline int64_t t_close(int64_t handle)
+{
+    return syscall(__NR_close, (long)handle);
+}
+
 /* ------------------------------------------------------------------------- */
 /* MMIO + DMA accessors.                                                      */
 /*                                                                            */
@@ -401,45 +426,102 @@ static inline void virtio_rmb(void)
 #endif
 
 /* ------------------------------------------------------------------------- */
-/* MMIO bank + slot location.                                                 */
+/* The disk's slot, and the page of the MMIO bank that it is in.              */
 /* ------------------------------------------------------------------------- */
 
-static bool claim_virtio_mmio_bank(thyla_bdev *d)
+/* Unmap and close what `va` and `handle` name, if there is anything. */
+static void give_back(uint64_t *va, uint64_t size, int64_t *handle)
 {
-    for (uint64_t i = 0; i < VIRTIO_MMIO_NUM_PAGES; i++) {
-        uint64_t pa = VIRTIO_MMIO_BASE_PA + i * THYLA_PAGE_SIZE;
-        uint64_t va = THYLA_MMIO_USER_VA + i * THYLA_PAGE_SIZE;
-        int64_t h = t_mmio_create(pa, THYLA_PAGE_SIZE,
+    if (*va) (void)t_unmap(*va, size);
+    if (*handle >= 0) (void)t_close(*handle);
+    *va = 0;
+    *handle = -1;
+}
+
+static bool claim_page(thyla_bdev *d, uint32_t page)
+{
+    uint64_t off = (uint64_t)page * THYLA_PAGE_SIZE;
+    d->mmio_handle = t_mmio_create(VIRTIO_MMIO_BASE_PA + off, THYLA_PAGE_SIZE,
                                    T_RIGHT_READ | T_RIGHT_WRITE | T_RIGHT_MAP);
-        if (h < 0) return false;
-        if (t_mmio_map(h, va, T_PROT_READ | T_PROT_WRITE) < 0) return false;
-    }
-    d->mmio_bank_claimed = true;
+    if (d->mmio_handle < 0) return false;
+    if (t_mmio_map(d->mmio_handle, THYLA_MMIO_USER_VA + off,
+                   T_PROT_READ | T_PROT_WRITE) < 0) return false;
+    d->mmio_va = THYLA_MMIO_USER_VA + off;
     return true;
 }
 
-static bool find_blk_slot(thyla_bdev *d)
+/* The slot that a path names: "/dev/virtio-blk/<slot>", in decimal and
+ * without a zero before it. -1 for "/dev/virtio-blk" and for no path. */
+static bool slot_of_path(const char *path, int *slot)
 {
-    /* Scan HIGH-to-LOW so we pick the "primary" virtio-blk-device on
-     * the QEMU virt machine. QEMU assigns slots in REVERSE creation
-     * order: the FIRST -device on the command line gets slot 31, the
-     * SECOND gets slot 30, etc. tools/run-vm.sh lists pool_flags FIRST
-     * so pool.img lands at slot 31; the legacy virtio-blk-probe /
-     * virtio-blk-rw test binaries scan LOW-to-HIGH so they pick the
-     * SECOND-listed disk.img at slot 30. Both directions coexist.
-     *
-     * When only one virtio-blk-device is present, this scan finds it
-     * regardless of which slot it occupies. */
-    for (uint32_t slot = VIRTIO_MMIO_NUM_SLOTS; slot-- > 0; ) {
+    static const char dev[] = "/dev/virtio-blk";
+    *slot = -1;
+    if (!path) return true;
+    if (strncmp(path, dev, sizeof dev - 1u) != 0) return false;
+    path += sizeof dev - 1u;
+    if (*path == '\0') return true;
+    if (*path++ != '/') return false;
+    if (*path < '0' || *path > '9' || (path[0] == '0' && path[1] != '\0'))
+        return false;
+    uint32_t n = 0;
+    for (; *path >= '0' && *path <= '9' && n < VIRTIO_MMIO_NUM_SLOTS; path++)
+        n = n * 10u + (uint32_t)(*path - '0');
+    if (*path != '\0' || n >= VIRTIO_MMIO_NUM_SLOTS) return false;
+    *slot = (int)n;
+    return true;
+}
+
+/* Claim the page of the slot `want`, which must have a disk, or with -1 of
+ * the highest slot that has one. QEMU's virt machine gives slot 31 to the
+ * first virtio-mmio device of its command line, 30 to the second, and so
+ * on, unless a device names its bus (virtio-mmio-bus.<slot>).
+ *
+ * A page without a disk is given back before the next is claimed. One that
+ * another process holds ends the search: the disk may be in it. */
+static stm_status claim_disk(thyla_bdev *d, int want)
+{
+    uint32_t slot = want < 0 ? VIRTIO_MMIO_NUM_SLOTS - 1u : (uint32_t)want;
+    uint32_t last = want < 0 ? 0u : slot;
+    for (;; slot--) {
+        if (!d->mmio_va && !claim_page(d, slot / VIRTIO_MMIO_SLOTS_PER_PAGE))
+            return STM_EBACKEND;
         uint64_t sv = THYLA_MMIO_USER_VA + (uint64_t)slot * VIRTIO_MMIO_SLOT_STRIDE;
-        if (mmio_read32(sv + VREG_MAGIC_VALUE) != VIRTIO_MMIO_MAGIC) continue;
-        if (mmio_read32(sv + VREG_DEVICE_ID)   != VIRTIO_DEVICE_ID_BLK) continue;
-        d->slot    = slot;
-        d->slot_va = sv;
-        d->intid   = VIRTIO_MMIO_GIC_INTID_BASE + slot;
-        return true;
+        if (mmio_read32(sv + VREG_MAGIC_VALUE) == VIRTIO_MMIO_MAGIC &&
+            mmio_read32(sv + VREG_DEVICE_ID)   == VIRTIO_DEVICE_ID_BLK) {
+            d->slot    = slot;
+            d->slot_va = sv;
+            d->intid   = VIRTIO_MMIO_GIC_INTID_BASE + slot;
+            return STM_OK;
+        }
+        if (slot == last) return STM_ENODEV;
+        if (slot % VIRTIO_MMIO_SLOTS_PER_PAGE == 0)
+            give_back(&d->mmio_va, THYLA_PAGE_SIZE, &d->mmio_handle);
     }
+}
+
+/* Reset, and wait for it to finish: VIRTIO 1.2 2.4.2 has the driver consider
+ * a reset complete when it reads device status back as 0. */
+static bool reset_device(uint64_t slot_va)
+{
+    mmio_write32(slot_va + VREG_STATUS, 0);
+    for (uint32_t reads = 0; reads < RESET_READBACK_MAX; reads++)
+        if (mmio_read32(slot_va + VREG_STATUS) == 0) return true;
     return false;
+}
+
+/* Everything open took, in the state that open got to. A device that does
+ * not answer its reset may write into the DMA pages still, so they stay
+ * this process's, and so does the slot: the kernel resets the devices of a
+ * process that ends before it takes its pages back. */
+static void release_all(thyla_bdev *d)
+{
+    if (d->dma_known && !reset_device(d->slot_va)) return;
+    d->dma_known = false;
+    give_back(&d->data_va, VQ_DATA_DMA_SIZE, &d->data_handle);
+    give_back(&d->ring_va, VQ_RING_DMA_SIZE, &d->ring_handle);
+    if (d->irq_handle >= 0) (void)t_close(d->irq_handle);
+    d->irq_handle = -1;
+    give_back(&d->mmio_va, THYLA_PAGE_SIZE, &d->mmio_handle);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -449,19 +531,14 @@ static bool find_blk_slot(thyla_bdev *d)
 static void init_descriptors(uint64_t ring_va, uint64_t ring_pa, uint64_t data_pa);
 
 static bool init_device(uint64_t slot_va, uint64_t ring_pa, uint64_t data_pa,
-                        bool *out_flush_supported)
+                        bool *out_flush_supported, bool *out_no_writes)
 {
-    if (out_flush_supported) *out_flush_supported = false;
+    *out_flush_supported = false;
+    *out_no_writes = false;
 
-    /* Reset, and wait for it to finish: VIRTIO 1.2 2.4.2 has the driver
-     * consider a reset complete when it reads device status back as 0. A
-     * device that resets late could still be completing an abandoned
+    /* A device that resets late could still be completing an abandoned
      * request into the ring zeroed below. */
-    mmio_write32(slot_va + VREG_STATUS, 0);
-    uint32_t reset_reads = 0;
-    while (mmio_read32(slot_va + VREG_STATUS) != 0) {
-        if (++reset_reads >= RESET_READBACK_MAX) return false;
-    }
+    if (!reset_device(slot_va)) return false;
 
     /* Zero the queue memory and build the descriptor chain before the
      * device may read the ring (VIRTIO 1.2 4.2.3.2 step 4). After a re-init
@@ -531,7 +608,8 @@ static bool init_device(uint64_t slot_va, uint64_t ring_pa, uint64_t data_pa,
     mmio_write32(slot_va + VREG_STATUS,
                  VSTATUS_ACKNOWLEDGE | VSTATUS_DRIVER |
                  VSTATUS_FEATURES_OK | VSTATUS_DRIVER_OK);
-    if (out_flush_supported) *out_flush_supported = flush;
+    *out_flush_supported = flush;
+    *out_no_writes = (dev_feat_lo & VIRTIO_BLK_F_RO_BIT) != 0;
     return true;
 }
 
@@ -580,7 +658,7 @@ static void init_descriptors(uint64_t ring_va, uint64_t ring_pa, uint64_t data_p
  * re-initialise all state, dropping any in-flight request and resetting
  * its avail/used idx to 0) -- then zeroes the ring page, rebuilds the
  * 3-entry chain, re-negotiates + re-programs the rings; avail_idx resets
- * to 0 to match the freshly-reset device. The MMIO bank + DMA mappings persist
+ * to 0 to match the freshly-reset device. The MMIO page + DMA mappings persist
  * (claimed once at open; invariant B-6) -- only the device-side state
  * machine + the rings reset, so the data DMA buffer's contents survive
  * (a re-submit re-uses them). This is the recovery the R4-F1 latch always
@@ -592,8 +670,9 @@ static bool reinit_device_locked(thyla_bdev *d)
 {
     /* An fsync reads flush_supported without the lock. init_device starts from
      * false, and a barrier skipped on that would be reported durable. */
-    bool flush = false;
-    if (!init_device(d->slot_va, d->ring_pa, d->data_pa, &flush)) return false;
+    bool flush, no_writes;
+    if (!init_device(d->slot_va, d->ring_pa, d->data_pa, &flush, &no_writes))
+        return false;
     if (flush != d->flush_supported) d->flush_supported = flush;
     d->avail_idx = 0;
     d->reinit_count++;
@@ -634,7 +713,7 @@ static void bdev_diag(thyla_bdev *d, const char *what, uint64_t lba,
                       uint32_t attempt, const bdev_fail_info *fi)
 {
     /* The longest line (the longest `what`, every number at full width) is
-     * under 290 bytes. */
+     * under 300 bytes. */
     char buf[320];
     uint64_t reqerrs = d->request_errors[REQ_READ] +
                        d->request_errors[REQ_WRITE] +
@@ -642,7 +721,7 @@ static void bdev_diag(thyla_bdev *d, const char *what, uint64_t lba,
     int n = snprintf(buf, sizeof buf,
                      "BDEVDIAG: %s kind=%c lba=%llu n=%u attempt=%u "
                      "arm=%s st=%u irq_rc=%lld used=%u want=%u reinits=%llu "
-                     "reqerrs=%llu late=%llu\n",
+                     "reqerrs=%llu late=%llu slot=%u\n",
                      what,
                      (kind == REQ_WRITE) ? 'W' : (kind == REQ_FLUSH) ? 'F' : 'R',
                      (unsigned long long)lba, sector_count, attempt,
@@ -650,7 +729,7 @@ static void bdev_diag(thyla_bdev *d, const char *what, uint64_t lba,
                      (long long)fi->irq_rc, fi->used_idx, fi->want_idx,
                      (unsigned long long)d->reinit_count,
                      (unsigned long long)reqerrs,
-                     (unsigned long long)d->late_completions);
+                     (unsigned long long)d->late_completions, d->slot);
     if (n > 0) {
         /* snprintf returns the length it wanted, not what fits. */
         size_t len = ((size_t)n < sizeof buf) ? (size_t)n : sizeof buf - 1u;
@@ -1189,10 +1268,7 @@ static void op_close(stm_bdev *base)
 {
     thyla_bdev *d = (thyla_bdev *)base;
 
-    /* No SYS_CLOSE on kobj handles today (the kernel has no syscall
-     * to release individual KOBJ_MMIO/IRQ/DMA handles; cleanup is
-     * at exit). When that lands, release here. v1.x followup. */
-
+    release_all(d);
     if (d->lock_inited) pthread_mutex_destroy(&d->lock);
     free(d->base.path);
     free(d);
@@ -1223,10 +1299,13 @@ stm_status stm_bdev_open_thylacine(const char *path,
                                     stm_bdev **out)
 {
     if (!out) return STM_EINVAL;
+    int want;
+    if (!slot_of_path(path, &want)) return STM_EINVAL;
 
     thyla_bdev *d = calloc(1, sizeof *d);
     if (!d) return STM_ENOMEM;
 
+    d->mmio_handle = -1;
     d->irq_handle  = -1;
     d->ring_handle = -1;
     d->data_handle = -1;
@@ -1237,15 +1316,10 @@ stm_status stm_bdev_open_thylacine(const char *path,
     }
     d->lock_inited = true;
 
-    /* Phase 1: MMIO bank claim + map. */
-    if (!claim_virtio_mmio_bank(d)) goto fail;
-
-    /* Phase 2: find virtio-blk slot. */
-    if (!find_blk_slot(d)) {
-        pthread_mutex_destroy(&d->lock);
-        free(d);
-        return STM_ENODEV;
-    }
+    /* Phases 1 and 2: the slot, and its page of the MMIO bank. */
+    stm_status s = claim_disk(d, want);
+    if (s != STM_OK) goto fail;
+    s = STM_EBACKEND;
 
     /* Phase 3: version check (refuses legacy mode). */
     if (mmio_read32(d->slot_va + VREG_VERSION) != VIRTIO_MMIO_VERSION_MODERN)
@@ -1262,6 +1336,7 @@ stm_status stm_bdev_open_thylacine(const char *path,
     int64_t rpa = t_dma_map(d->ring_handle, THYLA_RING_USER_VA,
                              T_PROT_READ | T_PROT_WRITE);
     if (rpa < 0) goto fail;
+    d->ring_va = THYLA_RING_USER_VA;
     d->ring_pa = (uint64_t)rpa;
 
     /* Phase 6: data DMA (1 MiB). */
@@ -1271,6 +1346,7 @@ stm_status stm_bdev_open_thylacine(const char *path,
     int64_t dpa = t_dma_map(d->data_handle, THYLA_DATA_USER_VA,
                              T_PROT_READ | T_PROT_WRITE);
     if (dpa < 0) goto fail;
+    d->data_va = THYLA_DATA_USER_VA;
     d->data_pa = (uint64_t)dpa;
 
     /* Pre-touch DMA pages so the kernel's userland_demand_page
@@ -1284,8 +1360,18 @@ stm_status stm_bdev_open_thylacine(const char *path,
         *(volatile uint8_t *)(THYLA_DATA_USER_VA + o) = 0;
 
     /* Phase 7: VirtIO init (zeroes the ring, builds the descriptor chain). */
-    if (!init_device(d->slot_va, d->ring_pa, d->data_pa, &d->flush_supported))
+    d->dma_known = true;
+    bool no_writes;
+    if (!init_device(d->slot_va, d->ring_pa, d->data_pa, &d->flush_supported,
+                     &no_writes))
         goto fail;
+
+    /* A disk that takes no writes is served read-only or not at all. */
+    bool read_only = opts ? opts->read_only : false;
+    if (no_writes && !read_only) {
+        s = STM_EROFS;
+        goto fail;
+    }
 
     /* Phase 9: device capacity -> caps.size_bytes. VirtIO blk config
      * sec 5.2.4 - u64 capacity at config-space offset 0, in 512-byte
@@ -1295,7 +1381,7 @@ stm_status stm_bdev_open_thylacine(const char *path,
     uint64_t cap_sectors = cap_lo | (cap_hi << 32);
 
     d->base.ops       = &g_thylacine_ops;
-    d->base.read_only = opts ? opts->read_only : false;
+    d->base.read_only = read_only;
     d->base.path      = strdup(path ? path : "/dev/virtio-blk");
     if (!d->base.path) goto fail;
 
@@ -1315,8 +1401,9 @@ stm_status stm_bdev_open_thylacine(const char *path,
     return STM_OK;
 
 fail:
+    release_all(d);
     pthread_mutex_destroy(&d->lock);
     free(d->base.path);
     free(d);
-    return STM_EBACKEND;
+    return s;
 }
