@@ -103,6 +103,25 @@ stm_status stm_extent_put_for_test(stm_extent_index *idx,
  */
 void stm_extent_fail_next_count_for_test(stm_extent_index *idx,
                                          stm_status fail);
+
+/*
+ * The check of all records (stm_extent_index_mount_validate, _verify) sorts its runs of
+ * blocks in parts of `runs` each, so that a few records make many parts. 0 restores the
+ * default. Set it only while no check runs.
+ */
+void stm_extent_set_check_part_for_test(size_t runs);
+
+/*
+ * Refuse the nth allocation that such a check makes from now on (1-based; 0 for none).
+ * One-shot.
+ */
+void stm_extent_refuse_check_memory_for_test(unsigned nth);
+
+/*
+ * The nth record (1-based) of dataset `ds` that a walk over all datasets reads from now on
+ * does not decode: `fail`. One-shot; nth 0 disarms.
+ */
+void stm_extent_fail_walk_at_for_test(uint64_t ds, unsigned nth, stm_status fail);
 #endif
 
 #ifdef __cplusplus

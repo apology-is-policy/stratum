@@ -1711,7 +1711,7 @@ STM_TEST(ex_reflink_rejects_whole_share_in_another_order) {
  * ones, the same one first, and are one write in all that its nonce, key and additional
  * data are made of; and no two of a file overlap. */
 STM_TEST(ex_validate_refuses_records_that_share_a_block_and_differ) {
-    enum { GEN, SERIAL, KEY, ORIGIN_DS, ORIGIN_INO, ORIGIN_OFF, FEWER, OTHER, SWAPPED, HOW };
+    enum { GEN, SERIAL, KEY, ORIGIN_DS, ORIGIN_INO, ORIGIN_OFF, FEWER, OTHER, SWAPPED, SHORTER, INSIDE, HOW };
     stm_extent_index *idx = ex_test_idx(9);
     stm_extent_record a;
     memset(&a, 0, sizeof a);
@@ -1739,17 +1739,243 @@ STM_TEST(ex_validate_refuses_records_that_share_a_block_and_differ) {
         if (how == FEWER) { b.n_replicas = 1u; b.paddrs[1] = 0u; }
         if (how == OTHER) b.paddrs[1] = 0xCC;
         if (how == SWAPPED) { b.paddrs[0] = 0xBB; b.paddrs[1] = 0xAA; }
+        if (how == SHORTER) b.len = 4096u;
+        if (how == INSIDE) {                    /* 8192 bytes and their tag have three blocks */
+            b.gen = 6u;
+            b.paddrs[0] = 0xAD;
+            b.paddrs[1] = 0xBE;
+            STM_ASSERT_OK(stm_extent_put_for_test(idx, &b));
+            STM_ASSERT_OK(stm_extent_index_verify(idx));
+            b.len = 8176u;                      /* and these have two, with the shorter tag */
+            b.paddrs[0] = 0xA8;
+            b.paddrs[1] = 0xB9;
+            STM_ASSERT_OK(stm_extent_put_for_test(idx, &b));
+            STM_ASSERT_OK(stm_extent_index_verify(idx));
+            b.len = a.len;
+            b.paddrs[0] = 0xAC;
+        }
         STM_ASSERT_OK(stm_extent_put_for_test(idx, &b));
         STM_ASSERT_ERR(stm_extent_index_verify(idx), STM_ECORRUPT);
         STM_ASSERT_ERR(stm_extent_index_mount_validate(idx), STM_ECORRUPT);
     }
-    stm_extent_record c = a;                    /* of the first file, over its second half */
+    stm_extent_record c = a;                    /* whole again, and one record more */
+    c.ino = 2u;
+    STM_ASSERT_OK(stm_extent_put_for_test(idx, &c));
+    STM_ASSERT_OK(stm_extent_index_verify(idx));
+    c.ino = 1u;                                 /* of the first file, over its second half */
     c.off = 4096u;
     c.paddrs[0] = 0xDD;
     c.paddrs[1] = 0xEE;
     STM_ASSERT_OK(stm_extent_put_for_test(idx, &c));
     STM_ASSERT_ERR(stm_extent_index_verify(idx), STM_ECORRUPT);
     ex_test_idx_close(idx);
+}
+
+/* What the check answers, asked of every two runs of blocks and every two records. */
+static bool ex_same_write_by_hand(const stm_extent_record *a, const stm_extent_record *b) {
+    unsigned shared = 0;
+    for (unsigned x = 0; x < a->n_replicas; x++)
+        for (unsigned y = 0; y < b->n_replicas; y++)
+            shared += a->paddrs[x] == b->paddrs[y];
+    return shared == a->n_replicas && shared == b->n_replicas && a->paddrs[0] == b->paddrs[0]
+        && a->len == b->len && a->gen == b->gen && a->serial == b->serial
+        && a->key_id == b->key_id && a->origin_dataset_id == b->origin_dataset_id
+        && a->origin_ino == b->origin_ino && a->origin_off == b->origin_off;
+}
+
+static bool ex_clash_of_any_two(const stm_extent_record *r, size_t n) {
+    for (size_t i = 0; i < n; i++)
+        for (size_t j = 0; j < n; j++) {
+            const stm_extent_record *a = &r[i], *b = &r[j];
+            if (i != j && a->dataset_id == b->dataset_id && a->ino == b->ino &&
+                a->off < b->off + b->len && b->off < a->off + a->len) return true;
+            for (unsigned x = 0; x < a->n_replicas; x++)
+                for (unsigned y = 0; y < b->n_replicas; y++) {
+                    const uint64_t p = a->paddrs[x], q = b->paddrs[y];
+                    if ((i == j && x == y) || p > q || q - p > (a->len + 16u - 1u) / 4096u) continue;
+                    if (p != q || !ex_same_write_by_hand(a, b)) return true;
+                }
+        }
+    return false;
+}
+
+static unsigned ex_draw(uint64_t *x, unsigned n) {
+    *x ^= *x << 13;
+    *x ^= *x >> 7;
+    *x ^= *x << 17;
+    return (unsigned)((*x >> 32) % n);
+}
+
+/* On one of three devices, half of them past 32 bits, six blocks from the next. */
+static uint64_t ex_draw_block(uint64_t *x) {
+    uint64_t block = 100u + 6u * ex_draw(x, 400);
+    if (ex_draw(x, 2)) block |= 1ull << 33;
+    return block | (uint64_t)ex_draw(x, 3) << 48;
+}
+
+/* The mount's check looks at neighbours only: it answers as the comparison of all pairs
+ * does, over files, places and blocks that often meet, some of them past 32 bits, and with
+ * its runs of blocks in parts of any size. */
+STM_TEST(ex_validate_answers_as_all_pairs_do) {
+    enum { SETS = 3000, MOST = 9 };
+    stm_extent_index *idx = ex_test_idx(9);
+    uint64_t x = 0x9E3779B97F4A7C15ull;
+    unsigned clashes = 0, whole = 0, shared = 0;
+#define DRAW(n) ex_draw(&x, (n))
+    for (unsigned set = 0; set < SETS; set++) {
+        stm_extent_record r[MOST];
+        size_t n = 0;
+        memset(r, 0, sizeof r);
+        const unsigned want = 2u + DRAW(MOST - 1u);
+        for (unsigned i = 0; i < want; i++) {
+            stm_extent_record *a = &r[n];
+            const bool link = n != 0 && DRAW(2) == 0;
+            a->len = 4096u * (1u + DRAW(4));
+            if (DRAW(2)) a->len -= 20u;         /* room for the tag in its last block */
+            if (link) {                         /* the same write, in another file or place */
+                *a = r[DRAW(n)];
+                if (DRAW(20) == 0) a->gen ^= 1u;
+                if (DRAW(20) == 0) a->serial += a->n_replicas != 0;
+                if (DRAW(20) == 0) a->origin_off += 4096u;
+                if (DRAW(20) == 0) a->key_id ^= 1u;
+                if (DRAW(20) == 0) a->origin_ino++;
+                if (DRAW(20) == 0) a->origin_dataset_id++;
+                if (DRAW(20) == 0) a->len += 4096u;
+                if (a->n_replicas != 0) {
+                    uint64_t *last = &a->paddrs[a->n_replicas - 1u];
+                    if (DRAW(20) == 0) *last = ex_draw_block(&x);
+                    if (DRAW(20) == 0) *last += DRAW(6);
+                    if (DRAW(20) == 0) *last ^= 1ull << (DRAW(2) ? 33 : 49);
+                }
+                if (DRAW(8) == 0 && a->n_replicas > 1u) {   /* the first is in the nonce */
+                    const unsigned k = DRAW(a->n_replicas - 1u);
+                    const uint64_t was = a->paddrs[k];
+                    a->paddrs[k] = a->paddrs[k + 1u];
+                    a->paddrs[k + 1u] = was;
+                }
+                if (DRAW(20) == 0 && a->n_replicas > 1u) a->paddrs[--a->n_replicas] = 0;
+            } else {
+                a->kind = DRAW(6) ? STM_EXTENT_KIND_HOT : STM_EXTENT_KIND_COLD;
+                a->gen = a->link_gen = 4u + DRAW(2);
+                a->origin_dataset_id = a->origin_ino = 1u;
+                if (a->kind == STM_EXTENT_KIND_HOT) {
+                    a->n_replicas = (uint8_t)(1u + DRAW(STM_EXTENT_MAX_REPLICAS));
+                    for (unsigned k = 0; k < a->n_replicas; k++) a->paddrs[k] = ex_draw_block(&x);
+                    a->serial = DRAW(3);
+                } else {
+                    a->content_hash[0] = 1u;
+                }
+            }
+            a->dataset_id = 1u + DRAW(2);
+            a->ino = 1u + DRAW(3);
+            if (DRAW(2)) a->ino |= 1ull << 34;
+            a->off = 4096u * DRAW(12);
+            if (DRAW(2)) a->off |= 1ull << 34;
+            bool ok = true;                     /* one a decoder refuses, or in another's place */
+            for (unsigned k = 0; k < a->n_replicas; k++)
+                for (unsigned l = 0; l < k; l++) ok = ok && a->paddrs[k] != a->paddrs[l];
+            for (size_t j = 0; j < n; j++)
+                ok = ok && !(r[j].dataset_id == a->dataset_id && r[j].ino == a->ino && r[j].off == a->off);
+            if (!ok) { memset(a, 0, sizeof *a); continue; }
+            STM_ASSERT_OK(stm_extent_put_for_test(idx, a));
+            shared += link;
+            n++;
+        }
+        const bool clash = ex_clash_of_any_two(r, n);
+        const size_t part = DRAW(6);
+        stm_extent_set_check_part_for_test(part);
+        const stm_status s = stm_extent_index_verify(idx);
+        const stm_status at_mount = stm_extent_index_mount_validate(idx);
+        if (s != (clash ? STM_ECORRUPT : STM_OK) || at_mount != s) {
+            fprintf(stderr, "set %u of %zu records, parts of %zu: the check says %d, at a mount %d, all pairs %s\n",
+                    set, n, part, (int)s, (int)at_mount, clash ? "clash" : "do not clash");
+            STM_ASSERT_TRUE(false);
+        }
+        clashes += clash;
+        whole += !clash;
+        for (size_t j = 0; j < n; j++) {
+            uint64_t *gone = NULL;
+            size_t many = 0;
+            STM_ASSERT_OK(stm_extent_delete_file(idx, r[j].dataset_id, r[j].ino, &gone, &many));
+            free(gone);
+        }
+        STM_ASSERT_OK(stm_extent_index_verify(idx));
+    }
+#undef DRAW
+    stm_extent_set_check_part_for_test(0);
+    /* Both answers were given often, and by sets with links in them. */
+    STM_ASSERT_TRUE(clashes > SETS / 5u && whole > SETS / 5u && shared > SETS);
+    ex_test_idx_close(idx);
+}
+
+/* A record of one block's bytes at `block`, which a write of its own put there. */
+static stm_extent_record ex_lone(uint64_t ds, uint64_t ino, uint64_t off, uint64_t block, uint64_t gen) {
+    stm_extent_record r;
+    memset(&r, 0, sizeof r);
+    r.dataset_id = r.origin_dataset_id = ds;
+    r.ino = r.origin_ino = ino;
+    r.off = r.origin_off = off;
+    r.len = 4096u;
+    r.kind = STM_EXTENT_KIND_HOT;
+    r.n_replicas = 1u;
+    r.paddrs[0] = block;
+    r.gen = r.link_gen = gen;
+    return r;
+}
+
+/* Each allocation of the check refused once: it says so, and the next check is right. */
+STM_TEST(ex_validate_without_memory_says_so) {
+    stm_extent_index *idx = ex_test_idx(9);
+    for (uint64_t i = 0; i < 40u; i++) {
+        const stm_extent_record r = ex_lone(1u + i % 2u, 1u + i, 0u, 100u + 2u * i, 5u);
+        STM_ASSERT_OK(stm_extent_put_for_test(idx, &r));
+    }
+    stm_extent_set_check_part_for_test(2u);     /* 20 parts, and room for 16 and then 32 of them */
+    unsigned refused = 0;
+    for (unsigned nth = 1;; nth++) {
+        stm_extent_refuse_check_memory_for_test(nth);
+        const stm_status s = nth % 2u ? stm_extent_index_verify(idx) : stm_extent_index_mount_validate(idx);
+        stm_extent_refuse_check_memory_for_test(0);
+        if (s == STM_OK) break;
+        STM_ASSERT_ERR(s, STM_ENOMEM);
+        STM_ASSERT_OK(stm_extent_index_verify(idx));
+        refused++;
+    }
+    STM_ASSERT_EQ(refused, 20u + 2u + 1u);
+    stm_extent_set_check_part_for_test(0);
+    ex_test_idx_close(idx);
+}
+
+/* A tree that does not read to its end is left out with all that its first records said: a
+ * clash in one of its files, a block that another tree has, a generation. */
+STM_TEST(ex_validate_leaves_out_what_a_damaged_tree_said) {
+    for (int damaged = 0; damaged < 3; damaged++) {
+        stm_extent_index *idx = ex_test_idx(5);
+        const bool late_is_there = damaged == 2;
+        const stm_extent_record rs[] = {
+            ex_lone(2u, 1u, 0u, 100u, 6u),      ex_lone(2u, 2u, 0u, 110u, 5u),
+            ex_lone(3u, 1u, 0u, 101u, 9u),      ex_lone(3u, 2u, 0u, 120u, 5u),
+            ex_lone(3u, 2u, 2048u, 130u, 5u),   ex_lone(3u, 3u, 0u, 140u, 5u),
+            ex_lone(4u, 1u, 0u, 150u, 7u),
+        };
+        for (size_t i = 0; i < sizeof rs / sizeof rs[0]; i++)
+            STM_ASSERT_OK(stm_extent_put_for_test(idx, &rs[i]));
+        /* What the others say still counts: this and one before the damaged tree clash. */
+        const stm_extent_record late = ex_lone(5u, 1u, 0u, 111u, 5u);
+        if (late_is_there) STM_ASSERT_OK(stm_extent_put_for_test(idx, &late));
+        stm_extent_set_check_part_for_test(2u);
+        if (damaged) stm_extent_fail_walk_at_for_test(3u, 4u, STM_ECORRUPT);
+        STM_ASSERT_EQ(stm_extent_index_mount_validate(idx),
+                      damaged && !late_is_there ? STM_OK : STM_ECORRUPT);
+        STM_ASSERT_EQ(stm_dataset_index_damaged(ex_g_fx_ds_idx, 3u), damaged != 0);
+        if (damaged && !late_is_there) {
+            uint64_t txg = 0;
+            STM_ASSERT_OK(stm_extent_index_current_txg(idx, &txg));
+            STM_ASSERT_EQ(txg, (uint64_t)7);
+        }
+        stm_extent_set_check_part_for_test(0);
+        ex_test_idx_close(idx);
+    }
 }
 
 /* A record that a mount would refuse is not written: a serial past the six bytes it has, a
