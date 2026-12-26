@@ -233,6 +233,18 @@ else
     no "mkfs --force --bootstrap 266858496: $(tail -1 "$D/ctl.log")"
 fi
 rm -f "$D/ctl.stm" "$D/ctl.stm.key"
+# The room for metadata is for good, so what a size gets by itself is looked at: where each part of
+# the rule begins and ends, and past the bitmap's own limit. The files are holes.
+for pair in 64M:8388608 128M:8388608 1G:67108864 4G:268435456 8G:268435456 64G:2147483648 224G:7516192768 1024G:7516192768; do
+    size=${pair%%:*}; want=${pair#*:}
+    if "$B" mkfs "$D/room.stm" --size "$size" > "$D/room.log" 2>&1 \
+            && LC_ALL=C grep -q " bytes, $want of them the bootstrap pool)" "$D/room.log"; then
+        ok "a volume of $size gets $want bytes for its metadata"
+    else
+        no "a volume of $size, $want bytes for its metadata wanted: $(LC_ALL=C grep -E 'bootstrap|stratum-mkfs' "$D/room.log" | tail -1)"
+    fi
+    rm -f "$D/room.stm" "$D/room.stm.key"
+done
 if printf '%s\n' other | "$B" mkfs "$D/new.stm" --size 64M --keyfile "$V.key" --passphrase-stdin > "$D/again.log" 2>&1; then
     no "a new volume replaced another volume's key"
 elif LC_ALL=C grep -q 'already exists' "$D/again.log"; then

@@ -193,7 +193,7 @@ Build these before the big changes, since they are what will catch the big chang
 | T2.1 | All trees on the engine, with real node merge | Removes fragmentation, the whole-allocator rewrite and the caps. **Decided** | XL | Do |
 | T2.2 | Unbounded dead lists | **Decided**, on branch, with findings from its last audit round still open | L | Do |
 | T2.3 | Parent stored in a directory inode | Cycle check O(depth), not O(subtree) | S | Do |
-| T2.4 | **Metadata space that grows.** 7 GiB at most, fixed at format, and 256 MiB by default gives under 1M files. Peers allocate metadata from the same space as data | Removes the hard wall in the bar's item 7 | L | Do |
+| T2.4 | **Metadata space that grows.** 7 GiB at most, fixed at format; the default for 64 GiB is 2 GiB, some 2M small files. Peers allocate metadata from the same space as data | Removes the hard wall in the bar's item 7 | L | Do |
 | T2.5 | **Second copy of every metadata node.** One bad node is unrepairable today, whereas ZFS and btrfs keep two copies by default. The block pointer has 8 spare bytes | The bar's item 7. T2.8 may want the same bytes | L | Do |
 | T2.6 | **Tag in the extent record, not after the ciphertext.** A 4 KiB write takes two blocks today. ZFS keeps its MAC in the block pointer | One block per 4 KiB, half the small-file space, and the Merkle chain reaches data content | M | Do |
 | T2.7 | **Smaller sealing units.** A whole extent up to 8 MiB is verified on every read, so a 4 KiB random read can cost 8 MiB. ZFS's default record is 128 KiB | Random read speed, read amplification | M | Do |

@@ -142,8 +142,8 @@ until per-dataset metadata keys (PRODUCTION-PLAN T0.94, T0.95).
 **Metadata region.** Inode + dirent + allocator btree nodes are COW'd into the
 **bootstrap region**, NOT the data area (a create-only workload leaves
 `stm_fs_stats.data_allocated_blocks == 0`). Production auto-sizes it
-`default_bootstrap_for(device_bytes) = device/16`, floor 8 MiB, ceiling 256 MiB
-(`src/cmd/stratum-mkfs/run.c:65`). This is the documented metadata-density limit
+with `default_bootstrap_for(device_bytes)` (`src/cmd/stratum-mkfs/run.c`): device/16, floor 8 MiB,
+ceiling 256 MiB, and device/32 from 8 GiB on, up to the bitmap's 7 GiB. This is the documented metadata-density limit
 (§30.7 S-2).
 
 ## 30.6 — Throughput characterization
@@ -238,12 +238,11 @@ redesign-class (§30.7).
 ## 30.7 — Known caveats / tracked perf debt
 
 - **S-2 [redesign-class, tracked].** All FS metadata is confined to the
-  fixed-at-format bootstrap region (device/16, ceiling 256 MiB), and frequent
+  fixed-at-format bootstrap region (device/32 on a large device), and frequent
   commits re-COW the growing tree (per-commit metadata write-amplification). The
   *proper* fix is server-side metadata-density work — larger default extents,
   btree fanout tuning, and/or batching small metadata updates (the Bε buffer of
-  Stratum phase 9.8 / the Thylacine concurrent-FS arc) — explicitly forward-noted
-  at `run.c:67`. Bounds a *very* metadata-heavy or per-file-fsync workload, not
+  Stratum phase 9.8 / the Thylacine concurrent-FS arc). Bounds a *very* metadata-heavy or per-file-fsync workload, not
   the v1.0 go-build at production bootstrap sizing.
 - **S-3 [point-fixable, tracked].** The create path writes the inode twice
   (alloc + timestamp-stamp) + reads it back. Folding to one stamped insert

@@ -172,8 +172,8 @@ int main(void)
     make_tmp("bench_create");
     stm_fs_format_opts fopts = default_format_opts();
     fopts.device_size_bytes = BENCH_DEVICE_BYTES;
-    /* Bootstrap (metadata) region. Production auto-sizes device/16 (floor 8 MiB,
-     * ceiling 256 MiB); the test harness default is a fixed 8 MiB. Override to
+    /* Bootstrap (metadata) region. stratum-mkfs gives by the device's size
+     * (default_bootstrap_for); the test harness default is a fixed 8 MiB. Override to
      * measure the metadata-region ENOSPC at production-representative sizing. */
     unsigned boot_mb = env_u("STM_BENCH_BOOT_MB", 0u);
     if (boot_mb) fopts.bootstrap_size_bytes = (uint64_t)boot_mb * 1024u * 1024u;
