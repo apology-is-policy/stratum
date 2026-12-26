@@ -1395,8 +1395,9 @@ stm_status stm_extent_index_attach_dataset_index(stm_extent_index *idx,
  * Returns STM_OK on a clean sweep (damaged datasets included);
  * STM_ECORRUPT when records of trees that walked whole break a
  * cross-pool invariant (neither tree can be blamed, so the pool is
- * refused); a mark's own failure (STM_ENOMEM, STM_EBUSY); any other
- * walk status; STM_EINVAL pre-attach.
+ * refused); STM_ENOMEM when there is no memory for the check, which holds
+ * 24 bytes for each replica of each HOT record; a mark's own failure
+ * (STM_ENOMEM, STM_EBUSY); any other walk status; STM_EINVAL pre-attach.
  */
 STM_MUST_USE
 stm_status stm_extent_index_mount_validate(stm_extent_index *idx);
@@ -1404,7 +1405,8 @@ stm_status stm_extent_index_mount_validate(stm_extent_index *idx);
 /*
  * Re-verify on a live index. Same shape as mount_validate but used as
  * an explicit integrity check (e.g., test harnesses). Returns
- * STM_OK on a clean sweep; STM_ECORRUPT on violation.
+ * STM_OK on a clean sweep; STM_ECORRUPT on violation; STM_ENOMEM as
+ * above; STM_EINVAL pre-attach.
  */
 STM_MUST_USE
 stm_status stm_extent_index_verify(const stm_extent_index *idx);

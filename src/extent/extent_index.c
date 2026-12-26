@@ -62,7 +62,7 @@
  *
  * extent.tla's invariants are UNCHANGED; only the storage under
  * them swapped from the pool-global engine to the per-dataset
- * engines. NoOverlapWithinIno, BirthTxgBound, LiveReplicasDisjoint,
+ * engines. NoOverlapWithinIno, BirthTxgBound, PaddrFreshness,
  * SharedReplicasAreCohabit, OriginConsistentInBounds all preserved
  * verbatim — the writer-side checks now consult one engine per
  * dataset rather than the single pool-global engine.
@@ -128,9 +128,11 @@
 #include <stratum/extent.h>
 #include <stratum/extent_testing.h>
 #include <stratum/cas.h>
+#include <stratum/crypto.h>
 #include <stratum/dataset.h>
 #include <stratum/btree_engine.h>
 #include <stratum/ebr.h>
+#include <stratum/hash.h>
 #include <stratum/metakey.h>
 #include <stratum/super.h>
 #include <stratum/types.h>
@@ -223,12 +225,6 @@ static stm_status ex_decode_value(const void *in, size_t in_len,
 /* ------------------------------------------------------------------ */
 /* Common helpers.                                                      */
 /* ------------------------------------------------------------------ */
-
-static inline bool ranges_overlap(uint64_t a_off, uint64_t a_len,
-                                  uint64_t b_off, uint64_t b_len) {
-    if (a_len == 0 || b_len == 0) return false;
-    return a_off < b_off + b_len && b_off < a_off + a_len;
-}
 
 static bool replica_set_is_valid(const uint64_t *paddrs, size_t n) {
     if (n < 1 || n > STM_EXTENT_MAX_REPLICAS) return false;
@@ -737,6 +733,18 @@ typedef struct {
     stm_status          err;
 } ex_global_scan_ctx;
 
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+static uint64_t   walk_fail_ds;
+static unsigned   walk_fail_n;
+static stm_status walk_fail;
+
+void stm_extent_fail_walk_at_for_test(uint64_t ds, unsigned nth, stm_status fail) {
+    walk_fail_ds = ds;
+    walk_fail_n = nth;
+    walk_fail = fail;
+}
+#endif
+
 static int ex_global_scan_adapter(const void *k, size_t klen,
                                       const void *v, size_t vlen,
                                       void *ctx_) {
@@ -747,6 +755,9 @@ static int ex_global_scan_adapter(const void *k, size_t klen,
     stm_extent_record r;
     memset(&r, 0, sizeof r);
     stm_status vs = ex_decode_value(v, vlen, gc->ds, ino, off, &r);
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (walk_fail_n != 0 && gc->ds == walk_fail_ds && --walk_fail_n == 0) vs = walk_fail;
+#endif
     if (vs != STM_OK) { gc->err = vs; return 1; }
     int rc = gc->user_cb(gc->ds, ino, off, &r, gc->user_ctx);
     if (rc != 0) {
@@ -913,8 +924,8 @@ static stm_status ex_global_walk_locked(stm_extent_index *idx,
  * trees at all. Cohabit holds by construction: a reflink copies its
  * source record (paddrs, gen, key_id, origin) and stays inside one
  * dataset (stm_sync_reflink answers STM_EXDEV otherwise), and it seals
- * no bytes. LiveReplicasDisjoint and SharedReplicasAreCohabit are still
- * checked on every build at every mount (ex_validate_cross_records).
+ * no bytes. What this asks of the first blocks, every mount on every
+ * build asks of whole runs (ex_validate_cross_records).
  *
  * As an oracle it walks every tree that reads and passes over one that
  * does not: device damage is not the allocator bug it hunts, and a
@@ -3700,76 +3711,178 @@ static stm_status ex_decode_value(const void *in, size_t in_len,
 /* Mount-time validator + on-demand verify.                            */
 /* ------------------------------------------------------------------ */
 
+/* A run of blocks that a record names, as the check of all records keeps it. A pool has as
+ * many records as extents and every mount asks, so the records themselves are not kept. */
 typedef struct {
-    stm_extent_record *records;
-    size_t             n;
-    size_t             cap;
-    uint64_t           max_write_gen;
-    stm_status         err;
+    uint64_t paddr;             /* its first block, and the device */
+    uint32_t nblocks;           /* how many it has at the least */
+    uint8_t  write[12];         /* which write it is: ex_write_digest */
+} ex_run;
+_Static_assert(sizeof(ex_run) == 24u, "what a mount needs of memory for each run");
+
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+static size_t   check_part = (size_t)1 << 16;
+static unsigned check_refuse_n;
+#define EX_PART_RUNS check_part
+static bool ex_check_refused(void) { return check_refuse_n != 0 && --check_refuse_n == 0; }
+
+void stm_extent_set_check_part_for_test(size_t runs) {
+    check_part = runs == 0 ? (size_t)1 << 16 : runs;
+}
+void stm_extent_refuse_check_memory_for_test(unsigned nth) { check_refuse_n = nth; }
+#else
+#define EX_PART_RUNS ((size_t)1 << 16)
+#define ex_check_refused() false
+#endif
+
+typedef struct {
+    ex_run   **parts;           /* of EX_PART_RUNS each: growing copies no run */
+    size_t     n_parts;
+    size_t     cap_parts;
+    size_t     n;               /* runs, in the parts in order */
+    uint64_t   max_write_gen;
+    bool       overlap;         /* two extents of a file do */
+    stm_status err;
+    /* Of the dataset that is walked now. It counts once that has been walked whole. */
+    struct {
+        uint64_t ds, ino, end;  /* the record before: its file, and where it ends in it */
+        size_t   n;             /* runs before this dataset's */
+        uint64_t max_write_gen;
+        bool     overlap;
+    } now;
 } ex_validate_ctx;
 
-static int ex_validate_collect_cb(uint64_t ds, uint64_t ino, uint64_t off,
-                                    const stm_extent_record *r, void *ctx_) {
-    (void)ds; (void)ino; (void)off;
-    ex_validate_ctx *m = ctx_;
-    if (r->gen > m->max_write_gen) m->max_write_gen = r->gen;
-    if (m->n == m->cap) {
-        if (m->cap > (SIZE_MAX / sizeof *m->records) / 2u) {
-            m->err = STM_ENOMEM;
-            return 1;
-        }
-        size_t new_cap = m->cap == 0 ? 16u : m->cap * 2u;
-        stm_extent_record *nr = realloc(m->records,
-                                            new_cap * sizeof *m->records);
-        if (!nr) { m->err = STM_ENOMEM; return 1; }
-        m->records = nr;
-        m->cap = new_cap;
-    }
-    m->records[m->n++] = *r;
-    return 0;
+static void ex_validate_settle(ex_validate_ctx *m) {
+    if (m->now.max_write_gen > m->max_write_gen) m->max_write_gen = m->now.max_write_gen;
+    m->overlap = m->overlap || m->now.overlap;
+    memset(&m->now, 0, sizeof m->now);
 }
 
-static stm_status ex_validate_cross_records(const ex_validate_ctx *m) {
-    /* O(N²·K²) pairwise — fine for any plausible mount.
-     * Production-grade per-file trees revisits with sorted-merge. */
-    for (size_t i = 0; i < m->n; i++) {
-        const stm_extent_record *a = &m->records[i];
-        for (size_t j = i + 1; j < m->n; j++) {
-            const stm_extent_record *b = &m->records[j];
-            if (a->dataset_id == b->dataset_id && a->ino == b->ino) {
-                if (ranges_overlap(a->off, a->len, b->off, b->len)) {
-                    return STM_ECORRUPT;
-                }
-            }
-            bool any_share = false;
-            for (uint8_t ai = 0; ai < a->n_replicas && !any_share; ai++) {
-                for (uint8_t bi = 0; bi < b->n_replicas; bi++) {
-                    if (a->paddrs[ai] == b->paddrs[bi]) { any_share = true; break; }
-                }
-            }
-            if (!any_share) continue;
-            if (a->n_replicas != b->n_replicas) return STM_ECORRUPT;
-            for (uint8_t ai = 0; ai < a->n_replicas; ai++) {
-                bool found = false;
-                for (uint8_t bi = 0; bi < b->n_replicas; bi++) {
-                    if (a->paddrs[ai] == b->paddrs[bi]) { found = true; break; }
-                }
-                if (!found) return STM_ECORRUPT;
-            }
-            if (a->paddrs[0]  != b->paddrs[0])  return STM_ECORRUPT; /* in the nonce */
-            if (a->gen        != b->gen)        return STM_ECORRUPT;
-            if (a->serial     != b->serial)     return STM_ECORRUPT;
-            if (a->key_id     != b->key_id)     return STM_ECORRUPT;
-            if (a->origin_dataset_id != b->origin_dataset_id) return STM_ECORRUPT;
-            if (a->origin_ino        != b->origin_ino)        return STM_ECORRUPT;
-            if (a->origin_off        != b->origin_off)        return STM_ECORRUPT;
-        }
+static void ex_validate_free(ex_validate_ctx *m) {
+    for (size_t i = 0; i < m->n_parts; i++) free(m->parts[i]);
+    free(m->parts);
+}
+
+/* All that has to be the same in two records that name one write: its blocks, the first of
+ * them in the nonce, and the rest of what its nonce, key and additional data are made of.
+ * The order of the other blocks is nothing. */
+static void ex_write_digest(const stm_extent_record *r, uint8_t out[12]) {
+    uint64_t w[8u + STM_EXTENT_MAX_REPLICAS] = {
+        r->n_replicas, r->len, r->gen, r->serial, r->key_id,
+        r->origin_dataset_id, r->origin_ino, r->origin_off
+    };
+    uint64_t *blocks = w + 8;
+    for (size_t i = 0; i < r->n_replicas; i++) {
+        size_t at = i;
+        for (; at > 1u && blocks[at - 1u] > r->paddrs[i]; at--) blocks[at] = blocks[at - 1u];
+        blocks[at] = r->paddrs[i];
     }
+    stm_blake3_hash h;
+    stm_blake3(w, sizeof w, &h);
+    memcpy(out, h.bytes, 12u);
+}
+
+static stm_status ex_validate_keep(ex_validate_ctx *m, const ex_run *run) {
+    const size_t part = m->n / EX_PART_RUNS;
+    if (part == m->cap_parts) {
+        const size_t cap = part == 0 ? 16u : part * 2u;
+        ex_run **np = ex_check_refused() ? NULL : realloc(m->parts, cap * sizeof *np);
+        if (!np) return STM_ENOMEM;
+        m->parts = np;
+        m->cap_parts = cap;
+    }
+    if (part == m->n_parts) {
+        m->parts[part] = ex_check_refused() ? NULL : malloc(EX_PART_RUNS * sizeof *run);
+        if (!m->parts[part]) return STM_ENOMEM;
+        m->n_parts++;
+    }
+    m->parts[part][m->n++ % EX_PART_RUNS] = *run;
     return STM_OK;
 }
 
+static int ex_validate_record_cb(uint64_t ds, uint64_t ino, uint64_t off,
+                                 const stm_extent_record *r, void *ctx_) {
+    ex_validate_ctx *m = ctx_;
+    if (ds != m->now.ds) {
+        ex_validate_settle(m);
+        m->now.ds = ds;
+        m->now.n = m->n;
+    }
+    /* A walk gives the records by file and by place in it, so one that overlaps any of its
+     * file overlaps the one before it. */
+    if (ino < m->now.ino || (ino == m->now.ino && off < m->now.end)) m->now.overlap = true;
+    m->now.ino = ino;
+    m->now.end = off + r->len;
+    if (r->gen > m->now.max_write_gen) m->now.max_write_gen = r->gen;
+    if (r->n_replicas == 0) return 0;
+    /* A run has the bytes and their tag. The cipher is not known here: the shortest tag. */
+    ex_run run = { .nblocks = (uint32_t)((r->len + STM_AEAD_TAG_LEN_XCHACHA20_SIV
+                                          + STM_UB_SIZE - 1u) / STM_UB_SIZE) };
+    ex_write_digest(r, run.write);
+    for (uint8_t i = 0; i < r->n_replicas; i++) {
+        run.paddr = r->paddrs[i];
+        m->err = ex_validate_keep(m, &run);
+        if (m->err != STM_OK) return 1;
+    }
+    return 0;
+}
+
+static int ex_run_by_block(const void *x, const void *y) {
+    const ex_run *a = x, *b = y;
+    return a->paddr < b->paddr ? -1 : a->paddr > b->paddr;
+}
+
+/* What is left of a sorted part, in a heap with the lowest block of all at its top. */
+typedef struct { const ex_run *at, *end; } ex_part;
+
+static void ex_heap_down(ex_part *h, size_t n, size_t i) {
+    for (;;) {
+        size_t low = 2u * i + 1u;
+        if (low >= n) return;
+        if (low + 1u < n && h[low + 1u].at->paddr < h[low].at->paddr) low++;
+        if (h[i].at->paddr <= h[low].at->paddr) return;
+        const ex_part was = h[i];
+        h[i] = h[low];
+        h[low] = was;
+        i = low;
+    }
+}
+
+/* No two extents of a file overlap, and a block belongs to one write: runs that begin at
+ * one block are of the same write, and no other two have a block in common. */
+static stm_status ex_validate_cross_records(ex_validate_ctx *m) {
+    ex_validate_settle(m);
+    if (m->overlap) return STM_ECORRUPT;
+    if (m->n < 2u) return STM_OK;
+    size_t n = (m->n + EX_PART_RUNS - 1u) / EX_PART_RUNS;
+    ex_part *h = ex_check_refused() ? NULL : malloc(n * sizeof *h);
+    if (!h) return STM_ENOMEM;
+    for (size_t i = 0; i < n; i++) {
+        const size_t has = i + 1u < n ? EX_PART_RUNS : m->n - i * EX_PART_RUNS;
+        qsort(m->parts[i], has, sizeof **m->parts, ex_run_by_block);
+        h[i] = (ex_part){ m->parts[i], m->parts[i] + has };
+    }
+    for (size_t i = n / 2u; i-- > 0;) ex_heap_down(h, n, i);
+
+    stm_status s = STM_OK;
+    const ex_run *last = NULL;
+    while (n != 0) {
+        const ex_run *r = h[0].at++;
+        if (last && r->paddr - last->paddr < last->nblocks &&
+            (r->paddr != last->paddr || memcmp(r->write, last->write, sizeof r->write) != 0)) {
+            s = STM_ECORRUPT;
+            break;
+        }
+        last = r;
+        if (h[0].at == h[0].end) h[0] = h[--n];
+        ex_heap_down(h, n, 0);
+    }
+    free(h);
+    return s;
+}
+
 /* The mount's answer to a dataset whose tree failed its walk: the pool
- * mounts without it (OPEN-BUGS (ca)). What it had collected before the
+ * mounts without it (OPEN-BUGS (ca)). What its records had said before the
  * failure leaves the cross-record check, which covers only trees that
  * walked whole. */
 typedef struct {
@@ -3782,11 +3895,10 @@ static stm_status ex_validate_damaged_cb(uint64_t ds, stm_status why,
     ex_validate_damage_ctx *dc = ctx_;
     stm_status ms = stm_dataset_index_mark_damaged(dc->ds_idx, ds, why);
     if (ms != STM_OK) return ms;
-    size_t w = 0;
-    for (size_t r = 0; r < dc->m->n; r++)
-        if (dc->m->records[r].dataset_id != ds)
-            dc->m->records[w++] = dc->m->records[r];
-    dc->m->n = w;
+    if (dc->m->now.ds == ds) {
+        dc->m->n = dc->m->now.n;
+        memset(&dc->m->now, 0, sizeof dc->m->now);
+    }
     return STM_OK;
 }
 
@@ -3798,26 +3910,20 @@ stm_status stm_extent_index_mount_validate(stm_extent_index *idx) {
         return STM_EINVAL;
     }
 
-    ex_validate_ctx m = { .records = NULL, .n = 0, .cap = 0,
-                            .max_write_gen = 0, .err = STM_OK };
+    ex_validate_ctx m = { .err = STM_OK };
     ex_validate_damage_ctx dmg = { .ds_idx = idx->ds_idx, .m = &m };
-    stm_status ws = ex_global_walk_damage_locked(idx, ex_validate_collect_cb,
+    stm_status ws = ex_global_walk_damage_locked(idx, ex_validate_record_cb,
                                                  &m,
                                                  /*concurrent_retry=*/false,
                                                  ex_validate_damaged_cb,
                                                  &dmg);
     if (ws != STM_OK || m.err != STM_OK) {
-        free(m.records);
+        ex_validate_free(&m);
         must_unlock(&idx->lock);
         return ws != STM_OK ? ws : m.err;
     }
     stm_status vs = ex_validate_cross_records(&m);
-    /* The floor from the records that stayed: a damaged tree's partial
-     * records left with it. */
-    m.max_write_gen = 0;
-    for (size_t r = 0; r < m.n; r++)
-        if (m.records[r].gen > m.max_write_gen) m.max_write_gen = m.records[r].gen;
-    free(m.records);
+    ex_validate_free(&m);
     if (vs != STM_OK) {
         must_unlock(&idx->lock);
         return vs;
@@ -3840,17 +3946,16 @@ stm_status stm_extent_index_verify(const stm_extent_index *idx) {
         return STM_EINVAL;
     }
 
-    ex_validate_ctx ctx = { .records = NULL, .n = 0, .cap = 0,
-                              .max_write_gen = 0, .err = STM_OK };
-    stm_status ws = ex_global_walk_locked(m, ex_validate_collect_cb, &ctx,
+    ex_validate_ctx ctx = { .err = STM_OK };
+    stm_status ws = ex_global_walk_locked(m, ex_validate_record_cb, &ctx,
                                            /*concurrent_retry=*/false);
     if (ws != STM_OK || ctx.err != STM_OK) {
-        free(ctx.records);
+        ex_validate_free(&ctx);
         must_unlock(lock);
         return ws != STM_OK ? ws : ctx.err;
     }
     stm_status vs = ex_validate_cross_records(&ctx);
-    free(ctx.records);
+    ex_validate_free(&ctx);
     must_unlock(lock);
     return vs;
 }
