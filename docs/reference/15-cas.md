@@ -333,14 +333,19 @@ HotColdReplicasDisjoint is enforced at the sync-layer caller via
 `stm_alloc_reserve` rather than inside `stm_cas_insert`. The
 allocator's freshness guarantee (no paddr already in use) gives us
 disjointness vs the extent_idx's HOT replicas without an explicit
-cross-index check at the write.
+cross-index check at the write. That holds on a device that is ONLINE.
+An evacuation frees a block that a chunk goes on naming, and a write may
+get it while the device is being emptied; the chunk is read from its
+other replica (14-extent.md).
 
 **At a mount** the two indices are compared: `sync_name_chunks` gives
 each replica of each chunk, `length` bytes and their tag from its first
 block on, to `stm_extent_index_mount_validate`, and a block that a chunk
 has in common with a hot extent or with another chunk refuses the pool
-with STM_ECORRUPT (14-extent.md). The load's own check asks for equal
-first blocks among the chunks only.
+with STM_ECORRUPT, if it is on an ONLINE device (14-extent.md). The
+load's own check asks for equal first blocks among the chunks only, and
+on every device: `stm_cas_insert` refuses a chunk with the first block of
+another there too.
 
 ## Auto-rehydrate on write
 

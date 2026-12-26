@@ -340,9 +340,11 @@ crash. This is what makes crash recovery simple, and it makes mount **O(all meta
 read again per snapshot; there is no deduplication of the walk.
 
 Of the live trees it also asks that no two extents of a file overlap, and of them and the cold chunks that no block
-belongs to two writes. A block of hot data that only a snapshot still names is not in this. For the check it holds 24 bytes in RAM for
-each run of blocks that a record or a chunk names: 48 MB for two million files of one extent, checked in 0.5 s (*measured*, M2), and at most some
-380 MB for the 2 GiB of metadata of a 64 GiB volume without replicas or clones (*derived*: 121 records to a node). A clone's
+belongs to two writes. A block of hot data that only a snapshot still names is not in this, nor any block of a device
+that is not online: an evacuation frees what it has copied and rewrites no record. For the check it holds 24 bytes in
+RAM for each run of blocks that a record or a chunk names: 48 MB for two million files of one extent, checked in 0.5 s
+(*measured*, M2), and at most some 380 MB for the 2 GiB of metadata of a 64 GiB volume without replicas or clones
+(*derived*: 121 records to a node). A clone's
 records are asked about again: as much once more for each.
 
 ### 6.4 When data becomes durable

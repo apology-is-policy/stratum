@@ -1756,7 +1756,7 @@ STM_TEST(ex_validate_refuses_records_that_share_a_block_and_differ) {
         }
         STM_ASSERT_OK(stm_extent_put_for_test(idx, &b));
         STM_ASSERT_ERR(stm_extent_index_verify(idx), STM_ECORRUPT);
-        STM_ASSERT_ERR(stm_extent_index_mount_validate(idx, NULL, NULL), STM_ECORRUPT);
+        STM_ASSERT_ERR(stm_extent_index_mount_validate(idx, UINT64_MAX, NULL, NULL), STM_ECORRUPT);
     }
     stm_extent_record c = a;                    /* whole again, and one record more */
     c.ino = 2u;
@@ -1911,7 +1911,7 @@ STM_TEST(ex_validate_answers_as_all_pairs_do) {
         const size_t part = DRAW(6);
         stm_extent_set_check_part_for_test(part);
         const stm_status s = stm_extent_index_verify(idx);
-        const stm_status at_mount = stm_extent_index_mount_validate(idx, ex_name_others, &o);
+        const stm_status at_mount = stm_extent_index_mount_validate(idx, UINT64_MAX, ex_name_others, &o);
         if (s != (clash ? STM_ECORRUPT : STM_OK) || at_mount != (clash_at_mount ? STM_ECORRUPT : STM_OK)) {
             fprintf(stderr, "set %u of %u extents and %u others, parts of %zu: the check says %d, at a mount %d, all pairs %s and %s\n",
                     set, extents, n - extents, part, (int)s, (int)at_mount,
@@ -1967,7 +1967,7 @@ STM_TEST(ex_validate_without_memory_says_so) {
         for (unsigned nth = 1;; nth++) {
             stm_extent_refuse_check_memory_for_test(nth);
             const stm_status s = how == 0 ? stm_extent_index_verify(idx)
-                                          : stm_extent_index_mount_validate(idx, ex_name_others, &o);
+                                          : stm_extent_index_mount_validate(idx, UINT64_MAX, ex_name_others, &o);
             stm_extent_refuse_check_memory_for_test(0);
             if (s == STM_OK) break;
             STM_ASSERT_ERR(s, STM_ENOMEM);
@@ -2007,12 +2007,39 @@ STM_TEST(ex_validate_asks_the_blocks_of_others_too) {
         ex_others o = { .r = named, .n = of[i].block[1] ? 2u : 1u, .idx = idx, .end = STM_EIO };
         uint64_t txg = 0;
         const stm_status early = of[i].len[0] > UINT32_MAX ? STM_ECORRUPT : STM_EIO;
-        STM_ASSERT_ERR(stm_extent_index_mount_validate(idx, ex_name_others, &o), early);
+        STM_ASSERT_ERR(stm_extent_index_mount_validate(idx, UINT64_MAX, ex_name_others, &o), early);
         o.end = STM_OK;
-        STM_ASSERT_EQ(stm_extent_index_mount_validate(idx, ex_name_others, &o), of[i].want);
+        STM_ASSERT_EQ(stm_extent_index_mount_validate(idx, UINT64_MAX, ex_name_others, &o), of[i].want);
         STM_ASSERT_OK(stm_extent_index_current_txg(idx, &txg));
         STM_ASSERT_EQ(txg, of[i].want == STM_OK ? (uint64_t)7 : (uint64_t)5);
-        STM_ASSERT_OK(stm_extent_index_mount_validate(idx, NULL, NULL));
+        STM_ASSERT_OK(stm_extent_index_mount_validate(idx, UINT64_MAX, NULL, NULL));
+        ex_test_idx_close(idx);
+    }
+}
+
+/* The blocks of a device that is not asked are no matter, a record's or another's. */
+STM_TEST(ex_validate_asks_the_devices_it_is_told_to) {
+    for (uint64_t dev = 0; dev < 70u; dev += 1u + 61u * (dev == 1u)) {       /* 0, 1, 63 to 69 */
+        const uint64_t at = dev << 48 | 100u, bit = dev < 64u ? 1ull << dev : 0u;
+        stm_extent_index *idx = ex_test_idx(5);
+        const stm_extent_record a = ex_lone(1u, 1u, 0u, at, 5u), b = ex_lone(1u, 2u, 0u, at + 1u, 7u);
+        const stm_extent_record twice[2] = { b, b };
+        const stm_extent_record elsewhere = ex_lone(1u, 3u, 0u, 2ull << 48 | 100u, 5u);
+        STM_ASSERT_OK(stm_extent_put_for_test(idx, &a));
+        STM_ASSERT_OK(stm_extent_put_for_test(idx, &elsewhere));
+        ex_others o = { .r = twice, .n = 2u };
+        for (int by_other = 1; by_other >= 0; by_other--) {
+            if (!by_other) { STM_ASSERT_OK(stm_extent_put_for_test(idx, &b)); o.n = 0; }
+            STM_ASSERT_EQ(stm_extent_index_mount_validate(idx, ~bit, ex_name_others, &o),
+                          bit ? STM_OK : STM_ECORRUPT);
+            STM_ASSERT_ERR(stm_extent_index_mount_validate(idx, bit, ex_name_others, &o), STM_ECORRUPT);
+        }
+        STM_ASSERT_ERR(stm_extent_index_verify(idx), STM_ECORRUPT);
+        o = (ex_others){ .r = &elsewhere, .n = 1u };     /* the others are asked all the same */
+        if (bit) STM_ASSERT_ERR(stm_extent_index_mount_validate(idx, ~bit, ex_name_others, &o), STM_ECORRUPT);
+        uint64_t txg = 0;
+        STM_ASSERT_OK(stm_extent_index_current_txg(idx, &txg));
+        STM_ASSERT_EQ(txg, bit ? (uint64_t)7 : (uint64_t)5);
         ex_test_idx_close(idx);
     }
 }
@@ -2048,7 +2075,7 @@ STM_TEST(ex_validate_leaves_out_what_a_damaged_tree_said) {
         if (leg == 3) STM_ASSERT_OK(stm_extent_put_for_test(idx, &cold));
         stm_extent_set_check_part_for_test(2u);
         if (damaged) stm_extent_fail_walk_at_for_test(3u, fails_at, STM_ECORRUPT);
-        STM_ASSERT_EQ(stm_extent_index_mount_validate(idx, ex_name_others, &o),
+        STM_ASSERT_EQ(stm_extent_index_mount_validate(idx, UINT64_MAX, ex_name_others, &o),
                       clash ? STM_ECORRUPT : STM_OK);
         STM_ASSERT_EQ(stm_dataset_index_damaged(ex_g_fx_ds_idx, 3u), damaged);
         if (!clash) {

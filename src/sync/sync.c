@@ -4584,6 +4584,22 @@ static stm_status sync_name_chunks(void *cas_idx, stm_extent_run_fn name, void *
     return s != STM_OK ? s : c.err;
 }
 
+/* The devices whose blocks belong to one write each, for the same check. An evacuation
+ * frees what it has copied and rewrites no record, and writes go on to the device
+ * meanwhile: on one that is being emptied, or has left, two records may name a block.
+ * The allocator of a FAULTED one is in no commit, so after a mount it may give out what
+ * records name. */
+static uint64_t sync_devices_asked(const stm_pool *p)
+{
+    _Static_assert(STM_POOL_DEVICES_MAX <= 64u, "a bit for each device");
+    uint64_t asked = 0;
+    for (uint16_t i = 0; i < STM_POOL_DEVICES_MAX; i++) {
+        const stm_pool_device *d = stm_pool_device_info(p, i);
+        if (d && d->state == STM_DEV_STATE_ONLINE) asked |= UINT64_C(1) << i;
+    }
+    return asked;
+}
+
 /* stm_sync_open_ex, and with `dead` stm_sync_open_dead up to its claim:
  * the slots of `dead` FAULTED, the session writable. */
 static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
@@ -5051,6 +5067,7 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
          * DAMAGED and the pool mounts without it. */
         /* After the content index, whose chunks' blocks are in it too. */
         stm_status mv = stm_extent_index_mount_validate(s2->extent_idx,
+                                                        sync_devices_asked(p),
                                                         sync_name_chunks,
                                                         s2->cas_idx);
         if (mv != STM_OK) { stm_sync_close(s2); return mv; }

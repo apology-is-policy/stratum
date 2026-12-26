@@ -1393,7 +1393,9 @@ typedef stm_status (*stm_extent_others_fn)(void *ctx, stm_extent_run_fn name, vo
  *     (SharedReplicasAreCohabit): the same blocks, length, gen, serial, key
  *     and origin. A COLD record names no block. Those of its data are in
  *     this through `others` (NULL for none): each run that it names is a
- *     write of its own, which has a block in common with no other;
+ *     write of its own, which has a block in common with no other. Only
+ *     the blocks of the devices in `devices` are asked, bit n for device
+ *     n, and those of any device past 63;
  *   - Length / origin / off+len-overflow per-record invariants from
  *     ex_decode_value.
  *
@@ -1416,7 +1418,7 @@ typedef stm_status (*stm_extent_others_fn)(void *ctx, stm_extent_run_fn name, vo
  * index's lock.
  */
 STM_MUST_USE
-stm_status stm_extent_index_mount_validate(stm_extent_index *idx,
+stm_status stm_extent_index_mount_validate(stm_extent_index *idx, uint64_t devices,
                                            stm_extent_others_fn others,
                                            void *others_ctx);
 

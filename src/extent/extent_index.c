@@ -3742,6 +3742,7 @@ typedef struct {
     size_t     n;               /* runs, in the parts in order */
     uint64_t   max_write_gen;
     bool       overlap;         /* two extents of a file do */
+    uint64_t   devices;         /* whose blocks are asked: a bit for each */
     stm_status err;
     /* Of the dataset that is walked now. It counts once that has been walked whole. */
     struct {
@@ -3783,6 +3784,8 @@ static void ex_write_digest(const stm_extent_record *r, uint8_t out[12]) {
 }
 
 static stm_status ex_validate_keep(ex_validate_ctx *m, const ex_run *run) {
+    const uint16_t dev = stm_paddr_device(run->paddr);
+    if (dev < 64u && (m->devices >> dev & 1u) == 0) return STM_OK;
     const size_t part = m->n / EX_PART_RUNS;
     if (part == m->cap_parts) {
         const size_t cap = part == 0 ? 16u : part * 2u;
@@ -3919,11 +3922,11 @@ static stm_status ex_validate_damaged_cb(uint64_t ds, stm_status why,
     return STM_OK;
 }
 
-stm_status stm_extent_index_mount_validate(stm_extent_index *idx,
+stm_status stm_extent_index_mount_validate(stm_extent_index *idx, uint64_t devices,
                                            stm_extent_others_fn others,
                                            void *others_ctx) {
     if (!idx) return STM_EINVAL;
-    ex_validate_ctx m = { .err = STM_OK };
+    ex_validate_ctx m = { .devices = devices, .err = STM_OK };
     /* Before the lock: they have locks of their own. */
     if (others) {
         const stm_status os = others(others_ctx, ex_validate_other, &m);
@@ -3974,7 +3977,7 @@ stm_status stm_extent_index_verify(const stm_extent_index *idx) {
         return STM_EINVAL;
     }
 
-    ex_validate_ctx ctx = { .err = STM_OK };
+    ex_validate_ctx ctx = { .devices = UINT64_MAX, .err = STM_OK };
     stm_status ws = ex_global_walk_locked(m, ex_validate_record_cb, &ctx,
                                            /*concurrent_retry=*/false);
     if (ws != STM_OK || ctx.err != STM_OK) {
