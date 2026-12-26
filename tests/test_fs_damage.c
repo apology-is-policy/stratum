@@ -13,6 +13,8 @@
 #include <stratum/bootstrap.h>
 #include <stratum/btree_engine.h>
 #include <stratum/dataset.h>
+#include <stratum/extent.h>
+#include <stratum/extent_testing.h>
 #include <stratum/fs.h>
 #include <stratum/fs_testing.h>
 #include <stratum/inode.h>
@@ -899,5 +901,53 @@ STM_TEST(fs_damage_after_the_mount_spares_the_other_datasets_writes)
     unlink(g_tmp_path);
     unlink(g_key_path);
 }
+
+/* The record of a file of two blocks is moved on to a block of another file's two: to the
+ * first, or to the second, where the two runs begin apart. Which of the two files is right
+ * nobody can say, so no mount takes the volume, a read-only one neither. */
+enum { DMG_NOT_MOVED, DMG_ON_THE_FIRST, DMG_ON_THE_SECOND };
+
+static void dmg_one_block_in_two_files(int moved)
+{
+    static uint8_t data[8192];
+    dmg_pool_ids id;
+    dmg_build("fs_twice", 0, &id);
+    stm_status ms = STM_OK;
+    stm_fs *fs = dmg_mount(false, &ms);
+    STM_ASSERT_OK(ms);
+    if (!fs) return;
+    memset(data, 'C', sizeof data);
+    STM_ASSERT_OK(stm_fs_write(fs, id.b, id.fc, 0, data, sizeof data));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    memset(data, 'D', sizeof data);
+    STM_ASSERT_OK(stm_fs_write(fs, id.b, id.fd, 0, data, sizeof data));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    stm_extent_index *idx = stm_sync_extent_index(stm_fs_sync_for_test(fs));
+    stm_extent_record c, d;
+    STM_ASSERT_OK(stm_extent_lookup_at(idx, id.b, id.fc, 0, &c));
+    STM_ASSERT_OK(stm_extent_lookup_at(idx, id.b, id.fd, 0, &d));
+    STM_ASSERT_EQ(c.len, (uint64_t)sizeof data);
+    if (moved != DMG_NOT_MOVED) d.paddrs[0] = c.paddrs[0] + (moved == DMG_ON_THE_SECOND);
+    raw_claim(fs, id.b, 4u, 4u);
+    STM_ASSERT_OK(stm_extent_put_for_test(idx, &d));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+
+    for (int read_only = 0; read_only < 2; read_only++) {
+        fs = dmg_mount(read_only != 0, &ms);
+        STM_ASSERT_EQ(ms, moved == DMG_NOT_MOVED ? STM_OK : STM_ECORRUPT);
+        STM_ASSERT((fs != NULL) == (moved == DMG_NOT_MOVED));
+        if (!fs) continue;
+        STM_ASSERT_EQ(stm_fs_damaged_count(fs), 0u);
+        STM_ASSERT(dmg_reads(fs, id.b, id.fd, data, 64));
+        STM_ASSERT_OK(stm_fs_unmount(fs));
+    }
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
+STM_TEST(fs_two_files_on_blocks_of_their_own_mount) { dmg_one_block_in_two_files(DMG_NOT_MOVED); }
+STM_TEST(fs_two_files_on_one_first_block_do_not_mount) { dmg_one_block_in_two_files(DMG_ON_THE_FIRST); }
+STM_TEST(fs_two_files_whose_runs_overlap_do_not_mount) { dmg_one_block_in_two_files(DMG_ON_THE_SECOND); }
 
 STM_TEST_MAIN("fs_damage")

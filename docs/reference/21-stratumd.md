@@ -111,6 +111,9 @@ actually accept()'ing) — they're NOT part of the deployment surface.
 ```
 1. Validate opts.
 2. Mount fs (stm_fs_mount + opts->keyfile_* / opts->janus_socket).
+   A refused mount gets a stderr line saying why, where its status tells
+   (say_why_mount_failed): among them STM_ECORRUPT, a volume whose records
+   contradict each other or cannot be read.
    A pool that mounted without a DAMAGED dataset (OPEN-BUGS (ca),
    12-dataset) gets one stderr line naming the count, then one per
    dataset (`dataset <id> (<name>): <reason> (rc=<status>)`, the reason

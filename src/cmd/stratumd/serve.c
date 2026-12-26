@@ -2039,6 +2039,11 @@ static void say_why_mount_failed(const stm_stratumd_opts *opts, stm_status rc)
         fprintf(stderr, "stratumd: %s takes no writes: it can be served read-only\n", opts->fs_path);
         return;
     }
+    if (rc == STM_ECORRUPT) {
+        fprintf(stderr, "stratumd: %s is damaged: some of its records contradict each other or "
+                        "cannot be read, so it is not served\n", opts->fs_path);
+        return;
+    }
     if (rc != STM_EBADTAG && rc != STM_ENOTSUPPORTED) return;
     if (opts->keyfile_path && opts->keyfile_passphrase) {
         stm_hybrid_keys keys;
