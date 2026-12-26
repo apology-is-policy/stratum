@@ -75,8 +75,8 @@ static stm_status do_request(thyla_bdev *d, uint64_t lba,
   2.1): the device MUST re-initialise all state, **dropping any in-flight
   request and resetting its avail/used idx to 0**; it then zeroes the ring
   page and rebuilds the descriptor chain before QUEUE_READY and DRIVER_OK
-  (below). `avail_idx` resets to 0 to match. The MMIO bank + DMA mappings persist (claimed once at open, invariant
-  B-6); **only the device-side state machine + the rings reset** — the data DMA
+  (below). `avail_idx` resets to 0 to match. The disk's page of the MMIO bank and the DMA
+  mappings persist (claimed once at open, invariant B-6); **only the device-side state machine + the rings reset** — the data DMA
   buffer (`THYLA_DATA_USER_VA`) is untouched, so a re-submit re-uses its bytes.
 - **`do_request`** is the bounded-retry wrapper:
   ```c

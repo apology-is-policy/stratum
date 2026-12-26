@@ -2031,6 +2031,14 @@ static void say_why_mount_failed(const stm_stratumd_opts *opts, stm_status rc)
                         "passphrase given for a key without one, or the reverse\n", opts->fs_path);
         return;
     }
+    if (rc == STM_ENODEV) {
+        fprintf(stderr, "stratumd: there is no disk at %s\n", opts->fs_path);
+        return;
+    }
+    if (rc == STM_EROFS) {
+        fprintf(stderr, "stratumd: %s takes no writes: it can be served read-only\n", opts->fs_path);
+        return;
+    }
     if (rc != STM_EBADTAG && rc != STM_ENOTSUPPORTED) return;
     if (opts->keyfile_path && opts->keyfile_passphrase) {
         stm_hybrid_keys keys;
