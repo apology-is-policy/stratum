@@ -38,6 +38,7 @@
 #include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
@@ -1596,6 +1597,23 @@ static void pool_after(const stay_fix *f, const char *name, bool *has, bool *gon
     STM_ASSERT_OK(stm_fs_unmount(fs));
 }
 
+/* The clock that this program and the daemon in it ask: the wall clock can be told to be
+ * behind. What a condition variable compares a deadline with is the kernel's own. */
+static _Atomic int g_wall_behind_s;
+int clock_gettime(clockid_t id, struct timespec *ts)
+{
+#if defined(__APPLE__)
+    const uint64_t ns = clock_gettime_nsec_np(id);
+    if (ns == 0u) return -1;
+    ts->tv_sec  = (time_t)(ns / 1000000000ull);
+    ts->tv_nsec = (long)(ns % 1000000000ull);
+#else
+    if (syscall(SYS_clock_gettime, id, ts) != 0) return -1;
+#endif
+    if (id == CLOCK_REALTIME) ts->tv_sec -= atomic_load(&g_wall_behind_s);
+    return 0;
+}
+
 /* Where a request stands while the daemon is at work on it. */
 static atomic_bool g_park, g_parked;
 static void park_mkdir(uint8_t type)
@@ -1783,11 +1801,12 @@ static void ask_and_never_read(int fd)
 /* A client that reads none of its answers, or sends half a request, has the grace
  * and no more. That the whole of it is used shows that a request is in hand until
  * its answer is written, and from its first bytes. */
-STM_TEST(p9_socket_a_stop_gives_a_stuck_client_its_grace_and_no_more) {
-    for (int leg = 0; leg < 4; leg++) {
+static void stuck_client_has_its_grace(int leg, int legs, bool one_descriptor)
+{
+    for (; leg < legs; leg++) {
         const bool half = leg >= 2;
         stay_fix f;
-        stay_start(&f, stay_workers[leg % 2]);
+        stay_start_as(&f, stay_workers[leg % 2], one_descriptor);
         int fd = stay_client(f.fs_sock);
         if (half) {
             uint8_t buf[64];
@@ -1808,6 +1827,23 @@ STM_TEST(p9_socket_a_stop_gives_a_stuck_client_its_grace_and_no_more) {
         STM_ASSERT_TRUE(has);
         stay_cleanup(&f);
     }
+}
+
+STM_TEST(p9_socket_a_stop_gives_a_stuck_client_its_grace_and_no_more) {
+    stuck_client_has_its_grace(0, 4, true);
+}
+
+/* The grace is not the wall clock's. A daemon that asked it here would have a deadline
+ * long past by the time it waits, as after a step forward while it stops. */
+STM_TEST(p9_socket_a_step_of_the_wall_clock_does_not_cut_the_grace) {
+    struct timespec before, after;
+    STM_ASSERT_EQ(clock_gettime(CLOCK_REALTIME, &before), 0);
+    atomic_store(&g_wall_behind_s, 3600);
+    STM_ASSERT_EQ(clock_gettime(CLOCK_REALTIME, &after), 0);
+    STM_ASSERT_TRUE(after.tv_sec <= before.tv_sec - 3590);
+    stuck_client_has_its_grace(2, 4, true);
+    stuck_client_has_its_grace(0, 2, false);
+    atomic_store(&g_wall_behind_s, 0);
 }
 #endif
 
