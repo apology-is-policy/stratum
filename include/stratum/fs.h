@@ -1116,6 +1116,11 @@ stm_status stm_fs_unlink_anon(stm_fs *fs, uint64_t dataset_id,
 STM_MUST_USE
 stm_status stm_fs_open_ref(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
                            uint64_t gen, struct stm_inode_value *out_value);
+
+/* True where every write to `ino` is STM_EROFS: on a read-only mount, and in
+ * a snapshot's view (a .snaps inode). An open for writing is refused there,
+ * as POSIX has it. False says nothing of a full or a failing pool. */
+bool stm_fs_never_writable(const stm_fs *fs, uint64_t ino);
 void stm_fs_open_unref(stm_fs *fs, uint64_t dataset_id, uint64_t ino);
 
 /* ========================================================================= */

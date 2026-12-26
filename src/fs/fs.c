@@ -9144,6 +9144,12 @@ stm_status stm_fs_open_ref(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
     return s;
 }
 
+bool stm_fs_never_writable(const stm_fs *fs, uint64_t ino)
+{
+    return fs && (atomic_load_explicit(&fs->read_only, memory_order_acquire) ||
+                  fs_ino_is_synth(ino));
+}
+
 void stm_fs_open_unref(stm_fs *fs, uint64_t dataset_id, uint64_t ino)
 {
     if (!fs) return;                    /* a snapshot's file has no count */

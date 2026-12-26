@@ -2457,6 +2457,14 @@ static stm_status h_lopen(stm_9p_server *s,
         goto phase_c;
     }
 
+    /* A file that no write can reach is not opened for one: the client
+     * learns it here, before it has bytes to lose. */
+    if (accmode != STM_9P_O_RDONLY && (mode & 0170000u) == 0100000u &&
+        stm_fs_never_writable(s->fs, ino)) {
+        ecode = STM_9P_ECODE_EROFS;
+        goto phase_c;
+    }
+
     /* O_TRUNC on a regular file: truncate to 0. Refused on dirs +
      * symlinks. POSIX-correct error mapping (R128 P1-1 — user-reported
      * 2026-05-08 status=-22 confusion when copying a host file to a

@@ -7636,6 +7636,70 @@ static uint8_t qt_readdir(stm_9p_server *s, uint32_t fid, uint64_t offset,
     return type;
 }
 
+/* The Rlerror a Tlopen of `fid` answers, 0 for an Rlopen. */
+static uint32_t lopen_ecode(stm_9p_server *s, uint32_t fid, uint32_t flags)
+{
+    uint8_t req[64], resp[256];
+    uint32_t rlen = 0;
+    uint32_t sz = build_tlopen(req, 3, fid, flags);
+    STM_ASSERT_OK(stm_9p_server_handle(s, req, sz, resp, sizeof resp, &rlen));
+    if (resp[4] == STM_9P_RLOPEN) return 0;
+    STM_ASSERT_EQ(resp[4], STM_9P_RLERROR);
+    return load_u32(resp + 7);
+}
+
+/* An open for writing answers EROFS where no write can reach the file: on
+ * a read-only mount, and in a snapshot's view on any. A read opens, and a
+ * directory keeps its own answer. The same opens on a writable mount are
+ * the control. */
+STM_TEST(p9_lopen_for_writing_where_nothing_is_written_is_erofs) {
+    static const uint32_t writes[] = {
+        STM_9P_O_WRONLY, STM_9P_O_RDWR, STM_9P_O_WRONLY | STM_9P_O_TRUNC,
+        STM_9P_O_RDWR | STM_9P_O_APPEND,
+    };
+    make_tmp("9p_lopen_erofs");
+    stm_fs_format_opts fopts = default_format_opts();
+    STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
+    for (int ro = 0; ro < 2; ro++) {
+        stm_fs_mount_opts mopts = rw_mount_opts();
+        mopts.read_only = ro != 0;
+        stm_fs *fs = NULL;
+        STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+        if (!ro) {
+            uint64_t root = 0, snap = 0;
+            p9_alloc_root_dir(fs, &root);
+            (void)mk_file(fs, root, "f");
+            STM_ASSERT_OK(stm_fs_commit(fs));
+            STM_ASSERT_OK(stm_fs_create_snapshot(fs, 1, "s", 1, &snap));
+        }
+        stm_9p_server *s = make_server(fs);
+        do_version_attach(s, 100);
+        for (uint32_t k = 0; k < sizeof writes / sizeof writes[0]; k++) {
+            walk_to(s, 100, 110 + k, "f");
+            STM_ASSERT_EQ(lopen_ecode(s, 110 + k, writes[k]),
+                          ro ? STM_9P_ECODE_EROFS : 0u);
+        }
+        walk_to(s, 100, 120, "f");
+        STM_ASSERT_EQ(lopen_ecode(s, 120, STM_9P_O_RDONLY), 0u);
+        STM_ASSERT_EQ(lopen_ecode(s, 100, STM_9P_O_WRONLY),
+                      STM_9P_ECODE_EISDIR);
+
+        const char *v[] = { ".snaps", "s", "f" };
+        uint64_t p[3] = { 0, 0, 0 };
+        uint16_t n = 0;
+        uint32_t ec = 0;
+        STM_ASSERT_EQ(qt_walk(s, 100, 130, 3, v, p, &n, &ec), STM_9P_RWALK);
+        STM_ASSERT_EQ(qt_walk(s, 100, 131, 3, v, p, &n, &ec), STM_9P_RWALK);
+        STM_ASSERT_EQ(lopen_ecode(s, 130, STM_9P_O_WRONLY),
+                      STM_9P_ECODE_EROFS);
+        STM_ASSERT_EQ(lopen_ecode(s, 131, STM_9P_O_RDONLY), 0u);
+        stm_9p_server_destroy(s);
+        STM_ASSERT_OK(stm_fs_unmount(fs));
+    }
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
 /* A frozen ino of 2^32 or more has no snapshot-view qid: a walk to it
  * answers EOVERFLOW, and a listing gives the entries before it, then
  * answers EOVERFLOW at it, never a listing that silently leaves it out. */
