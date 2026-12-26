@@ -34,6 +34,7 @@
 #include <stratum/cas.h>
 #include <stratum/crypto.h>
 #include <stratum/extent.h>
+#include <stratum/extent_testing.h>
 #include <stratum/hash.h>
 #include <stratum/keyfile.h>
 #include <stratum/pool.h>
@@ -111,6 +112,9 @@ static void close_bdevs(stm_bdev *bds[NDEV])
     for (size_t i = 0; i < NDEV; i++) stm_bdev_close(bds[i]);
 }
 
+/* The state that make_multi_pool gives device 1. */
+static stm_device_state g_second_state = STM_DEV_STATE_ONLINE;
+
 static stm_pool *make_multi_pool(stm_bdev *bds[NDEV])
 {
     stm_pool_open_opts opts;
@@ -124,7 +128,7 @@ static stm_pool *make_multi_pool(stm_bdev *bds[NDEV])
         opts.devices[i].size_bytes = g_dev_bytes;
         opts.devices[i].role       = STM_DEV_ROLE_DATA;
         opts.devices[i].class_     = STM_DEV_CLASS_SSD;
-        opts.devices[i].state      = STM_DEV_STATE_ONLINE;
+        opts.devices[i].state      = i == 1 ? g_second_state : STM_DEV_STATE_ONLINE;
         opts.devices[i].bdev       = bds[i];
     }
     stm_pool *p = NULL;
@@ -14283,6 +14287,119 @@ static void reopen_mirror_pool(stm_bdev *bds[NDEV], stm_alloc *as[NDEV],
     at[0] = STM_OK;
     for (size_t i = 1; i < NDEV; i++)
         at[i] = stm_sync_attach_alloc(*s, (uint16_t)i, as[i]);
+}
+
+/* An evacuation frees the blocks it has copied and rewrites no record, and writes go on to
+ * the device meanwhile. So a record there, or a chunk, can name blocks that another file's
+ * write has. The pool opens all the same, while the device is emptied and when it has left,
+ * and both files read by their other replicas. On a device that stays, the same blocks in
+ * two records refuse the pool; where that device is missing, nobody asks. So they do on one
+ * that is DEGRADED, OFFLINE or in no state: it is written and committed as an ONLINE one. */
+static void evacuated_blocks_leg(const char *tag, bool cold, bool leaves, stm_device_state second) {
+    enum { K = 4096 };
+    static uint8_t e_was[K], f_was[5 * K], back[5 * K];
+    const size_t f_len = cold ? 5u * K : 3u * K;
+    memset(e_was, 'E', sizeof e_was);
+    for (size_t i = 0; i < sizeof f_was; i++) f_was[i] = (uint8_t)(0x5Au ^ (i * 7u));
+    stm_bdev *bds[NDEV] = {0};
+    stm_alloc *as[NDEV] = {0};
+    stm_pool *pool = NULL; stm_sync *s = NULL;
+    g_second_state = second;
+    setup_mirror_pool(2, tag, bds, as, &pool, &s);
+    g_second_state = STM_DEV_STATE_ONLINE;
+    stm_extent_record e, f;
+    STM_ASSERT_OK(stm_sync_write_extent(s, 1, 2, 0, f_was, K));     /* makes room before E */
+    STM_ASSERT_OK(stm_sync_write_extent(s, 1, 1, 0, e_was, K));
+    STM_ASSERT_OK(stm_extent_lookup_at(stm_sync_extent_index(s), 1, 1, 0, &e));
+    uint64_t named = e.paddrs[1];
+    if (cold) {
+        stm_cas_record chunk;
+        STM_ASSERT_OK(stm_sync_commit(s));
+        STM_ASSERT_OK(stm_sync_migrate_to_cold(s, 1, 1));
+        STM_ASSERT_OK(stm_extent_lookup_at(stm_sync_extent_index(s), 1, 1, 0, &e));
+        STM_ASSERT_EQ(e.kind, STM_EXTENT_KIND_COLD);
+        STM_ASSERT_OK(stm_cas_lookup(stm_sync_cas_index(s), e.content_hash, &chunk));
+        named = chunk.paddrs[1];
+    }
+    STM_ASSERT_EQ(stm_paddr_device(named), 1u);
+    bool changed = false;
+    STM_ASSERT_OK(stm_sync_truncate(s, 1, 2, 0, &changed));
+    for (int i = 0; i < 3; i++) STM_ASSERT_OK(stm_sync_commit(s));
+    uint64_t was = 0, is = 0;
+    if (leaves) {
+        STM_ASSERT_OK(stm_pool_begin_evacuation(pool, 1, 2));
+        STM_ASSERT_OK(stm_sync_commit(s));
+        stm_status es;
+        do es = stm_sync_evacuation_step(s, 1, 2, &was, &is); while (es == STM_OK);
+        STM_ASSERT_ERR(es, STM_ENOENT);
+        for (int i = 0; i < 2; i++) STM_ASSERT_OK(stm_sync_commit(s));
+    }
+    STM_ASSERT_OK(stm_sync_write_extent(s, 1, 3, 0, f_was, f_len));
+    STM_ASSERT_OK(stm_extent_lookup_at(stm_sync_extent_index(s), 1, 3, 0, &f));
+    if (!leaves) {
+        f.paddrs[1] = named - 1u;
+        STM_ASSERT_OK(stm_extent_put_for_test(stm_sync_extent_index(s), &f));
+    }
+    STM_ASSERT(f.paddrs[1] < named && named <= f.paddrs[1] + f_len / K);
+    STM_ASSERT_OK(stm_sync_commit(s));
+
+    for (int gone = 0; gone < 2; gone++) {
+        stm_pool_open_opts po;
+        uint64_t auth = 0;
+        teardown_mirror_pool_keep(bds, as, pool, s);
+        s = NULL;
+        for (size_t i = 0; i < NDEV; i++) {
+            stm_bdev_open_opts bo = stm_bdev_open_opts_default();
+            bo.read_only = !leaves && gone;     /* nothing else opens without a device */
+            STM_ASSERT_OK(stm_bdev_open(g_paths[i], &bo, &bds[i]));
+        }
+        STM_ASSERT_OK(stm_sync_scan_roster(bds, NDEV, NULL, &po, &auth));
+        if (!leaves && gone) {
+            po.devices[1].bdev = NULL;
+            po.devices[1].state = STM_DEV_STATE_FAULTED;
+        }
+        STM_ASSERT_OK(stm_pool_open(&po, &pool));
+        for (size_t i = 0; i < NDEV; i++) {
+            STM_ASSERT_OK(stm_alloc_open_blank(bds[i], &as[i]));
+            STM_ASSERT_OK(stm_alloc_set_device_id(as[i], (uint16_t)i));
+        }
+        STM_ASSERT_EQ(stm_sync_open(pool, as[0], make_wk(), NULL, NULL, &s),
+                      leaves || gone ? STM_OK : STM_ECORRUPT);
+        STM_ASSERT_EQ(stm_pool_device_info(pool, 1)->state,
+                      leaves ? (gone ? STM_DEV_STATE_REMOVED : STM_DEV_STATE_EVACUATING)
+                             : (gone ? STM_DEV_STATE_FAULTED : second));
+        if (!s) continue;
+        size_t got = 0;
+        STM_ASSERT_OK(stm_sync_read_extent(s, 1, 1, 0, back, sizeof back, &got));
+        STM_ASSERT(got == K && memcmp(back, e_was, K) == 0);
+        STM_ASSERT_OK(stm_sync_read_extent(s, 1, 3, 0, back, sizeof back, &got));
+        STM_ASSERT(got == f_len && memcmp(back, f_was, f_len) == 0);
+        if (gone) break;
+        for (uint16_t i = 1; i < NDEV; i++) STM_ASSERT_OK(stm_sync_attach_alloc(s, i, as[i]));
+        stm_status es;
+        do es = stm_sync_evacuation_step(s, 1, 2, &was, &is); while (es == STM_OK);
+        STM_ASSERT_ERR(es, STM_ENOENT);
+        STM_ASSERT_OK(stm_sync_commit(s));
+        STM_ASSERT_OK(stm_sync_finish_evacuation(s, 1));
+        STM_ASSERT_OK(stm_sync_commit(s));
+    }
+    teardown_mirror_pool(bds, as, pool, s);
+}
+
+STM_TEST(sync_multi_a_pool_opens_with_blocks_freed_by_an_evacuation_in_two_records) {
+    evacuated_blocks_leg("evac_hot", false, true, STM_DEV_STATE_ONLINE);
+}
+STM_TEST(sync_multi_a_pool_opens_with_blocks_freed_by_an_evacuation_in_a_chunk_too) {
+    evacuated_blocks_leg("evac_cold", true, true, STM_DEV_STATE_ONLINE);
+}
+STM_TEST(sync_multi_the_same_blocks_on_a_device_that_stays_refuse_the_pool) {
+    evacuated_blocks_leg("evac_not", false, false, STM_DEV_STATE_ONLINE);
+    evacuated_blocks_leg("evac_nocold", true, false, STM_DEV_STATE_ONLINE);
+}
+STM_TEST(sync_multi_the_same_blocks_on_a_degraded_device_refuse_the_pool) {
+    evacuated_blocks_leg("evac_deg", false, false, STM_DEV_STATE_DEGRADED);
+    evacuated_blocks_leg("evac_off", true, false, STM_DEV_STATE_OFFLINE);
+    evacuated_blocks_leg("evac_unset", false, false, STM_DEV_STATE_UNSET);
 }
 
 /* A pool's roots name the one copy of a device's allocator tree. A commit that
