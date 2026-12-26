@@ -151,7 +151,9 @@ nodes. File data lives in the data area, which has its own allocator.
 - Header and bitmap exist in two slots, A and B, written alternately and selected by a checksummed
   generation.
 - The size is **fixed at format and cannot grow**. `stratum mkfs` picks device/16, clamped to 8-256 MiB,
-  and `--bootstrap` overrides it. The library default is `max(64 MiB, device/1024)`; with it, a device
+  and device/32 from 8 GiB on, up to the 7 GiB; `--bootstrap` overrides it. Placement is next-fit from the
+  front of the pool at each mount on, so a sparse image comes to hold as much of it as one mount's commits
+  walk through, whatever is in use (*measured*: 96 KiB a commit, so 2 GiB after some 22,000). The library default is `max(64 MiB, device/1024)`; with it, a device
   of about 7 TiB or more fails at format unless a size is passed (*derived*).
 - A size the device cannot hold beside its labels and one block of data, or one not whole 4 KiB
   blocks, is refused before format writes anything, the resize included: a refused format over a
@@ -694,7 +696,7 @@ result.
 | Hard links | 2^32 - 1 | Format | `EOVERFLOW` |
 | Extent | 8 MiB | Implementation | Split |
 | Replicas per extent | 4 | Format | |
-| Metadata per pool | 7 GiB; 256 MiB unless `--bootstrap` is passed | Format | `ENOSPC` |
+| Metadata per pool | 7 GiB; `stratum mkfs` gives 256 MiB from 4 GiB on and a thirty-second from 8 GiB on, unless `--bootstrap` is passed | Format | `ENOSPC` |
 | Inodes, upper bound | About 27M at 7 GiB; 966K at 256 MiB; 241K at 64 MiB, *derived*, with internal nodes ignored | Metadata space | `ENOSPC` |
 | Datasets plus clones | What the 16 KiB nodes of their records and keys find room for | Metadata space | `ENOSPC` |
 | Allocator ranges, CAS chunks | What their 16 KiB nodes find room for | Metadata space | `ENOSPC` |
