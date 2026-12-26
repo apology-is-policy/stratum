@@ -593,11 +593,40 @@ static void ask_to_stop(void *stop_flag, uid_t by)
     atomic_store_explicit((atomic_bool *)stop_flag, true, memory_order_release);
 }
 
-static stratumd_inflight g_fs_inflight  = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0u };
-static stratumd_inflight g_ctl_inflight = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0u };
+static stratumd_inflight g_fs_inflight  = { .mu = PTHREAD_MUTEX_INITIALIZER };
+static stratumd_inflight g_ctl_inflight = { .mu = PTHREAD_MUTEX_INITIALIZER };
+static pthread_cond_t    g_conns_cv;    /* a count fell during a stop; g_conns_mu */
 
+/* A stop's waits run on CLOCK_MONOTONIC, so that a step of the wall clock neither cuts
+ * the grace nor stretches it. macOS has no condattr clock and takes a relative time
+ * instead (stop_wait). */
+static void stop_cv_init(pthread_cond_t *cv)
+{
+#if defined(__APPLE__)
+    int rc = pthread_cond_init(cv, NULL);
+#else
+    pthread_condattr_t a;
+    int rc = pthread_condattr_init(&a);
+    if (rc == 0) rc = pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
+    if (rc == 0) rc = pthread_cond_init(cv, &a);
+#endif
+    if (rc == 0) return;
+    fprintf(stderr, "stratumd: no condition variable for a stop: %s\n", strerror(rc));
+    abort();
+}
+
+static void stop_cvs_init(void)
+{
+    stop_cv_init(&g_fs_inflight.cv);
+    stop_cv_init(&g_ctl_inflight.cv);
+    stop_cv_init(&g_conns_cv);
+}
+
+/* Before the first connection is counted, and so before anybody waits or wakes. */
 static void inflight_bump(stratumd_inflight *f)
 {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    (void)pthread_once(&once, stop_cvs_init);
     pthread_mutex_lock(&f->mu);
     f->n++;
     pthread_mutex_unlock(&f->mu);
@@ -632,26 +661,43 @@ static void pause_for_descriptors(void)
     (void)nanosleep(&ts, NULL);
 }
 
-static struct timespec deadline_in(unsigned ms)
+static uint64_t monotonic_ns(void)
 {
-    struct timespec until;
-    clock_gettime(CLOCK_REALTIME, &until);
-    until.tv_sec  += (time_t)(ms / 1000u);
-    until.tv_nsec += (long)(ms % 1000u) * 1000000L;
-    if (until.tv_nsec >= 1000000000L) {
-        until.tv_sec++;
-        until.tv_nsec -= 1000000000L;
-    }
-    return until;
+    struct timespec ts = { 0 };
+    (void)clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+static uint64_t deadline_in(unsigned ms)
+{
+    return monotonic_ns() + (uint64_t)ms * 1000000ull;
+}
+
+/* Waits for a wake of `cv`, until `until` at the longest. False once that is past. */
+static bool stop_wait(pthread_cond_t *cv, pthread_mutex_t *mu, uint64_t until)
+{
+    const uint64_t now = monotonic_ns();
+    if (now >= until) return false;
+#if defined(__APPLE__)
+    const uint64_t t = until - now;
+#else
+    const uint64_t t = until;
+#endif
+    const struct timespec ts = { .tv_sec  = (time_t)(t / 1000000000ull),
+                                 .tv_nsec = (long)(t % 1000000000ull) };
+#if defined(__APPLE__)
+    (void)pthread_cond_timedwait_relative_np(cv, mu, &ts);
+#else
+    (void)pthread_cond_timedwait(cv, mu, &ts);
+#endif
+    return true;
 }
 
 static bool inflight_drain_within(stratumd_inflight *f, unsigned ms)
 {
-    const struct timespec until = deadline_in(ms);
+    const uint64_t until = deadline_in(ms);
     pthread_mutex_lock(&f->mu);
-    while (f->n > 0u) {
-        if (pthread_cond_timedwait(&f->cv, &f->mu, &until) == ETIMEDOUT) break;
-    }
+    while (f->n > 0u && stop_wait(&f->cv, &f->mu, until)) { }
     bool drained = f->n == 0u;
     pthread_mutex_unlock(&f->mu);
     return drained;
@@ -689,7 +735,6 @@ _Static_assert((STM_FS_POOL_SLOTS + 2u) * CONN_REQ < CONN_REQ_MASK &&
                "each count holds a full pool, its reader and one about to be refused");
 
 static pthread_mutex_t g_conns_mu = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t  g_conns_cv = PTHREAD_COND_INITIALIZER; /* a count fell during a stop */
 static stratumd_conn  *g_conns    = NULL;
 
 /* Takes `n` off a count. The first mark is up before a stop looks at any count, so
@@ -857,11 +902,11 @@ static void conns_mark_locked(const stratumd_inflight *group, uint32_t mark)
  * takes, and one whose answer is not written, or that has not been begun, is lost. */
 static void stratumd_conns_take(stratumd_inflight *group)
 {
-    const struct timespec until = deadline_in(STRATUMD_STOP_GRACE_MS);
+    const uint64_t until = deadline_in(STRATUMD_STOP_GRACE_MS);
     pthread_mutex_lock(&g_conns_mu);
     conns_mark_locked(group, CONN_STOPPING);
-    while (conns_find_locked(group, CONN_REQ_MASK))
-        if (pthread_cond_timedwait(&g_conns_cv, &g_conns_mu, &until) == ETIMEDOUT) break;
+    while (conns_find_locked(group, CONN_REQ_MASK) &&
+           stop_wait(&g_conns_cv, &g_conns_mu, until)) { }
     conns_mark_locked(group, CONN_CUT);
     while (conns_find_locked(group, CONN_WORK_MASK))
         pthread_cond_wait(&g_conns_cv, &g_conns_mu);
