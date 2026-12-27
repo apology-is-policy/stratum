@@ -161,6 +161,8 @@ stm_add_test(test_locks      test_locks.c)
 set_tests_properties(test_locks PROPERTIES TIMEOUT 900)
 stm_add_test(test_dirty_buffer test_dirty_buffer.c)
 target_link_libraries(test_dirty_buffer PRIVATE stm_dirty_buffer)
+# Includes dirty_buffer.c, with allocators that fail when told to.
+stm_add_test(test_dirty_buffer_nomem test_dirty_buffer_nomem.c)
 stm_add_test(test_9p         test_9p.c       test_fs_common.c)
 stm_add_test(test_9p_socket  test_9p_socket.c test_fs_common.c)
 target_link_libraries(test_9p_socket PRIVATE stm_stratumd)

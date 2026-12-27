@@ -127,8 +127,38 @@ buffer overlay surfaces them on intervening reads.
 
 ### Dirty buffer + flush coalescing (`src/dirty_buffer/dirty_buffer.c`)
 
-The dirty buffer holds per-inode sorted+disjoint ranges. Insert **split-salvages**
-a partial overlap (the **Thylacine #342 fix**): the new write supersedes exactly
+The dirty buffer holds per-inode sorted+disjoint ranges, as an array of pointers
+in order with room at both ends (`dbuf_vec`), so an insert, a read and a drain
+find their place by a binary search and a drain takes from the front without
+moving the rest. The covers its ranges were charged (below) are kept the same
+way, by where they begin; `cover_span`, a length none of them exceeds, ends the
+search for one that holds a write. A write of at most 32 KiB
+(`DBUF_JOIN_WRITE`) that begins where a range ends and overlaps no other, where
+neither of the two has a cover, **grows that range** while it then spans at most
+256 KiB (`DBUF_JOIN_MAX`): a program that writes a file line by line leaves a
+range for each 256 KiB and no longer one for each line. The range is then
+charged for the blocks that it spans, once, so its pool charge is at most the
+sum of the two. Behind one longer write of more than 32 KiB a small one has a
+range of its own, and so has one for which there is no memory to grow. The room
+of a grown range is given back with it and not kept on the shelf of buffers for
+reuse: only a write of at least half its size can take a buffer off the shelf,
+and a file of lines would fill it with room that the usual write of 127 KiB does
+not fit. Before, ranges and covers were linked lists that every insert walked
+from the start: 20,000 lines of 6 bytes took 0.53 s in the buffer alone, and
+take 0.4 ms now. Writes scattered over a file still move pointers, those between
+them and the nearer end: 20,000 take 8 ms and 200,000 take 0.7 s
+(`dbuf_a_write_that_goes_on_grows_its_range`,
+`dbuf_a_growing_range_is_bounded`,
+`dbuf_a_trimmed_range_that_grows_is_charged_what_it_spans`,
+`dbuf_a_file_of_lines_leaves_the_shelf_to_long_writes`,
+`dbuf_covers_are_found_whatever_their_number`; every byte, count and charge
+against a model whose drains write extents and fail part way, at one, two and
+three pool blocks per block, `dbuf_agrees_with_a_flat_file_on_a_large_pool` and
+`_on_a_small_pool`; every allocation of an insert refused in turn,
+`tests/test_dirty_buffer_nomem.c`).
+
+Insert **split-salvages** a partial overlap (the **Thylacine #342 fix**): the new
+write supersedes exactly
 the bytes it covers; an overlapped range's sticking-out head/tail bytes are
 preserved as remnant ranges (at most two — only the first overlapped range can
 stick out before the write, only the last past it). The pre-fix insert
@@ -161,9 +191,13 @@ covering write: every extent it partly overlaps is rewritten whole
 (`fs_cover_extra_blocks`), so the cover is charged whole, at the same
 factor plus 2 blocks per record. The buffer keeps the covers an inode's
 ranges were charged; a range whose cover lies inside one already held
-shares it and is charged only its records, and so are the remnants a later
+shares it (inside several, the one that begins last: any of them pays for the
+rewrite) and is charged only its records, and so are the remnants a later
 insert leaves of a range. A cover's charge goes when the last range inside
-it does. Sharing rests on a cover's extents staying as they were while a
+it does. A remnant without a cover can lie partly on an extent: the write that
+split its range lies in that extent and holds a cover of the whole of it, and
+the drain that writes that one takes the remnant's bytes in there with it.
+Sharing rests on a cover's extents staying as they were while a
 range inside it is buffered: every op that rewrites extents flushes the
 inode first. Uncharged, a 4 KiB write into an 8 MiB extent on a near-full
 pool was admitted on 2 blocks while its drain needed 2,049, and since every
@@ -393,7 +427,7 @@ that cannot go out, once a generation (`write-held`, `22-ctl.md`), since no op's
 own answer says that nothing commits
 (`fs_buffered_bytes_go_out_after_a_device_refused_many_writes`).
 
-`drain_inode_coalesced_locked` (`src/dirty_buffer/dirty_buffer.c:866`) is the
+`drain_inode_coalesced_locked` (`src/dirty_buffer/dirty_buffer.c`) is the
 **#352 amplification fix**. Without it each ≤ 4 KiB range became its own extent,
 each paying a full AEAD-tag block → ~2–2.7× storage amplification that exhausted
 a near-full pool (the on-device `go build` `_pkg_.a` write: `STM_ENOSPC` at
