@@ -8,10 +8,11 @@
  *   - insert + lookup roundtrip (single range)
  *   - lookup boundary: partial coverage stops at first gap
  *   - lookup against missing inode returns covered=0
- *   - overlap-replace: writeback.tla::BufferedWrite last-writer-wins
- *     (v1 impl drops the entire overlapping old range; v2 forward-note
- *     in dirty_buffer.h covers split-overwrite of non-overlapping
- *     prefix/suffix preservation)
+ *   - overlap-replace: writeback.tla::BufferedWrite last-writer-wins,
+ *     and what sticks out of the new write stays
+ *   - writes that go on from one another grow one range
+ *   - every byte, count and charge against a flat file, over thousands of
+ *     writes, reads, drains and refusals drawn at random
  *   - per-inode cap (BufferBoundedSize)
  *   - global cap
  *   - per-call cap rejection
@@ -31,6 +32,7 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -1087,6 +1089,357 @@ STM_TEST(dbuf_fill_and_overlay_holds_the_drains_off)
     STM_ASSERT_EQ(out[7], 0);
     STM_ASSERT_EQ(out[24], 0);
     STM_ASSERT_EQ(stm_dirty_buffer_total_bytes(b), (size_t)0);
+    stm_dirty_buffer_destroy(b);
+}
+
+/* A write of up to 32 KiB that goes on where a range ends grows it, up to
+ * 256 KiB in whole blocks, and is charged as one longer write. */
+STM_TEST(dbuf_a_write_that_goes_on_grows_its_range)
+{
+    enum { BLK = 4096u, KIB = 1024u };
+    static uint8_t in[300u * KIB], out[300u * KIB];
+    for (size_t i = 0; i < sizeof in; i++) in[i] = (uint8_t)(i * 7u + i / 251u);
+    stm_dirty_buffer *b = NULL;
+    STM_ASSERT_OK(stm_dirty_buffer_create(INO_CAP_8MIB, GLOBAL_CAP_64M, &b));
+    /* 1000 lines of 6 bytes: 2 blocks and a record. */
+    for (uint64_t i = 0; i < 1000u; i++)
+        STM_ASSERT_OK(stm_dirty_buffer_insert(b, 1, 1, i * 6u, 6, in + i * 6u));
+    STM_ASSERT_EQ(stm_dirty_buffer_total_footprint_blocks(b), (uint64_t)3);
+    STM_ASSERT_EQ(stm_dirty_buffer_total_bytes(b), (size_t)6000);
+    size_t covered = 0;
+    STM_ASSERT_OK(stm_dirty_buffer_lookup(b, 1, 1, 0, 9000, out, &covered));
+    STM_ASSERT_EQ(covered, (size_t)6000);
+    STM_ASSERT_EQ(memcmp(out, in, 6000), 0);
+    stm_dirty_buffer_drop_ino(b, 1, 1);
+    /* 256 KiB is the most: the 65th block begins a range. */
+    for (uint64_t i = 0; i < 65u; i++)
+        STM_ASSERT_OK(stm_dirty_buffer_insert(b, 1, 1, i * BLK, BLK, in + i * BLK));
+    STM_ASSERT_EQ(stm_dirty_buffer_total_footprint_blocks(b), (uint64_t)(65 + 2));
+    stm_dirty_buffer_drop_ino(b, 1, 1);
+    /* So does one that starts inside a block, a block earlier. */
+    for (uint64_t i = 0; i < 64u; i++)
+        STM_ASSERT_OK(stm_dirty_buffer_insert(b, 1, 1, 100u + i * BLK, BLK, in));
+    STM_ASSERT_EQ(stm_dirty_buffer_total_footprint_blocks(b), (uint64_t)(64 + 1 + 2 + 1));
+    stm_dirty_buffer_drop_ino(b, 1, 1);
+    /* 32 KiB joins, a byte more does not. */
+    STM_ASSERT_OK(stm_dirty_buffer_insert(b, 1, 1, 0, BLK, in));
+    STM_ASSERT_OK(stm_dirty_buffer_insert(b, 1, 1, BLK, 32u * KIB, in));
+    STM_ASSERT_EQ(stm_dirty_buffer_total_footprint_blocks(b), (uint64_t)(9 + 1));
+    STM_ASSERT_OK(stm_dirty_buffer_insert(b, 1, 1, 9u * BLK, 32u * KIB + 1u, in));
+    STM_ASSERT_EQ(stm_dirty_buffer_total_footprint_blocks(b), (uint64_t)(10 + 9 + 1));
+    stm_dirty_buffer_drop_ino(b, 1, 1);
+    STM_ASSERT_EQ(stm_dirty_buffer_total_footprint_blocks(b), (uint64_t)0);
+    /* A buffer whose files hold less has shorter ranges. */
+    stm_dirty_buffer_destroy(b);
+    STM_ASSERT_OK(stm_dirty_buffer_create(4u * BLK, GLOBAL_CAP_64M, &b));
+    for (uint64_t i = 0; i < 4u; i++)
+        STM_ASSERT_OK(stm_dirty_buffer_insert(b, 1, 1, 8u * BLK + 2048u + i * 2048u, 2048, in));
+    STM_ASSERT_EQ(stm_dirty_buffer_total_footprint_blocks(b), (uint64_t)(3 + 1));
+    STM_ASSERT_OK(stm_dirty_buffer_insert(b, 1, 1, 10u * BLK + 2048u, 4096u + 2048u, in));
+    STM_ASSERT_EQ(stm_dirty_buffer_total_footprint_blocks(b), (uint64_t)(4 + 1));
+    STM_ASSERT_OK(stm_dirty_buffer_insert(b, 1, 1, 12u * BLK, 1, in));
+    STM_ASSERT_EQ(stm_dirty_buffer_total_footprint_blocks(b), (uint64_t)(4 + 1 + 2));
+    stm_dirty_buffer_destroy(b);
+}
+
+/* A model beside the buffer: a file of flat bytes and a plain list of what
+ * is charged. Extents lie under the file, and a write that covers part of
+ * one has a cover, as fs_cover_extra_blocks answers it. */
+#define MB_BLK     4096u
+#define MB_BLOCKS  512u
+#define MB_SPACE   (MB_BLOCKS * MB_BLK)
+#define MB_CAP     (1024u * 1024u)
+#define MB_RANGES  24000u
+#define MB_STEPS   9000u
+
+typedef struct {
+    uint64_t off, end, charge;
+    uint64_t lo, hi, whole;      /* its cover, and what that is charged */
+    uint32_t cover;              /* 0: none */
+} mb_range;
+
+typedef struct {
+    stm_dirty_buffer *b;
+    dbuf_pool  pool;
+    uint8_t    bytes[MB_SPACE];
+    bool       there[MB_SPACE];
+    size_t     count;
+    uint32_t   ext_lo[MB_BLOCKS], ext_hi[MB_BLOCKS];   /* in blocks; equal: a hole */
+    mb_range   r[MB_RANGES], old[MB_RANGES];
+    size_t     n;
+    uint32_t   covers;
+    uint32_t   seen[MB_STEPS + 1u];
+    uint32_t   stamp;
+    uint64_t   x;
+    const char *bad;
+    unsigned   grown, split, shared, crossed, failed, refused_pool, refused_cap;
+} mb_model;
+
+static uint64_t mb_rnd(mb_model *m, uint64_t below)
+{
+    m->x ^= m->x << 13; m->x ^= m->x >> 7; m->x ^= m->x << 17;
+    return m->x % below;
+}
+
+static uint64_t mb_span(uint64_t off, uint64_t end)
+{
+    return (end - 1u) / MB_BLK - off / MB_BLK + 1u;
+}
+
+static uint64_t mb_footprint(mb_model *m)
+{
+    uint64_t f = 0;
+    m->stamp++;
+    for (size_t i = 0; i < m->n; i++) {
+        f += m->r[i].charge;
+        if (m->r[i].cover && m->seen[m->r[i].cover] != m->stamp) {
+            m->seen[m->r[i].cover] = m->stamp;
+            f += m->r[i].whole;
+        }
+    }
+    return f;
+}
+
+static stm_status mb_admit(void *user, uint64_t ds, uint64_t ino, uint64_t off,
+                           uint64_t len, uint64_t *extra, uint64_t *lo, uint64_t *hi)
+{
+    (void)ds; (void)ino;
+    const mb_model *m = user;
+    const uint64_t end = off + len, first = off / MB_BLK, last = (end - 1u) / MB_BLK;
+    uint64_t a = first, z = last + 1u;
+    *extra = *lo = *hi = 0;
+    if (m->ext_lo[first] != m->ext_hi[first]) a = m->ext_lo[first];
+    if (m->ext_lo[last] != m->ext_hi[last])   z = m->ext_hi[last];
+    if (a == first && z == last + 1u) return STM_OK;
+    *extra = (z - a) - (last + 1u - first) + 2u;
+    *lo = a * MB_BLK;
+    *hi = z * MB_BLK;
+    return STM_OK;
+}
+
+/* The list as the insert leaves it. */
+static void mb_insert(mb_model *m, uint64_t off, uint64_t end)
+{
+    mb_range w = { .off = off, .end = end };
+    uint64_t extra, lo, hi;
+    (void)mb_admit(m, 0, 0, off, end - off, &extra, &lo, &hi);
+    w.charge = extra ? 1u : mb_span(off, end) + 1u;
+    if (extra) {
+        /* It joins the cover that holds its own; of several the one that
+         * begins last, and of these the newest. */
+        for (size_t i = 0; i < m->n; i++) {
+            const mb_range *c = &m->r[i];
+            if (!c->cover || c->lo > lo || c->hi < hi) continue;
+            if (w.cover && (c->lo < w.lo || (c->lo == w.lo && c->cover < w.cover))) continue;
+            w.cover = c->cover; w.lo = c->lo; w.hi = c->hi; w.whole = c->whole;
+        }
+        if (w.cover) m->shared++;
+        else { w.cover = ++m->covers; w.lo = lo; w.hi = hi; w.whole = extra + mb_span(off, end); }
+    }
+    memcpy(m->old, m->r, m->n * sizeof m->r[0]);
+    size_t k = 0, n = m->n, i = 0;
+    for (; i < n && m->old[i].end <= off; i++) m->r[k++] = m->old[i];
+    const bool overlaps = i < n && m->old[i].off < end;
+    if (!extra && !overlaps && k > 0 && m->r[k - 1u].end == off && !m->r[k - 1u].cover
+        && end - off <= 32768u && mb_span(m->r[k - 1u].off, end) <= 64u) {
+        m->r[k - 1u].end = end;
+        m->r[k - 1u].charge = mb_span(m->r[k - 1u].off, end) + 1u;
+        m->grown++;
+    } else {
+        const mb_range *first = &m->old[i];
+        if (overlaps && first->off < off) {
+            m->r[k] = *first;
+            m->r[k].end = off;
+            m->r[k].charge = first->cover ? 1u : mb_span(first->off, off) + 1u;
+            k++;
+            m->split++;
+        }
+        m->r[k++] = w;
+        for (; i < n && m->old[i].off < end; i++) {
+            if (m->old[i].end <= end) continue;
+            m->r[k] = m->old[i];
+            m->r[k].off = end;
+            m->r[k].charge = m->old[i].cover ? 1u : mb_span(end, m->old[i].end) + 1u;
+            k++;
+        }
+    }
+    for (; i < n; i++) m->r[k++] = m->old[i];
+    m->n = k;
+}
+
+/* One write of a drain: the lowest bytes there are, as the file has them.
+ * It can take in all up to the end of the extent that it ends in. */
+static stm_status mb_drain_cb(void *user, uint64_t ds, uint64_t ino, uint64_t off,
+                              uint64_t len, const void *data,
+                              const stm_dirty_buffer_drain_view *view, uint64_t *out_end)
+{
+    (void)ds; (void)ino;
+    static uint8_t beside[MB_SPACE];
+    mb_model *m = user;
+    if (m->n == 0 || m->r[0].off != off || off + len > MB_SPACE) { m->bad = "a run begins elsewhere"; return STM_EIO; }
+    for (uint64_t i = off; i < off + len; i++)
+        if (!m->there[i]) { m->bad = "a run has bytes that nobody wrote"; return STM_EIO; }
+    if (memcmp(data, m->bytes + off, (size_t)len) != 0) { m->bad = "a run has other bytes"; return STM_EIO; }
+    if (mb_rnd(m, 6) == 0) { m->failed++; return STM_EIO; }
+    uint64_t upto = off + len;
+    const uint64_t last = (upto - 1u) / MB_BLK;
+    if (m->ext_lo[last] != m->ext_hi[last] && mb_rnd(m, 3) != 0) upto = (uint64_t)m->ext_hi[last] * MB_BLK;
+    if (upto > off + len) {
+        const uint64_t more = upto - (off + len);
+        memset(beside, 0x5a, (size_t)more);
+        stm_dirty_buffer_view_overlay(view, off + len, more, beside);
+        for (uint64_t i = 0; i < more; i++)
+            if (beside[i] != (m->there[off + len + i] ? m->bytes[off + len + i] : 0x5a)) {
+                m->bad = "the view has other bytes"; return STM_EIO;
+            }
+        *out_end = upto;
+    }
+    size_t k = 0;
+    for (size_t i = 0; i < m->n; i++) {
+        if (m->r[i].end <= upto) continue;
+        m->r[k] = m->r[i];
+        if (m->r[k].off < upto) { m->r[k].off = upto; m->crossed++; }   /* its charge stays */
+        k++;
+    }
+    m->n = k;
+    for (uint64_t i = off; i < upto; i++)
+        if (m->there[i]) { m->there[i] = false; m->count--; }
+    return STM_OK;
+}
+
+static void mb_write(mb_model *m, uint64_t off, uint64_t len)
+{
+    static uint8_t in[MB_SPACE];
+    const uint64_t end = off + len, before = mb_footprint(m);
+    size_t over = 0;
+    for (uint64_t i = off; i < end; i++) {
+        over += m->there[i];
+        in[i] = (uint8_t)mb_rnd(m, 256);
+    }
+    const size_t n = m->n;
+    const uint32_t covers = m->covers;
+    const unsigned grown = m->grown, split = m->split, shared = m->shared;
+    const bool too_big = m->count - over + len > MB_CAP;
+    mb_insert(m, off, end);
+    const uint64_t after = mb_footprint(m);
+    const bool too_dear = after > before && after > m->pool.limit;
+    const stm_status want = too_big || too_dear ? STM_ENOSPC : STM_OK;
+    const stm_status got = stm_dirty_buffer_insert_admitted(m->b, 1, 1, off, len, in + off,
+                                                            mb_admit, m);
+    if (got != want) m->bad = "an insert has another answer";
+    if (want == STM_OK) {
+        memcpy(m->bytes + off, in + off, (size_t)len);
+        memset(m->there + off, true, (size_t)len);
+        m->count += (size_t)len - over;
+        return;
+    }
+    memcpy(m->r, m->old, n * sizeof m->r[0]);
+    m->n = n; m->covers = covers; m->grown = grown; m->split = split; m->shared = shared;
+    if (too_big) m->refused_cap++; else m->refused_pool++;
+}
+
+static void mb_read(mb_model *m, uint64_t off, uint64_t len)
+{
+    static uint8_t out[MB_SPACE], want[MB_SPACE];
+    size_t covered = 0, n = 0;
+    if (stm_dirty_buffer_lookup(m->b, 1, 1, off, len, out, &covered) != STM_OK) m->bad = "a lookup fails";
+    while (n < len && m->there[off + n]) n++;
+    if (covered != n || memcmp(out, m->bytes + off, n) != 0) m->bad = "a lookup has other bytes";
+    memset(out, 0x33, (size_t)len);
+    for (uint64_t i = 0; i < len; i++) want[i] = m->there[off + i] ? m->bytes[off + i] : 0x33;
+    (void)stm_dirty_buffer_overlay(m->b, 1, 1, off, (size_t)len, out);
+    if (memcmp(out, want, (size_t)len) != 0) m->bad = "an overlay has other bytes";
+}
+
+static void mb_run(uint64_t seed, uint64_t limit)
+{
+    mb_model *m = calloc(1, sizeof *m);
+    STM_ASSERT_TRUE(m != NULL);
+    m->x = seed;
+    m->pool.limit = limit;
+    STM_ASSERT_OK(stm_dirty_buffer_create(MB_CAP, 4u * MB_CAP, &m->b));
+    stm_dirty_buffer_set_reservation(m->b, dbuf_pool_reserve, dbuf_pool_release, &m->pool);
+    for (uint32_t at = 0; at < MB_BLOCKS; ) {
+        uint32_t z = at + 1u + (uint32_t)mb_rnd(m, 24);
+        if (z > MB_BLOCKS) z = MB_BLOCKS;
+        const bool hole = mb_rnd(m, 2) == 0;
+        for (uint32_t i = at; i < z; i++) { m->ext_lo[i] = at; m->ext_hi[i] = hole ? at : z; }
+        at = z;
+    }
+    uint64_t cursor = 0;
+    for (uint32_t step = 0; step < MB_STEPS && !m->bad; step++) {
+        const uint64_t op = mb_rnd(m, 1000), kind = mb_rnd(m, 100), where = mb_rnd(m, 100);
+        uint64_t len = kind < 75u ? 1u + mb_rnd(m, 100) : kind < 88u ? 1u + mb_rnd(m, 5000)
+                     : kind < 96u ? MB_BLK * (1u + mb_rnd(m, 9)) : 1u + mb_rnd(m, 300000);
+        uint64_t off = where < 70u ? cursor : where < 80u && cursor > 50u ? cursor - 1u - mb_rnd(m, 50)
+                     : where < 90u ? MB_BLK * mb_rnd(m, MB_BLOCKS) : mb_rnd(m, MB_SPACE);
+        if (off >= MB_SPACE) off = mb_rnd(m, MB_SPACE);
+        if (len > MB_SPACE - off) len = MB_SPACE - off;
+        if (op < 900u) {
+            const unsigned refused = m->refused_cap + m->refused_pool;
+            mb_write(m, off, len);
+            cursor = off + len;
+            if (m->refused_cap + m->refused_pool != refused && mb_rnd(m, 4) == 0)
+                (void)stm_dirty_buffer_drain_ino(m->b, 1, 1, mb_drain_cb, m);
+        } else if (op < 990u) {
+            mb_read(m, off, len);
+        } else if (op < 998u) {
+            (void)stm_dirty_buffer_drain_ino(m->b, 1, 1, mb_drain_cb, m);
+        } else {
+            stm_dirty_buffer_drop_ino(m->b, 1, 1);
+            memset(m->there, 0, sizeof m->there);
+            m->count = m->n = 0;
+        }
+        const uint64_t f = mb_footprint(m);
+        if (stm_dirty_buffer_total_footprint_blocks(m->b) != f || m->pool.held != f) m->bad = "other charges";
+        if (stm_dirty_buffer_total_bytes(m->b) != m->count) m->bad = "another number of bytes";
+        if (stm_dirty_buffer_has_ino(m->b, 1, 1) != (m->n > 0)) m->bad = "an entry without ranges, or none with";
+        if (m->bad) fprintf(stderr, "seed %llu step %u: %s\n", (unsigned long long)seed, step, m->bad);
+    }
+    STM_ASSERT_TRUE(m->bad == NULL);
+    mb_read(m, 0, MB_SPACE);
+    for (int i = 0; i < 4000 && m->n > 0 && !m->bad; i++)
+        (void)stm_dirty_buffer_drain_ino(m->b, 1, 1, mb_drain_cb, m);
+    STM_ASSERT_TRUE(m->bad == NULL && m->n == 0 && m->count == 0);
+    STM_ASSERT_EQ(m->pool.held, (uint64_t)0);
+    STM_ASSERT_TRUE(!m->pool.underflow);
+    /* It went where it was meant to go. */
+    STM_ASSERT_TRUE(m->grown > 300u && m->split > 300u && m->shared > 300u);
+    STM_ASSERT_TRUE(m->crossed > 0u && m->failed > 0u);
+    STM_ASSERT_TRUE(limit < 100000u ? m->refused_pool > 20u : m->refused_cap > 20u);
+    stm_dirty_buffer_destroy(m->b);
+    free(m);
+}
+
+STM_TEST(dbuf_agrees_with_a_flat_file_on_a_large_pool) { mb_run(88172645463325252u, UINT64_MAX / 2u); }
+STM_TEST(dbuf_agrees_with_a_flat_file_on_a_small_pool) { mb_run(2463534242u, 400u); }
+
+/* Many covers, taken in any order and given back by the ranges that go. */
+STM_TEST(dbuf_covers_are_found_whatever_their_number)
+{
+    enum { BLK = 4096u, N = 3000 };
+    stm_dirty_buffer *b = NULL;
+    STM_ASSERT_OK(stm_dirty_buffer_create(INO_CAP_8MIB, GLOBAL_CAP_64M, &b));
+    uint8_t in[64] = {0};
+    for (uint64_t i = 0; i < N; i++) {
+        const uint64_t at = (i * 1237u % N) * 4u * BLK;
+        const cover_answer own = { 1u + 2u, at, at + 2u * BLK };
+        STM_ASSERT_OK(stm_dirty_buffer_insert_admitted(b, 1, 1, at + 8u, 8, in, answer_cover, (void *)(uintptr_t)&own));
+        STM_ASSERT_EQ(stm_dirty_buffer_total_footprint_blocks(b), (i + 1u) * 5u);
+    }
+    for (uint64_t i = 0; i < N; i++) {          /* a second range in each: a record */
+        const uint64_t at = (i * 2003u % N) * 4u * BLK;
+        const cover_answer own = { 1u + 2u, at, at + 2u * BLK };
+        STM_ASSERT_OK(stm_dirty_buffer_insert_admitted(b, 1, 1, at + 80u, 8, in, answer_cover, (void *)(uintptr_t)&own));
+    }
+    STM_ASSERT_EQ(stm_dirty_buffer_total_footprint_blocks(b), (uint64_t)N * 6u);
+    for (uint64_t i = 0; i < N; i++) {          /* both overwritten, and the cover gone */
+        const uint64_t at = (i * 1571u % N) * 4u * BLK;
+        STM_ASSERT_OK(stm_dirty_buffer_insert(b, 1, 1, at, 100, in));
+        STM_ASSERT_EQ(stm_dirty_buffer_total_footprint_blocks(b), (uint64_t)N * 6u - (i + 1u) * 4u);
+    }
+    stm_dirty_buffer_drop_ino(b, 1, 1);
+    STM_ASSERT_EQ(stm_dirty_buffer_total_footprint_blocks(b), (uint64_t)0);
     stm_dirty_buffer_destroy(b);
 }
 

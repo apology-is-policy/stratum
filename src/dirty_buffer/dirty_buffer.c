@@ -12,6 +12,7 @@
  *          → range (sorted)    — one per contiguous buffered range
  *              ↓
  *              uint8_t *data   — heap-allocated, owned by the buffer
+ *          → cover (sorted)    — what drains rewrite around the ranges
  *
  *   The hash buckets are fixed at STM_DBUF_BUCKETS (256). Collision
  *   chains are short for realistic workloads (per-inode entries are
@@ -19,7 +20,7 @@
  *   case, ~256 per bucket worst case — short enough that linear scan
  *   inside a bucket is fine).
  *
- *   Ranges within an inode_entry are kept in a singly-linked list
+ *   Ranges within an inode_entry are kept in an array of pointers
  *   sorted by `off`, with the invariant that pairwise ranges are
  *   NON-OVERLAPPING (writeback.tla::BufferRangesNonOverlapWithinIno).
  *   Insert maintains this by SPLIT-SALVAGING overlapped ranges: the
@@ -35,6 +36,13 @@
  *   class the extent layer's covering write closed (#352-F1), one
  *   layer up.
  *
+ *   A program that writes a line at a time makes one insert per line. A
+ *   small write that goes on where a range ends is put behind that range's
+ *   bytes, up to DBUF_JOIN_MAX, and leaves what one longer write would have
+ *   left. Everything else finds its place by a binary search, so neither
+ *   the number of ranges nor that of the covers is walked by an insert, a
+ *   read or a drain.
+ *
  * Concurrency: every public call locks buf->mu before touching state.
  * Drain callbacks run UNDER buf->mu — caller MUST NOT re-enter the
  * buffer from the callback (would deadlock).
@@ -44,6 +52,7 @@
 #include <stratum/super.h>     /* STM_UB_SIZE — extent block granularity */
 
 #include <pthread.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -62,8 +71,10 @@ typedef struct stm_dbuf_cover {
     uint64_t               charge;   /* the whole covering write */
     uint32_t               refs;     /* buffered ranges inside it */
     uint32_t               keep;     /* an insert's scratch: refs after it */
-    struct stm_dbuf_cover *next;
+    struct stm_dbuf_cover *next;     /* an insert's list of those it ends */
 } stm_dbuf_cover;
+
+#define COVER_ENDS UINT32_MAX      /* `keep` of a cover on that list */
 
 typedef struct stm_dbuf_range {
     uint64_t                off;
@@ -76,16 +87,23 @@ typedef struct stm_dbuf_range {
                                        * capacity so re-shelving never
                                        * shrinks the shelf's metadata) */
     uint8_t                *data;     /* owned */
-    struct stm_dbuf_range  *next;
 } stm_dbuf_range;
+
+/* Pointers in order, v[begin .. begin + n), with room at both ends: a drain
+ * takes from the front and moves nothing. */
+typedef struct {
+    void  **v;
+    size_t  begin, n, cap;
+} dbuf_vec;
 
 typedef struct stm_dbuf_inode {
     uint64_t                dataset_id;
     uint64_t                ino;
     size_t                  bytes;   /* sum of all ranges' len */
     uint64_t                footprint_blocks; /* ranges' and covers' charges */
-    stm_dbuf_range         *head;    /* sorted by off, ascending */
-    stm_dbuf_cover         *covers;
+    dbuf_vec                ranges;  /* stm_dbuf_range, by off */
+    dbuf_vec                covers;  /* stm_dbuf_cover, by lo */
+    uint64_t                cover_span; /* no cover of these is longer */
     uint64_t                held_end; /* bytes below it only here
                                        * (stm_dirty_buffer_insert_held) */
     uint64_t                writes;  /* a drain's writes begun, failed ones too */
@@ -110,6 +128,13 @@ typedef struct stm_dbuf_inode {
  * owned by the buffer and freed at destroy. */
 #define DBUF_SHELF_SLOTS 24u
 #define DBUF_SHELF_MIN   (32u * 1024u)
+
+/* A write of at most DBUF_JOIN_WRITE bytes grows the range it goes on from
+ * while that spans at most DBUF_JOIN_MAX, in whole blocks. A longer write
+ * has a range of its own: joined, its bytes would be copied again when the
+ * range's allocation grows. */
+#define DBUF_JOIN_WRITE  (32u * 1024u)
+#define DBUF_JOIN_MAX    (256u * 1024u)
 
 struct stm_dirty_buffer {
     pthread_mutex_t   mu;
@@ -168,6 +193,107 @@ static stm_dbuf_inode *get_or_create_inode_locked(stm_dirty_buffer *buf,
     return e;
 }
 
+/* Whether a change at entry i moves the entries before it, the fewer. */
+static bool vec_low(const dbuf_vec *a, size_t i) { return i < a->n / 2u; }
+
+/* Room for `more` entries at i, so that vec_splice cannot fail. False when
+ * there is no memory, and nothing changed. */
+static bool vec_ready(dbuf_vec *a, size_t i, size_t more)
+{
+    const bool   low  = vec_low(a, i);
+    const size_t room = a->cap - a->n;
+    if ((low ? a->begin : room - a->begin) >= more) return true;
+    if (room >= a->n / 2u + more) {          /* at the other end */
+        const size_t to = low ? room : 0u;
+        memmove(a->v + to, a->v + a->begin, a->n * sizeof *a->v);
+        a->begin = to;
+        return true;
+    }
+    const size_t cap = 2u * (a->n + more) + 8u;
+    void **v = malloc(cap * sizeof *v);
+    if (!v) return false;
+    const size_t to = low ? cap - a->n : 0u;
+    if (a->n > 0u) memcpy(v + to, a->v + a->begin, a->n * sizeof *v);
+    free(a->v);
+    a->v = v;
+    a->begin = to;
+    a->cap = cap;
+    return true;
+}
+
+/* Puts `add` empty entries in the place of the `drop` at i, and answers the
+ * first. For more than there were, vec_ready made the room. */
+static void **vec_splice(dbuf_vec *a, size_t i, size_t drop, size_t add)
+{
+    void **at = a->v + a->begin;
+    if (vec_low(a, i)) {
+        memmove(at + drop - add, at, i * sizeof *at);
+        a->begin = a->begin + drop - add;
+    } else if (a->n > i + drop) {
+        memmove(at + i + add, at + i + drop, (a->n - i - drop) * sizeof *at);
+    }
+    a->n = a->n - drop + add;
+    if (a->n == 0u) a->begin = 0u;
+    return a->v + a->begin + i;
+}
+
+static stm_dbuf_range *range_at(const stm_dbuf_inode *e, size_t i)
+{
+    return e->ranges.v[e->ranges.begin + i];
+}
+
+static stm_dbuf_cover *cover_at(const stm_dbuf_inode *e, size_t i)
+{
+    return e->covers.v[e->covers.begin + i];
+}
+
+/* The first range that ends past `off`; the number of ranges if none does. */
+static size_t first_past(const stm_dbuf_inode *e, uint64_t off)
+{
+    size_t lo = 0u, hi = e->ranges.n;
+    while (lo < hi) {
+        const size_t mid = lo + (hi - lo) / 2u;
+        const stm_dbuf_range *r = range_at(e, mid);
+        if (r->off + r->len > off) hi = mid;
+        else                       lo = mid + 1u;
+    }
+    return lo;
+}
+
+/* The first cover that begins past `lo`. */
+static size_t cover_past(const stm_dbuf_inode *e, uint64_t lo)
+{
+    size_t a = 0u, b = e->covers.n;
+    while (a < b) {
+        const size_t mid = a + (b - a) / 2u;
+        if (cover_at(e, mid)->lo > lo) b = mid;
+        else                           a = mid + 1u;
+    }
+    return a;
+}
+
+/* A cover that holds [lo, hi), or NULL. */
+static stm_dbuf_cover *cover_holding(const stm_dbuf_inode *e, uint64_t lo,
+                                     uint64_t hi)
+{
+    if (lo >= hi) return NULL;
+    for (size_t i = cover_past(e, lo); i-- > 0u; ) {
+        stm_dbuf_cover *c = cover_at(e, i);
+        if (hi - c->lo > e->cover_span) break;   /* nor does one before it */
+        if (c->hi >= hi) return c;
+    }
+    return NULL;
+}
+
+/* Takes a cover off the inode's array. */
+static void cover_unlink(stm_dbuf_inode *e, const stm_dbuf_cover *c)
+{
+    size_t i = cover_past(e, c->lo);
+    do i--; while (cover_at(e, i) != c);
+    (void)vec_splice(&e->covers, i, 1u, 0u);
+    if (e->covers.n == 0u) e->cover_span = 0u;
+}
+
 /* Free a range, shelving its data buffer for reuse when it is big
  * enough to matter and the shelf has room (caller holds buf->mu). */
 static void free_range(stm_dirty_buffer *buf, stm_dbuf_range *r)
@@ -218,13 +344,14 @@ void stm_dirty_buffer_shelf_stats(stm_dirty_buffer *buf,
     pthread_mutex_unlock(&buf->mu);
 }
 
-static void free_covers(stm_dbuf_inode *e)
+/* What an entry owns, and the entry. */
+static void free_inode(stm_dirty_buffer *buf, stm_dbuf_inode *e)
 {
-    while (e->covers) {
-        stm_dbuf_cover *c = e->covers;
-        e->covers = c->next;
-        free(c);
-    }
+    for (size_t i = 0u; i < e->ranges.n; i++) free_range(buf, range_at(e, i));
+    for (size_t i = 0u; i < e->covers.n; i++) free(cover_at(e, i));
+    free(e->ranges.v);
+    free(e->covers.v);
+    free(e);
 }
 
 /* Drops a range's hold on its cover; the cover's charge when that was the
@@ -232,9 +359,7 @@ static void free_covers(stm_dbuf_inode *e)
 static uint64_t cover_put(stm_dbuf_inode *e, stm_dbuf_cover *c)
 {
     if (!c || --c->refs > 0u) return 0;
-    stm_dbuf_cover **s = &e->covers;
-    while (*s != c) s = &(*s)->next;
-    *s = c->next;
+    cover_unlink(e, c);
     uint64_t charge = c->charge;
     free(c);
     return charge;
@@ -247,25 +372,11 @@ static void destroy_inode_locked(stm_dirty_buffer *buf, stm_dbuf_inode *e)
     stm_dbuf_inode **slot = &buf->buckets[b];
     while (*slot && *slot != e) slot = &(*slot)->bucket_next;
     if (*slot) *slot = e->bucket_next;
-    stm_dbuf_range *r = e->head;
-    while (r) {
-        stm_dbuf_range *n = r->next;
-        free_range(buf, r);
-        r = n;
-    }
-    free_covers(e);
     buf->total_bytes -= e->bytes;
     buf->total_footprint_blocks -= e->footprint_blocks;
     if (e->footprint_blocks > 0u && buf->release)
         buf->release(buf->res_user, e->footprint_blocks);
-    free(e);
-}
-
-static bool ranges_overlap(uint64_t a, uint64_t la,
-                              uint64_t b, uint64_t lb)
-{
-    if (la == 0 || lb == 0) return false;
-    return a < b + lb && b < a + la;
+    free_inode(buf, e);
 }
 
 /* Distinct STM_UB_SIZE blocks a byte range touches -- the pool footprint a
@@ -355,14 +466,7 @@ void stm_dirty_buffer_destroy(stm_dirty_buffer *buf)
         stm_dbuf_inode *e = buf->buckets[b];
         while (e) {
             stm_dbuf_inode *n = e->bucket_next;
-            stm_dbuf_range *r = e->head;
-            while (r) {
-                stm_dbuf_range *rn = r->next;
-                free_range(buf, r);
-                r = rn;
-            }
-            free_covers(e);
-            free(e);
+            free_inode(buf, e);
             e = n;
         }
         buf->buckets[b] = NULL;
@@ -373,6 +477,57 @@ void stm_dirty_buffer_destroy(stm_dirty_buffer *buf)
     pthread_mutex_unlock(&buf->mu);
     pthread_mutex_destroy(&buf->mu);
     free(buf);
+}
+
+/* The range that a write of [off, off+len) goes on from and is put behind,
+ * with room for its bytes; NULL: the write has a range of its own. `i` is
+ * where that would stand. The write overlaps nothing and its drain rewrites
+ * nothing around it, and neither does that of a range without a cover, so
+ * the longer range is one that a single write would have made. */
+static stm_dbuf_range *range_to_grow(const stm_dirty_buffer *buf,
+                                     const stm_dbuf_inode *e, size_t i,
+                                     uint64_t off, uint64_t len)
+{
+    if (!e || i == 0u || len > DBUF_JOIN_WRITE) return NULL;
+    stm_dbuf_range *r = range_at(e, i - 1u);
+    if (r->off + r->len != off || r->cover) return NULL;
+    const uint64_t blk = (uint64_t)STM_UB_SIZE;
+    const uint64_t most = buf->inode_cap < DBUF_JOIN_MAX ? buf->inode_cap
+                                                         : DBUF_JOIN_MAX;
+    if (r->len > most) return NULL;
+    /* From the start of the first block to the end of the last. */
+    const uint64_t span = (r->off % blk + r->len + len + blk - 1u) / blk * blk;
+    if (span > most) return NULL;
+    const uint64_t need = r->len + len;
+    if (r->cap < need) {
+        uint64_t cap = 2u * need;
+        if (cap > DBUF_JOIN_MAX) cap = DBUF_JOIN_MAX;
+        uint8_t *data = realloc(r->data, (size_t)cap);
+        if (!data) return NULL;
+        r->data = data;
+        r->cap  = cap;
+    }
+    return r;
+}
+
+static stm_dbuf_range *new_range(stm_dirty_buffer *buf, uint64_t off,
+                                 uint64_t len, const uint8_t *data,
+                                 uint64_t charge, stm_dbuf_cover *cover)
+{
+    stm_dbuf_range *r = malloc(sizeof *r);
+    if (!r) return NULL;
+    r->off    = off;
+    r->len    = len;
+    r->charge = charge;
+    r->cover  = cover;
+    r->cap    = 0;
+    r->data   = shelf_alloc(buf, len, &r->cap);
+    if (!r->data) {
+        free(r);
+        return NULL;
+    }
+    memcpy(r->data, data, (size_t)len);
+    return r;
 }
 
 static stm_status dbuf_insert_bounded(stm_dirty_buffer *buf,
@@ -405,30 +560,27 @@ static stm_status dbuf_insert_bounded(stm_dirty_buffer *buf,
         }
     }
 
-    /* Pre-scan: find the overlapped ranges + the split-salvage remnants.
-     * The list is sorted + non-overlapping, so the overlapped ranges are
+    /* Find the overlapped ranges + the split-salvage remnants. The
+     * ranges are sorted + non-overlapping, so the overlapped ones are
      * consecutive and only the FIRST can stick out before the new write
      * (head remnant) and only the LAST past it (tail remnant); one range
      * fully containing the write yields both. The new range supersedes
      * only [off, off+len) -- the remnants keep every other live byte
      * (whole-dropping them was the Thylacine #342 data loss). */
     stm_dbuf_inode *e = find_inode_locked(buf, dataset_id, ino);
-    stm_dbuf_range *first_ov = NULL, *last_ov = NULL;
+    uint64_t end = off + len;
+    const size_t at = e ? first_past(e, off) : 0u;   /* where it goes */
+    size_t past = at;                                /* the overlapped: [at, past) */
     size_t dropped_bytes = 0;
     uint64_t removed_footprint = 0;   /* #40: block-spans the overlapped ranges vacate */
-    if (e) {
-        for (stm_dbuf_cover *c = e->covers; c; c = c->next) c->keep = c->refs;
-        for (stm_dbuf_range *r = e->head; r; r = r->next) {
-            if (ranges_overlap(r->off, r->len, off, len)) {
-                if (!first_ov) first_ov = r;
-                last_ov = r;
-                dropped_bytes += r->len;
-                removed_footprint += r->charge;
-                if (r->cover) r->cover->keep--;
-            }
-        }
+    for (; e && past < e->ranges.n && range_at(e, past)->off < end; past++) {
+        const stm_dbuf_range *r = range_at(e, past);
+        dropped_bytes += r->len;
+        removed_footprint += r->charge;
+        if (r->cover) r->cover->keep = r->cover->refs;
     }
-    uint64_t end = off + len;
+    const stm_dbuf_range *first_ov = past > at ? range_at(e, at) : NULL;
+    const stm_dbuf_range *last_ov  = past > at ? range_at(e, past - 1u) : NULL;
     uint64_t head_len = (first_ov && first_ov->off < off)
                             ? off - first_ov->off : 0u;
     uint64_t last_end = last_ov ? last_ov->off + last_ov->len : 0u;
@@ -442,10 +594,7 @@ static stm_status dbuf_insert_bounded(stm_dirty_buffer *buf,
     stm_dbuf_cover *share = NULL;
     uint64_t cover_charge = 0;
     if (extra_blocks > 0u) {
-        for (stm_dbuf_cover *c = e ? e->covers : NULL; c && !share;
-             c = c->next)
-            if (c->lo < c->hi && c->lo <= c_lo && c_hi <= c->hi && c_lo < c_hi)
-                share = c;
+        share = e ? cover_holding(e, c_lo, c_hi) : NULL;
         if (!share)
             cover_charge = extra_blocks
                          + blocks_spanned(buf, off, len)
@@ -455,15 +604,32 @@ static stm_status dbuf_insert_bounded(stm_dirty_buffer *buf,
     uint64_t new_charge  = covered
         ? (len + DBUF_RECPIECE - 1u) / DBUF_RECPIECE
         : blocks_spanned(buf, off, len);
+    stm_dbuf_range *grow = (covered || past > at)
+                         ? NULL : range_to_grow(buf, e, at, off, len);
+    if (grow) {
+        removed_footprint = grow->charge;
+        new_charge = blocks_spanned(buf, grow->off, grow->len + len);
+    }
     uint64_t head_charge = head_len > 0u
         ? range_charge(buf, first_ov->off, head_len, first_ov->cover) : 0u;
     uint64_t tail_charge = tail_len > 0u
         ? range_charge(buf, end, tail_len, last_ov->cover) : 0u;
+    /* What the insert leaves each cover it touches. */
+    if (share) share->keep = share->refs;
+    for (size_t i = at; i < past; i++)
+        if (range_at(e, i)->cover) range_at(e, i)->cover->keep--;
     if (head_len > 0u && first_ov->cover) first_ov->cover->keep++;
     if (tail_len > 0u && last_ov->cover) last_ov->cover->keep++;
     if (share) share->keep++;
-    for (stm_dbuf_cover *c = e ? e->covers : NULL; c; c = c->next)
-        if (c->keep == 0u) removed_footprint += c->charge;
+    stm_dbuf_cover *ended = NULL;
+    for (size_t i = at; i < past; i++) {
+        stm_dbuf_cover *c = range_at(e, i)->cover;
+        if (!c || c->keep != 0u) continue;
+        c->keep = COVER_ENDS;                /* once, however many held it */
+        c->next = ended;
+        ended = c;
+        removed_footprint += c->charge;
+    }
     uint64_t added_footprint = new_charge + head_charge + tail_charge
                              + cover_charge;
 
@@ -512,11 +678,26 @@ static stm_status dbuf_insert_bounded(stm_dirty_buffer *buf,
         taken = 0u;
     }
 
+    if (grow) {
+        memcpy(grow->data + grow->len, data, (size_t)len);
+        grow->len   += len;
+        grow->charge = new_charge;
+        e->bytes         += (size_t)len;
+        buf->total_bytes += (size_t)len;
+        goto charge;
+    }
+
     /* Allocate the new range AND both remnants up-front (so a malloc
      * failure leaves the buffer unmodified). The remnant data is copied
      * out of the still-live overlapped ranges before any mutation. */
     stm_dbuf_range *newr = NULL, *headr = NULL, *tailr = NULL;
     stm_dbuf_cover *newc = NULL;
+    const bool made = !e;
+    if (made) e = get_or_create_inode_locked(buf, dataset_id, ino);
+    if (!e) goto oom;
+    const size_t kept = 1u + (head_len > 0u) + (tail_len > 0u);
+    if (!vec_ready(&e->ranges, at, kept > past - at ? kept - (past - at) : 0u))
+        goto oom;
     if (covered && !share) {
         newc = malloc(sizeof *newc);
         if (!newc) goto oom;
@@ -525,97 +706,61 @@ static stm_status dbuf_insert_bounded(stm_dirty_buffer *buf,
         newc->charge = cover_charge;
         newc->refs = 1u;
         newc->keep = 1u;
+        newc->next = NULL;
+        if (!vec_ready(&e->covers, cover_past(e, newc->lo), 1u)) goto oom;
     }
-    newr = malloc(sizeof *newr);
+    newr = new_range(buf, off, len, data, new_charge, share ? share : newc);
     if (!newr) goto oom;
-    newr->off = off;
-    newr->len = len;
-    newr->charge = new_charge;
-    newr->cover = share ? share : newc;
-    newr->cap = 0;
-    newr->next = NULL;
-    newr->data = shelf_alloc(buf, len, &newr->cap);
-    if (!newr->data) goto oom;
-    memcpy(newr->data, data, (size_t)len);
-
     if (head_len > 0u) {
-        headr = malloc(sizeof *headr);
+        headr = new_range(buf, first_ov->off, head_len, first_ov->data,
+                          head_charge, first_ov->cover);
         if (!headr) goto oom;
-        headr->off = first_ov->off;
-        headr->len = head_len;
-        headr->charge = head_charge;
-        headr->cover = first_ov->cover;
-        headr->cap = 0;
-        headr->next = NULL;
-        headr->data = shelf_alloc(buf, head_len, &headr->cap);
-        if (!headr->data) goto oom;
-        memcpy(headr->data, first_ov->data, (size_t)head_len);
     }
     if (tail_len > 0u) {
-        tailr = malloc(sizeof *tailr);
+        tailr = new_range(buf, end, tail_len,
+                          last_ov->data + (last_ov->len - tail_len),
+                          tail_charge, last_ov->cover);
         if (!tailr) goto oom;
-        tailr->off = end;
-        tailr->len = tail_len;
-        tailr->charge = tail_charge;
-        tailr->cover = last_ov->cover;
-        tailr->cap = 0;
-        tailr->next = NULL;
-        tailr->data = shelf_alloc(buf, tail_len, &tailr->cap);
-        if (!tailr->data) goto oom;
-        memcpy(tailr->data, last_ov->data + (last_ov->len - tail_len),
-               (size_t)tail_len);
     }
 
-    /* Find-or-create the inode entry. We allocated the new ranges
-     * already; if get_or_create fails we have to clean up. */
-    e = get_or_create_inode_locked(buf, dataset_id, ino);
-    if (!e) goto oom;
-
-    /* Walk the sorted range list. Drop overlapped ranges + find the
-     * insertion point, then splice head-remnant -> new -> tail-remnant.
-     * Order stays sorted: headr->off < off (a strict prefix of the first
-     * overlapped range), tailr->off == end, and any kept range past the
-     * splice has r->off >= end but cannot start inside [end, end+tail_len)
-     * (it would have overlapped last_ov, violating the invariant). */
-    stm_dbuf_range **slot = &e->head;
-    while (*slot) {
-        stm_dbuf_range *r = *slot;
-        if (ranges_overlap(r->off, r->len, off, len)) {
-            /* Superseded: its salvageable head/tail already live in
-             * headr/tailr. */
-            *slot = r->next;
-            e->bytes -= r->len;
-            buf->total_bytes -= r->len;
-            uint64_t sp = r->charge;
-            e->footprint_blocks         -= sp;
-            buf->total_footprint_blocks -= sp;
-            free_range(buf, r);
-            continue;
-        }
-        if (r->off >= end) break;   /* insertion point reached */
-        slot = &r->next;
+    /* Nothing fails from here on. First the covers, which the superseded
+     * ranges still name: what the insert left them, and the ended ones off
+     * the array. */
+    if (newc) {
+        *vec_splice(&e->covers, cover_past(e, newc->lo), 0u, 1u) = newc;
+        if (newc->hi - newc->lo > e->cover_span)
+            e->cover_span = newc->hi - newc->lo;
     }
-    if (tailr) { tailr->next = *slot; *slot = tailr; }
-    else       { newr->next  = *slot; }
-    if (tailr) newr->next = tailr;
-    if (headr) { headr->next = newr; *slot = headr; }
-    else       { *slot = newr; }
-    /* The covers the superseded ranges held: what the insert left them. */
-    for (stm_dbuf_cover **cs = &e->covers; *cs; ) {
-        stm_dbuf_cover *c = *cs;
-        c->refs = c->keep;
-        if (c->refs > 0u) { cs = &c->next; continue; }
-        *cs = c->next;
-        e->footprint_blocks         -= c->charge;
-        buf->total_footprint_blocks -= c->charge;
+    if (share) share->refs = share->keep;
+    for (size_t i = at; i < past; i++) {
+        stm_dbuf_cover *c = range_at(e, i)->cover;
+        if (c && c->keep != COVER_ENDS) c->refs = c->keep;
+    }
+    while (ended) {
+        stm_dbuf_cover *c = ended;
+        ended = c->next;
+        cover_unlink(e, c);
         free(c);
     }
-    if (newc) { newc->next = e->covers; e->covers = newc; }
-    size_t added = (size_t)len + (size_t)head_len + (size_t)tail_len;
-    e->bytes         += added;
-    buf->total_bytes += added;
-    e->footprint_blocks         += added_footprint;
-    buf->total_footprint_blocks += added_footprint;
+    /* Then the ranges: head-remnant -> new -> tail-remnant in the place of
+     * the superseded ones, whose salvageable bytes lie in the remnants.
+     * Order stays sorted: headr->off < off (a strict prefix of the first
+     * overlapped range), tailr->off == end, and any kept range past them
+     * has r->off >= end but cannot start inside [end, end+tail_len) (it
+     * would have overlapped last_ov, violating the invariant). */
+    for (size_t i = at; i < past; i++) free_range(buf, range_at(e, i));
+    void **slot = vec_splice(&e->ranges, at, past - at, kept);
+    if (headr) *slot++ = headr;
+    *slot++ = newr;
+    if (tailr) *slot = tailr;
+    e->bytes         = e->bytes - superseded + (size_t)len;
+    buf->total_bytes = buf->total_bytes - superseded + (size_t)len;
+
+charge:
+    e->footprint_blocks = e->footprint_blocks - removed_footprint
+                        + added_footprint;
+    buf->total_footprint_blocks = buf->total_footprint_blocks
+                                - removed_footprint + added_footprint;
     if (removed_footprint > added_footprint && buf->release)
         buf->release(buf->res_user, removed_footprint - added_footprint);
     if (hold_end > e->held_end) e->held_end = hold_end;
@@ -627,7 +772,7 @@ oom:
     free(newc);
     if (newr)  { free(newr->data);  free(newr);  }
     if (headr) { free(headr->data); free(headr); }
-    if (tailr) { free(tailr->data); free(tailr); }
+    if (e && made) destroy_inode_locked(buf, e);
     if (taken > 0u && buf->release) buf->release(buf->res_user, taken);
     pthread_mutex_unlock(&buf->mu);
     return STM_ENOMEM;
@@ -720,15 +865,12 @@ stm_status stm_dirty_buffer_lookup(stm_dirty_buffer *buf,
         return STM_OK;
     }
 
-    /* Walk the sorted range list. Copy the LONGEST CONTIGUOUS prefix
-     * of [off, off+len) into out_buf. Stop at the first gap. */
+    /* Copy the LONGEST CONTIGUOUS prefix of [off, off+len) into out_buf.
+     * Stop at the first gap. */
     uint8_t *dst = (uint8_t *)out_buf;
     uint64_t covered = 0;
-    for (stm_dbuf_range *r = e->head; r; r = r->next) {
-        if (r->off + r->len <= off + covered) {
-            /* Range ends before our cursor — skip. */
-            continue;
-        }
+    for (size_t i = first_past(e, off); i < e->ranges.n; i++) {
+        const stm_dbuf_range *r = range_at(e, i);
         if (r->off > off + covered) {
             /* Gap before this range. Stop. */
             break;
@@ -758,9 +900,9 @@ stm_status stm_dirty_buffer_lookup(stm_dirty_buffer *buf,
 static void overlay_locked(const stm_dbuf_inode *e, uint64_t req_off,
                            uint64_t req_end, uint8_t *dst)
 {
-    for (const stm_dbuf_range *r = e->head; r; r = r->next) {
-        if (r->off >= req_end) break;          /* list sorted; no more overlap */
-        if (r->off + r->len <= req_off) continue; /* range fully before req */
+    for (size_t i = first_past(e, req_off); i < e->ranges.n; i++) {
+        const stm_dbuf_range *r = range_at(e, i);
+        if (r->off >= req_end) break;          /* sorted; no more overlap */
         uint64_t s  = (r->off > req_off) ? r->off : req_off;
         uint64_t en = (r->off + r->len < req_end) ? (r->off + r->len) : req_end;
         if (en <= s) continue;
@@ -888,37 +1030,38 @@ static stm_status drain_inode_coalesced_locked(stm_dirty_buffer *buf,
     const uint64_t ds = e->dataset_id, ino = e->ino;
     const uint64_t BLK = (uint64_t)STM_UB_SIZE;
 
-    while (e->head) {
-        stm_dbuf_range *first = e->head;
+    while (e->ranges.n > 0u) {
+        const stm_dbuf_range *first = range_at(e, 0u);
         uint64_t run_start   = first->off;
         uint64_t run_end     = first->off + first->len;
         uint64_t aligned_off = run_start & ~(BLK - 1u);
 
         /* Extend over contiguous ranges while the emitted extent's
          * 4 KiB-aligned span stays within the recordsize cap. */
-        stm_dbuf_range *stop = first->next;
-        while (stop && stop->off == run_end) {
-            uint64_t cand_end    = stop->off + stop->len;
+        size_t stop = 1u;                      /* the run: [0, stop) */
+        while (stop < e->ranges.n && range_at(e, stop)->off == run_end) {
+            uint64_t cand_end    = run_end + range_at(e, stop)->len;
             uint64_t aligned_end = (cand_end + BLK - 1u) & ~(BLK - 1u);
             if (aligned_end - aligned_off > (uint64_t)buf->inode_cap) break;
             run_end = cand_end;
-            stop    = stop->next;
+            stop++;
         }
 
         uint64_t    run_len   = run_end - run_start;
         const void *emit_data = first->data;   /* single-range fast path */
         uint8_t    *coal      = NULL;
-        if (first->next != stop) {
+        if (stop > 1u) {
             coal = malloc((size_t)run_len);
             if (coal) {
-                for (stm_dbuf_range *x = first; x != stop; x = x->next)
+                for (size_t i = 0u; i < stop; i++) {
+                    const stm_dbuf_range *x = range_at(e, i);
                     memcpy(coal + (x->off - run_start), x->data,
                            (size_t)x->len);
+                }
                 emit_data = coal;
             } else {
                 /* Transient OOM: degrade to a single-range emit so the
                  * flush still makes progress (never wedges). */
-                stop      = first->next;
                 run_len   = first->len;
                 emit_data = first->data;
             }
@@ -942,9 +1085,10 @@ static stm_status drain_inode_coalesced_locked(stm_dirty_buffer *buf,
         /* Pop what the write took: the run, and every later byte below
          * upto. A range crossing upto keeps its tail. */
         uint64_t popped = 0;
-        while (e->head && e->head->off + e->head->len <= upto) {
-            stm_dbuf_range *done = e->head;
-            e->head = done->next;
+        while (e->ranges.n > 0u) {
+            stm_dbuf_range *done = range_at(e, 0u);
+            if (done->off + done->len > upto) break;
+            (void)vec_splice(&e->ranges, 0u, 1u, 0u);
             e->bytes         -= done->len;
             buf->total_bytes -= done->len;
             uint64_t sp = done->charge + cover_put(e, done->cover);
@@ -954,8 +1098,9 @@ static stm_status drain_inode_coalesced_locked(stm_dirty_buffer *buf,
             free_range(buf, done);
         }
         if (buf->release) buf->release(buf->res_user, popped);
-        if (e->head && e->head->off < upto)
-            trim_range_head(buf, e, e->head, upto - e->head->off);
+        if (e->ranges.n > 0u && range_at(e, 0u)->off < upto)
+            trim_range_head(buf, e, range_at(e, 0u),
+                            upto - range_at(e, 0u)->off);
     }
     return STM_OK;
 }
@@ -968,13 +1113,13 @@ stm_status stm_dirty_buffer_drain_ino(stm_dirty_buffer *buf,
     if (!buf || !cb) return STM_EINVAL;
     pthread_mutex_lock(&buf->mu);
     stm_dbuf_inode *e = find_inode_locked(buf, dataset_id, ino);
-    if (!e || !e->head) {
+    if (!e || e->ranges.n == 0u) {
         pthread_mutex_unlock(&buf->mu);
         return STM_OK;
     }
     bool over = false;
     stm_status rc = drain_inode_coalesced_locked(buf, e, cb, user, &over);
-    if (e->head == NULL) {
+    if (e->ranges.n == 0u) {
         /* Fully drained — destroy entry. */
         destroy_inode_locked(buf, e);
     }
@@ -999,7 +1144,7 @@ static stm_status drain_inodes(stm_dirty_buffer *buf, bool one,
             stm_dbuf_inode *next = e->bucket_next;
             if (one && e->dataset_id != dataset_id) { e = next; continue; }
             stm_status rc = drain_inode_coalesced_locked(buf, e, cb, user, &over);
-            if (e->head == NULL) {
+            if (e->ranges.n == 0u) {
                 destroy_inode_locked(buf, e);
             } else {
                 if (first_err == STM_OK) first_err = rc;
@@ -1072,7 +1217,7 @@ bool stm_dirty_buffer_has_ino(stm_dirty_buffer *buf,
     if (!buf) return false;
     pthread_mutex_lock(&buf->mu);
     stm_dbuf_inode *e = find_inode_locked(buf, dataset_id, ino);
-    bool present = (e != NULL && e->head != NULL);
+    bool present = (e != NULL && e->ranges.n > 0u);
     pthread_mutex_unlock(&buf->mu);
     return present;
 }
