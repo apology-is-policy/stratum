@@ -28,10 +28,15 @@
  * locks land.
  *
  * Memory: every range owns its plaintext buffer (heap-allocated, copied
- * from the caller's data on insert). The buffer's internal arena is
- * malloc-based; future migration to a slab allocator is a v2 perf knob.
+ * from the caller's data on insert). A small write that goes on where a
+ * range ends may be put behind that range's bytes. It is then charged for
+ * the blocks that it spans, once.
  *
- * Cap policy: per-inode cap + global cap, both in bytes. An insert that
+ * Cap policy: per-inode cap + global cap, both in bytes of written data
+ * (not counted: what the buffer keeps about a range, some hundred bytes,
+ * and the room of a growing range, which is at most as much again as its
+ * bytes until a drain takes some of them).
+ * An insert that
  * would push EITHER cap past the limit fails with STM_ENOSPC; the caller
  * (fs.c) MUST drain (= flush) before retrying. The retry-on-ENOSPC dance
  * is documented in stm_fs_write_regular_locked's comments.
