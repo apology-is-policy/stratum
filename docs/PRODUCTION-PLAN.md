@@ -218,7 +218,7 @@ Measure each one with T1.10 first and again afterwards.
 
 | # | Item | Peers | Size |
 |---|---|---|---|
-| T3.1 | **Periodic commit.** Data with no later `fsync` is lost in a crash however old it is, and the clean-commit skip makes an idle timer free | ZFS 5 s, btrfs 30 s | S |
+| T3.1 | **Periodic commit.** Data with no later `fsync` was lost in a crash however old it was. **Done** `0c9b9a77`: `stratumd` commits 5 s after the oldest change that no commit holds (`--commit-interval S`), the buffered files one by one beside the others' work. An idle pool has no timer that runs | ZFS 5 s, btrfs 30 s | S |
 | T3.2 | **Reads stop taking the dataset mutex.** It is held through device writes, so metadata reads wait during that phase of every commit. Resolve the engine through epochs instead, which also makes the lockless claim true at the filesystem level | | M |
 | T3.3 | **Intent log for `fsync`,** with per-file sync. A commit is two barriers and about 212 KiB, and fsync-heavy software such as databases pays that each time. Needs T2.16 | ZIL, btrfs log tree, bcachefs journal | XL |
 | T3.4 | **Commit without stopping writers.** `fs->global` is held exclusively across the drain and the commit; open and syncing generations should overlap | ZFS txg stages | XL |
