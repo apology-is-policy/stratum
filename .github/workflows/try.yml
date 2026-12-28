@@ -1,0 +1,23 @@
+# THROWAWAY, not to land: faults planted in the periodic commit, each to be seen by its test.
+name: leda-try
+on:
+  push:
+    branches: ['try/leda-**']
+permissions:
+  contents: read
+jobs:
+  plant:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: deps
+        run: |
+          { sudo grep -rl packages.microsoft.com /etc/apt/sources.list.d || true; } | sudo xargs -r rm -f
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential pkg-config cmake ninja-build liburing-dev
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 -o /tmp/s.tar.gz https://download.libsodium.org/libsodium/releases/libsodium-1.0.20.tar.gz
+          mkdir /tmp/s && tar xzf /tmp/s.tar.gz -C /tmp/s --strip-components=1
+          cd /tmp/s && ./configure --prefix=/usr/local --disable-debug > /dev/null && make -j$(nproc) > /dev/null && sudo make install > /dev/null && sudo ldconfig
+      - run: cmake -B build -S . -GNinja -DSTM_SANITIZE=off -DSTM_ENABLE_IOURING=ON -DSTM_ENABLE_PQ=OFF -DSTM_WERROR=OFF
+      - run: cmake --build build --target stratumd test_fs_commit_timer test_multi_stratumd_crash
+      - run: python3 .try/plant.py
