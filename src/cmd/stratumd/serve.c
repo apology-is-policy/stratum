@@ -2003,8 +2003,10 @@ static stm_status image_lock(const char *path, int *out_fd, int *out_hold_fd, bo
 /*
  * The device is a file that whoever started the daemon has open, so the claim is on
  * that file and its name is not opened. What cannot be a device is refused before a
- * byte of it is read. On Thylacine a file may lie behind a server that has no locks, as a
- * card's does, which has each file open once at a time instead: nothing is said there.
+ * byte of it is read. A lock that keeps others out wants a descriptor that can write
+ * (flock is a record lock on Thylacine, as on NFS), so one that is open for reading alone
+ * takes a shared one, which keeps every writer out all the same. Behind a server that has no locks,
+ * as a card's has none, nobody but that server can keep a second daemon out: that is said and served.
  */
 static stm_status device_fd_claim(const stm_stratumd_opts *opts)
 {
@@ -2033,14 +2035,16 @@ static stm_status device_fd_claim(const stm_stratumd_opts *opts)
                 fd, opts->fs_path ? opts->fs_path : "", why);
         return STM_EINVAL;
     }
-    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+    if (flock(fd, ((fl & O_ACCMODE) == O_RDONLY ? LOCK_SH : LOCK_EX) | LOCK_NB) != 0) {
         if (errno == EWOULDBLOCK) {
             fprintf(stderr, "stratumd: already open in another stratumd: %s\n", opts->fs_path);
             return STM_EBUSY;
         }
-#if defined(__thylacine__)
-        if (errno == ENOLCK) return STM_OK;
-#endif
+        if (errno == ENOLCK) {
+            fprintf(stderr, "stratumd: the server of %s gives no lock; that server alone "
+                            "keeps a second daemon out\n", opts->fs_path);
+            return STM_OK;
+        }
         fprintf(stderr, "stratumd: warning: cannot lock %s (%s), so nothing "
                         "stops a second daemon opening it\n", opts->fs_path, strerror(errno));
     }

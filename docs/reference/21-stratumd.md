@@ -260,14 +260,17 @@ digits that fit an `int`.
 The file is locked with `flock`, as an image opened by name is, so either way
 of having it keeps the other out (`already open in another stratumd`). The lock
 belongs to the open file, not to the daemon: a starter that keeps its
-descriptor keeps the lock after the daemon has ended. On Thylacine the file's
-server may have no locks (`ENOLCK`), and nothing is said about it there: a card's
-server has each file open once at a time instead.
+descriptor keeps the lock after the daemon has ended. A descriptor open for
+reading alone takes a shared lock: an exclusive one wants a descriptor that can
+write on Thylacine and on NFS. So several daemons may read one file, and none
+may write to it meanwhile. The file's server may give no lock (`ENOLCK`): a card's has none and
+has each file open once at a time instead, and Stratum's own has room for so many. The
+daemon says that and serves.
 
 Tests: `test_device_fd`, against a real daemon. The name given is another
 volume's, which stays as it was byte for byte, or nobody's, which is not
-created; each refusal by its sentence, the volume unchanged; reading alone; and
-a second daemon, by descriptor and by name.
+created; each refusal by its sentence, the volume unchanged; reading alone; a
+second daemon, by descriptor and by name; and two that read, which keep a writer out.
 
 ### The CF-2a dispatch pool (per-connection worker pool)
 

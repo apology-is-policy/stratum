@@ -283,4 +283,38 @@ STM_TEST(device_fd_keeps_a_second_daemon_out)
     drop_volume(&v);
 }
 
+/* Two may read it, and nobody writes to it while one does. */
+STM_TEST(device_fd_for_reading_keeps_a_writer_out)
+{
+    volume v = make_volume("devfd_readers");
+    uint64_t was = sum_of(v.image);
+    int one = opened(v.image, O_RDONLY), two = opened(v.image, O_RDONLY), rw = opened(v.image, O_RDWR);
+    pid_t first = start(one, AT, v.key, "card/2", "7", true);
+    STM_ASSERT(serves(first));
+    g_sock = g_socks[1];
+    pid_t second = start(two, AT, v.key, "card/2", "7", true);
+    STM_ASSERT(serves(second));
+    stop(second);
+    /* The lock is the open file's, and ours is open still: with the second one's gone, the first one's is left. */
+    close(two);
+    ends_and_says(start(rw, AT, v.key, "card/2", "7", false), "already open in another stratumd");
+    ends_and_says(start(rw, AT, v.key, "card/2", "7", true), "already open in another stratumd");
+    g_sock = g_socks[0];
+    STM_ASSERT(serves(first));
+    stop(first);
+    STM_ASSERT_EQ(sum_of(v.image), was);
+    /* The other way round. */
+    close(one);
+    pid_t writer = start(rw, AT, v.key, "card/2", "7", false);
+    STM_ASSERT(serves(writer));
+    g_sock = g_socks[1];
+    one = opened(v.image, O_RDONLY);
+    ends_and_says(start(one, AT, v.key, "card/2", "7", true), "already open in another stratumd");
+    g_sock = g_socks[0];
+    stop(writer);
+    close(one);
+    close(rw);
+    drop_volume(&v);
+}
+
 STM_TEST_MAIN("device_fd")
