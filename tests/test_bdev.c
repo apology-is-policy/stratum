@@ -23,6 +23,7 @@
 #include <linux/magic.h>
 #include <signal.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <sys/vfs.h>
 #include <sys/wait.h>
 #endif
@@ -180,6 +181,49 @@ STM_TEST(bdev_readonly_blocks_writes) {
     stm_bdev_close(d);
     unlink(g_tmp_path);
 }
+
+#if defined(__linux__)
+/* The backend's flushes in this program: so many are interrupted, or fail, before one goes through. */
+static int g_flush_errno, g_flush_misses, g_flush_calls;
+
+static int flush_or_miss(long call, int fd)
+{
+    g_flush_calls++;
+    if (g_flush_misses > 0) {
+        g_flush_misses--;
+        errno = g_flush_errno;
+        return -1;
+    }
+    return (int)syscall(call, fd);
+}
+
+int fsync(int fd) { return flush_or_miss(SYS_fsync, fd); }
+int fdatasync(int fd) { return flush_or_miss(SYS_fdatasync, fd); }
+
+STM_TEST(bdev_an_interrupted_flush_is_made_again) {
+    make_tmp("eintr");
+    stm_bdev_open_opts opts = stm_bdev_open_opts_default();
+    opts.backend = STM_BDEV_BACKEND_POSIX;
+    for (int data = 0; data < 2; data++) {
+        stm_status (*flush)(stm_bdev *) = data ? stm_bdev_fdatasync : stm_bdev_fsync;
+        stm_bdev *d = NULL;
+        STM_ASSERT_OK(stm_bdev_open(g_tmp_path, &opts, &d));
+        STM_ASSERT_OK(stm_bdev_resize(d, 8192));
+        g_flush_calls = 0;
+        g_flush_errno = EINTR;
+        g_flush_misses = 3;
+        STM_ASSERT_OK(flush(d));
+        STM_ASSERT_EQ(g_flush_calls, 4);
+        /* Any other error is told, and not asked away. */
+        g_flush_errno = EIO;
+        g_flush_misses = 1;
+        STM_ASSERT_ERR(flush(d), STM_EIO);
+        STM_ASSERT_EQ(g_flush_calls, 5);
+        stm_bdev_close(d);
+    }
+    unlink(g_tmp_path);
+}
+#endif
 
 STM_TEST(bdev_caps_populated) {
     make_tmp("caps");

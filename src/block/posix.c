@@ -108,6 +108,13 @@ static stm_status errno_to_status(int e)
     }
 }
 
+/* A flush that a signal interrupted has lost nothing, and is made again. Over 9P one can be. */
+#define FLUSH_OR_RETURN(call)                                   \
+    do {                                                        \
+        while ((call) == -1)                                    \
+            if (errno != EINTR) return errno_to_status(errno);  \
+    } while (0)
+
 static stm_status posix_pread_full(int fd, void *buf, size_t len, off_t off)
 {
     uint8_t *p = buf;
@@ -164,8 +171,8 @@ static stm_status op_write(stm_bdev *base, uint64_t off, const void *buf, size_t
  * as F_FULLFSYNC does for a file. */
 static stm_status disk_flush(int fd)
 {
-    if (fsync(fd) == -1) return errno_to_status(errno);
-    if (ioctl(fd, DKIOCSYNCHRONIZECACHE) == -1) return errno_to_status(errno);
+    FLUSH_OR_RETURN(fsync(fd));
+    FLUSH_OR_RETURN(ioctl(fd, DKIOCSYNCHRONIZECACHE));
     return STM_OK;
 }
 #endif
@@ -176,10 +183,10 @@ static stm_status op_fsync(stm_bdev *base)
 #if defined(__APPLE__)
     if (d->is_disk) return disk_flush(d->fd);
     /* On macOS, fsync() does not flush the disk cache. F_FULLFSYNC does. */
-    if (fcntl(d->fd, F_FULLFSYNC) == -1) return errno_to_status(errno);
+    FLUSH_OR_RETURN(fcntl(d->fd, F_FULLFSYNC));
     return STM_OK;
 #else
-    if (fsync(d->fd) == -1) return errno_to_status(errno);
+    FLUSH_OR_RETURN(fsync(d->fd));
     return STM_OK;
 #endif
 }
@@ -201,14 +208,14 @@ static stm_status op_fdatasync(stm_bdev *base)
     if (d->is_disk) return disk_flush(d->fd);
     /* macOS has no fdatasync; F_BARRIERFSYNC (10.14+) is closest. */
     if (fcntl(d->fd, F_BARRIERFSYNC) == -1) {
-        if (fsync(d->fd) == -1) return errno_to_status(errno);
+        FLUSH_OR_RETURN(fsync(d->fd));
     }
     return STM_OK;
 #elif defined(_POSIX_SYNCHRONIZED_IO) && _POSIX_SYNCHRONIZED_IO > 0
-    if (fdatasync(d->fd) == -1) return errno_to_status(errno);
+    FLUSH_OR_RETURN(fdatasync(d->fd));
     return STM_OK;
 #else
-    if (fsync(d->fd) == -1) return errno_to_status(errno);
+    FLUSH_OR_RETURN(fsync(d->fd));
     return STM_OK;
 #endif
 }

@@ -44,9 +44,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#if !defined(__thylacine__)
-#  include <sys/file.h>
-#endif
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -2005,8 +2003,8 @@ static stm_status image_lock(const char *path, int *out_fd, int *out_hold_fd, bo
 /*
  * The device is a file that whoever started the daemon has open, so the claim is on
  * that file and its name is not opened. What cannot be a device is refused before a
- * byte of it is read. Thylacine has no flock: there whoever hands the file over answers
- * for its being nobody else's.
+ * byte of it is read. On Thylacine a file may lie behind a server that has no locks, as a
+ * card's does, which has each file open once at a time instead: nothing is said there.
  */
 static stm_status device_fd_claim(const stm_stratumd_opts *opts)
 {
@@ -2035,16 +2033,17 @@ static stm_status device_fd_claim(const stm_stratumd_opts *opts)
                 fd, opts->fs_path ? opts->fs_path : "", why);
         return STM_EINVAL;
     }
-#if !defined(__thylacine__)
     if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
         if (errno == EWOULDBLOCK) {
             fprintf(stderr, "stratumd: already open in another stratumd: %s\n", opts->fs_path);
             return STM_EBUSY;
         }
+#if defined(__thylacine__)
+        if (errno == ENOLCK) return STM_OK;
+#endif
         fprintf(stderr, "stratumd: warning: cannot lock %s (%s), so nothing "
                         "stops a second daemon opening it\n", opts->fs_path, strerror(errno));
     }
-#endif
     return STM_OK;
 }
 

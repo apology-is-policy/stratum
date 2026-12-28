@@ -260,8 +260,9 @@ digits that fit an `int`.
 The file is locked with `flock`, as an image opened by name is, so either way
 of having it keeps the other out (`already open in another stratumd`). The lock
 belongs to the open file, not to the daemon: a starter that keeps its
-descriptor keeps the lock after the daemon has ended. Thylacine has no `flock`;
-there whoever hands the file over answers for its being nobody else's.
+descriptor keeps the lock after the daemon has ended. On Thylacine the file's
+server may have no locks (`ENOLCK`), and nothing is said about it there: a card's
+server has each file open once at a time instead.
 
 Tests: `test_device_fd`, against a real daemon. The name given is another
 volume's, which stays as it was byte for byte, or nobody's, which is not
