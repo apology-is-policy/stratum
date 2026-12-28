@@ -237,7 +237,7 @@ static stm_status c_direct(place *p)
 }
 static stm_status c_punch(place *p)
 {
-    return stm_fs_fallocate(p->fs, 1, p->ino, 8192, 8192,
+    return stm_fs_fallocate(p->fs, 1, p->ino, 1024 * 1024, 1024 * 1024,
                             STM_FS_FALLOC_FL_PUNCH_HOLE | STM_FS_FALLOC_FL_KEEP_SIZE);
 }
 static stm_status c_truncate(place *p) { return stm_fs_truncate(p->fs, 1, p->ino, 10000); }
@@ -572,7 +572,7 @@ STM_TEST(commit_timer_says_that_it_wedged_the_pool) {
     stm_fs *fs = clean_fs("ct_wedge", &dir);
     stm_fs_set_event_sink(fs, hears, &e);
     const uint64_t ino = new_file(fs, dir, "f");
-    stm_bdev_inject_fail_after(stm_fs_bdev_for_test(fs), 0);
+    stm_bdev_inject_fail_after(stm_fs_bdev_for_test(fs), 1);
     STM_ASSERT_OK(stm_fs_set_commit_interval(fs, INTERVAL));
     STM_ASSERT(comes(&e.lines, 1u));
     STM_ASSERT_EQ(stm_fs_write(fs, 1, ino, 0, "x", 1), STM_EWEDGED);

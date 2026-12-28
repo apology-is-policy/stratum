@@ -301,7 +301,6 @@ typedef struct {
     pid_t   client_pid[MAX_CLIENTS];
     size_t  n_clients;
     char    policy_arg[64];
-    const char *commit_s;     /* --commit-interval, NULL for the default */
 } crash_fixture;
 
 static void crash_fixture_paths(crash_fixture *f, const char *tag)
@@ -335,8 +334,6 @@ static bool spawn_coord(crash_fixture *f)
         "--keyfile", f->key_path,
         "--user-policy", f->policy_arg,
         f->fs_path,
-        (char *)(uintptr_t)(f->commit_s ? "--commit-interval" : NULL),
-        (char *)(uintptr_t)f->commit_s,
         NULL
     };
     f->coord_pid = spawn_stratumd(argv);
@@ -366,11 +363,10 @@ static bool spawn_clients(crash_fixture *f, size_t n)
     return true;
 }
 
-static void crash_fixture_init_every(crash_fixture *f, const char *tag,
-                                     size_t n_clients, const char *commit_s)
+static void crash_fixture_init(crash_fixture *f, const char *tag,
+                                  size_t n_clients)
 {
     memset(f, 0, sizeof *f);
-    f->commit_s = commit_s;
     f->coord_pid = -1;
     for (size_t i = 0; i < MAX_CLIENTS; i++) f->client_pid[i] = -1;
 
@@ -382,12 +378,6 @@ static void crash_fixture_init_every(crash_fixture *f, const char *tag,
 
     STM_ASSERT(spawn_coord(f));
     STM_ASSERT(spawn_clients(f, n_clients));
-}
-
-static void crash_fixture_init(crash_fixture *f, const char *tag,
-                                  size_t n_clients)
-{
-    crash_fixture_init_every(f, tag, n_clients, NULL);
 }
 
 static void crash_fixture_teardown(crash_fixture *f)
@@ -537,6 +527,30 @@ STM_TEST(multi_stratumd_crash_repeated_abrupt_disconnect_survives)
 
 static uint8_t g_said[20 * 1024];
 
+/* One daemon, for this uid's own pool and without a policy; commit_s is its
+ * --commit-interval, NULL leaves it out. */
+static void one_daemon(crash_fixture *f, const char *tag, const char *commit_s)
+{
+    memset(f, 0, sizeof *f);
+    crash_fixture_paths(f, tag);
+    stm_fs_format_opts fopts = default_format_opts();
+    stm_fs_mount_opts mopts = rw_mount_opts();
+    stm_fs *fs = NULL;
+    uint64_t root = 0;
+    STM_ASSERT_OK(stm_fs_format(f->fs_path, &fopts));
+    STM_ASSERT_OK(stm_fs_mount(f->fs_path, &mopts, &fs));
+    STM_ASSERT_OK(stm_fs_init_dataset_root(fs, 1, 0755u, (uint32_t)getuid(), (uint32_t)getgid(), &root));
+    STM_ASSERT_EQ(root, UINT64_C(1));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    char *const argv[] = { (char *)(uintptr_t)g_stratumd_bin, "--listen", f->coord_sock,
+                           "--keyfile", f->key_path, f->fs_path,
+                           (char *)(uintptr_t)(commit_s ? "--commit-interval" : NULL),
+                           (char *)(uintptr_t)commit_s, NULL };
+    f->coord_pid = spawn_stratumd(argv);
+    STM_ASSERT(f->coord_pid > 0);
+    STM_ASSERT(wait_for_socket(f->coord_sock, f->coord_pid, 20 * 1000));
+}
+
 /* Writes the file "kept" through the daemon and syncs nothing. */
 static void write_unsynced(const crash_fixture *f)
 {
@@ -593,7 +607,7 @@ static void kept_after_a_kill(const char *tag, const char *commit_s)
     resolve_stratumd_bin();
     STM_ASSERT(g_stratumd_bin != NULL);
     crash_fixture f;
-    crash_fixture_init_every(&f, tag, 0, commit_s);
+    one_daemon(&f, tag, commit_s);
     write_unsynced(&f);
     const double end = monotonic_seconds() + 30.0;
     while (!a_copy_holds_it(f.fs_path) && monotonic_seconds() < end) usleep(100 * 1000);
@@ -618,7 +632,7 @@ STM_TEST(stratumd_killed_without_it_loses_what_nobody_synced)
     resolve_stratumd_bin();
     STM_ASSERT(g_stratumd_bin != NULL);
     crash_fixture f;
-    crash_fixture_init_every(&f, "lost", 0, "0");
+    one_daemon(&f, "lost", "0");
     write_unsynced(&f);
     usleep(3000 * 1000);
     STM_ASSERT(sigkill_and_reap(f.coord_pid));
