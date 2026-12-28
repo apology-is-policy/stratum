@@ -71,11 +71,20 @@ static uint64_t sum_of(const char *path)
     return h;
 }
 
-/* A daemon with `dev` open as `at` (nothing there for dev < 0) and its output in g_log. */
-static pid_t start(int dev, int at, const char *key, const char *name, const char *n, bool ro)
+/* The daemon with `argv` behind its own name, `dev` open as `at` (nothing there for dev < 0) and its output in g_log. */
+static pid_t start_as(int dev, int at, const char *const argv[])
 {
     const char *bin = getenv("STM_STRATUMD_BIN");
+    const char *all[16];
+    size_t n = 1;
     STM_ASSERT(bin != NULL);
+    all[0] = bin;
+    while (argv[n - 1]) {
+        STM_ASSERT(n < sizeof all / sizeof all[0] - 1);
+        all[n] = argv[n - 1];
+        n++;
+    }
+    all[n] = NULL;
     pid_t pid = fork();
     STM_ASSERT(pid >= 0);
     if (pid != 0) return pid;
@@ -83,9 +92,15 @@ static pid_t start(int dev, int at, const char *key, const char *name, const cha
     if (out < 0 || dup2(out, 1) < 0 || dup2(out, 2) < 0) _exit(126);
     if (dev < 0) close(at);
     else if (dev != at && dup2(dev, at) < 0) _exit(126);
-    execl(bin, bin, name, "--listen", g_sock, "--keyfile", key, "--device-fd", n,
-          ro ? "--read-only" : (char *)NULL, (char *)NULL);
+    execv(bin, (char *const *)(uintptr_t)all);
     _exit(127);
+}
+
+static pid_t start(int dev, int at, const char *key, const char *name, const char *n, bool ro)
+{
+    const char *const argv[] = { name, "--listen", g_sock, "--keyfile", key, "--device-fd", n,
+                                 ro ? "--read-only" : NULL, NULL };
+    return start_as(dev, at, argv);
 }
 
 /* Whether it answers a Tversion before it ends. */
@@ -148,13 +163,18 @@ static bool said(const char *what)
     return false;
 }
 
+static void ends_and_says(pid_t pid, const char *why)
+{
+    int status = status_at_end(pid);
+    STM_ASSERT(WIFEXITED(status) && WEXITSTATUS(status) != 0 && WEXITSTATUS(status) < 126);
+    STM_ASSERT(said(why));
+}
+
 /* It ends by itself, says why, and the volume is what it was. */
 static void refused(const volume *v, int dev, int at, const char *n, bool ro, const char *why)
 {
     uint64_t was = sum_of(v->image);
-    int status = status_at_end(start(dev, at, v->key, "card/3", n, ro));
-    STM_ASSERT(WIFEXITED(status) && WEXITSTATUS(status) != 0 && WEXITSTATUS(status) < 126);
-    STM_ASSERT(said(why));
+    ends_and_says(start(dev, at, v->key, "card/3", n, ro), why);
     STM_ASSERT_EQ(sum_of(v->image), was);
 }
 
@@ -229,6 +249,9 @@ STM_TEST(device_fd_refuses_what_cannot_be_a_device)
     static const char *const no_number[] = { "", "x", "7x", "-7", "+7", " 7", "4294967303", "99999999999999999999" };
     for (size_t i = 0; i < sizeof no_number / sizeof no_number[0]; i++)
         refused(&v, rw, AT, no_number[i], false, "invalid --device-fd");
+    const char *const client[] = { "--role", "client", "--listen", g_sock, "--coordinator-socket", g_socks[1],
+                                   "--datasets-allowed", "**", "--device-fd", "7", NULL };
+    ends_and_says(start_as(rw, AT, client), "a client has no device");
 
     close(append);
     close(wronly);
@@ -249,9 +272,7 @@ STM_TEST(device_fd_keeps_a_second_daemon_out)
     pid_t pid = start(one, AT, v.key, "card/3", "7", false);
     STM_ASSERT(serves(pid));
     g_sock = g_socks[1];
-    int status = status_at_end(start(two, AT, v.key, "card/3", "7", false));
-    STM_ASSERT(WIFEXITED(status) && WEXITSTATUS(status) != 0 && WEXITSTATUS(status) < 126);
-    STM_ASSERT(said("already open in another stratumd"));
+    ends_and_says(start(two, AT, v.key, "card/3", "7", false), "already open in another stratumd");
     int claim = -1, hold = -1;
     STM_ASSERT_ERR(stm_bdev_claim_image(v.image, false, &claim, &hold), STM_EBUSY);
     g_sock = g_socks[0];
