@@ -38,7 +38,6 @@ stm_bdev_open_opts stm_bdev_open_opts_default(void)
     };
 }
 
-#if !defined(__thylacine__)
 int stm_bdev_dup_claimed(int fd, bool read_only)
 {
     int fl = fcntl(fd, F_GETFL);
@@ -50,7 +49,6 @@ int stm_bdev_dup_claimed(int fd, bool read_only)
     }
     return fcntl(fd, F_DUPFD_CLOEXEC, 0);
 }
-#endif
 
 static stm_status open_backend(const char *path, const stm_bdev_open_opts *opts,
                                stm_bdev **out_dev)
@@ -63,7 +61,9 @@ static stm_status open_backend(const char *path, const stm_bdev_open_opts *opts,
 
     if (local.backend == STM_BDEV_BACKEND_AUTO) {
 #if defined(__thylacine__)
-        local.backend = STM_BDEV_BACKEND_THYLACINE;
+        /* A device there is virtio hardware, which this process drives, or a file it was
+         * given open. */
+        local.backend = local.claimed_fd ? STM_BDEV_BACKEND_POSIX : STM_BDEV_BACKEND_THYLACINE;
 #elif STM_HAVE_IOURING
         local.backend = STM_BDEV_BACKEND_IOURING;
 #else
@@ -72,15 +72,13 @@ static stm_status open_backend(const char *path, const stm_bdev_open_opts *opts,
     }
 
     switch (local.backend) {
-#if !defined(__thylacine__)
-    /* The pouch POSIX surface lacks pread/pwrite/fsync at v1.0; the
-     * posix backend would compile-clean but fail at runtime via the
-     * 0xFFFF ENOSYS sentinel. Excluded from the Thylacine build so a
-     * caller passing STM_BDEV_BACKEND_POSIX explicitly gets a clean
-     * STM_ENOTSUPPORTED rather than a runtime ENOSYS. */
     case STM_BDEV_BACKEND_POSIX:
-        return stm_bdev_open_posix(path, &local, out_dev);
+#if defined(__thylacine__)
+        /* Never by its name: a file is a pool's device there only for whoever handed it
+         * over, and a mistyped name would be created. */
+        if (!local.claimed_fd) return STM_ENOTSUPPORTED;
 #endif
+        return stm_bdev_open_posix(path, &local, out_dev);
 #if STM_HAVE_IOURING
     case STM_BDEV_BACKEND_IOURING:
         return stm_bdev_open_iouring(path, &local, out_dev);
@@ -491,7 +489,6 @@ bool stm_bdev_barrier_defer_armed(const stm_bdev *d)
     return d && atomic_load_explicit(&d->barrier_defer, memory_order_relaxed);
 }
 
-#if !defined(__thylacine__)
 uint64_t stm_bdev_device_bytes(int fd)
 {
 #if defined(__APPLE__)
@@ -507,7 +504,6 @@ uint64_t stm_bdev_device_bytes(int fd)
 #endif
     return 0;
 }
-#endif
 
 #if defined(__linux__)
 /* systemd-udevd holds a shared flock on a whole disk while it processes an
@@ -808,11 +804,7 @@ void stm_bdev_iouring_rests_for_test(stm_bdev *d, uint64_t *in, uint64_t *astray
 
 void stm_bdev_posix_alloc_budget_for_test(stm_bdev *d, int budget)
 {
-#if !defined(__thylacine__)
     if (d && d->caps.backend == STM_BDEV_BACKEND_POSIX) stm_posix_alloc_budget(d, budget);
-#else
-    (void)d; (void)budget;
-#endif
 }
 
 void stm_bdev_io_stats(const stm_bdev *d, uint64_t *writes,

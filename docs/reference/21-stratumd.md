@@ -239,6 +239,35 @@ stm_9p_server_destroy(s)
 close(fd)
 ```
 
+### A device that is handed over open (`--device-fd N`)
+
+Opts `device_fd_named` + `device_fd`. The device is the regular file that
+whoever started the daemon has open as descriptor N; `<fs-path>` only names it
+in what is said about it, and is never opened, looked up or created. It is for a
+system where the disks lie behind another program: on Thylacine a card's server
+serves each partition as a file, and the first program opens it and hands it on.
+The daemon then needs no right to any hardware, and cannot reach another disk.
+
+`device_fd_claim` refuses with a sentence and `STM_EINVAL`, before a byte is
+read: descriptors 0 to 2 (the daemon's own lines would be written into the
+pool), nothing open there, no regular file, an empty one, one open for
+appending (Linux appends a `pwrite` to it wherever it was meant to go), one not
+open for reading, one open for reading alone without `--read-only`, and
+`--role client`, which has no device. A descriptor open for writing serves
+`--read-only` as well. What is refused as an argument: anything but decimal
+digits that fit an `int`.
+
+The file is locked with `flock`, as an image opened by name is, so either way
+of having it keeps the other out (`already open in another stratumd`). The lock
+belongs to the open file, not to the daemon: a starter that keeps its
+descriptor keeps the lock after the daemon has ended. Thylacine has no `flock`;
+there whoever hands the file over answers for its being nobody else's.
+
+Tests: `test_device_fd`, against a real daemon. The name given is another
+volume's, which stays as it was byte for byte, or nobody's, which is not
+created; each refusal by its sentence, the volume unchanged; reading alone; and
+a second daemon, by descriptor and by name.
+
 ### The CF-2a dispatch pool (per-connection worker pool)
 
 `--fs-workers N` (opts `fs_workers`; 0 = auto = 4 flat, 1 = the serial

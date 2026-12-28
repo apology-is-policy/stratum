@@ -157,6 +157,13 @@ typedef struct stm_stratumd_opts {
     const char *janus_socket;     /* janus-daemon-routed unwrap */
     bool        read_only;        /* mount read-only */
 
+    /* With device_fd_named: the device is the regular file that whoever started
+     * the daemon has open as `device_fd`, and `fs_path` only names it in what is
+     * said about it: the name is never opened. The descriptor stays the caller's.
+     * STM_EINVAL, before a byte of it is read, for what cannot be the device. */
+    bool        device_fd_named;
+    int         device_fd;
+
     /* SWISS-4m: optional passphrase for KFP1-encrypted keyfiles.
      * When non-NULL, stratumd uses the passphrase-aware mount path.
      * Forwarded into stm_fs_mount_opts; daemon caches it for the

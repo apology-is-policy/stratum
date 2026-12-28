@@ -37,6 +37,7 @@
 #include "proxy_9p.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -106,6 +107,8 @@ static void usage(const char *argv0)
         "  --janus-socket <path>    janus-daemon Unix socket for unwrap "
             "(mutually exclusive with --keyfile)\n"
         "  --read-only              Mount the filesystem read-only\n"
+        "  --device-fd <n>          The device is the file open as descriptor <n>; "
+            "<fs-path> only names it\n"
         "  --msize <bytes>          Max negotiated 9P msize "
             "(default: 128 KiB)\n"
         "  --fs-workers <n>         Per-connection FS worker-pool size "
@@ -332,6 +335,21 @@ int stm_cmd_stratumd_main(int argc, char **argv)
         }
         if (!strcmp(a, "--read-only")) {
             opts.read_only = true;
+            continue;
+        }
+        if (!strcmp(a, "--device-fd") && i + 1 < argc) {
+            const char *arg = argv[++i];
+            char *end = NULL;
+            errno = 0;
+            long v = strtol(arg, &end, 10);
+            if (*arg < '0' || *arg > '9' || *end != '\0' || errno != 0 || v > INT_MAX) {
+                fprintf(stderr, "stratumd: invalid --device-fd: %s "
+                                "(expected the number of a descriptor)\n", arg);
+                stm_ds_policy_table_close(&user_policy_table);
+                return 1;
+            }
+            opts.device_fd = (int)v;
+            opts.device_fd_named = true;
             continue;
         }
         if (!strcmp(a, "--role") && i + 1 < argc) {

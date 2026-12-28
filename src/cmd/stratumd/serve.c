@@ -44,6 +44,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(__thylacine__)
+#  include <sys/file.h>
+#endif
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -1770,7 +1773,7 @@ static stm_status stratumd_run_client(const stm_stratumd_opts *opts)
  * control-byte-free; --corvus-session-token-file required (a WRAP
  * needs a token); --read-only refused (provisioning writes);
  * --ctl-listen refused (one-shot, nothing to serve). */
-static stm_status image_must_exist(const char *path, bool missing_at_claim);
+static stm_status image_must_exist(const stm_stratumd_opts *opts, bool missing_at_claim);
 
 static bool say_scan_refusal(const stm_stratumd_opts *opts, stm_status rc,
                              const stm_sb_scan_refusal *why);
@@ -1859,7 +1862,7 @@ static stm_status stratumd_run_provision(const stm_stratumd_opts *opts, const in
         .scan_refusal              = &refusal,
     };
     stm_fs *fs = NULL;
-    stm_status rc = image_must_exist(opts->fs_path, missing_at_claim);
+    stm_status rc = image_must_exist(opts, missing_at_claim);
     if (rc != STM_OK) return rc;
     rc = stm_fs_mount(opts->fs_path, &mopts, &fs);
     if (rc != STM_OK) {
@@ -1999,18 +2002,66 @@ static stm_status image_lock(const char *path, int *out_fd, int *out_hold_fd, bo
     return STM_OK;
 }
 
+/*
+ * The device is a file that whoever started the daemon has open, so the claim is on
+ * that file and its name is not opened. What cannot be a device is refused before a
+ * byte of it is read. Thylacine has no flock: there whoever hands the file over answers
+ * for its being nobody else's.
+ */
+static stm_status device_fd_claim(const stm_stratumd_opts *opts)
+{
+    const int fd = opts->device_fd;
+    struct stat st;
+    const int fl = fcntl(fd, F_GETFL);
+    const char *why = NULL;
+    if (opts->client_mode)
+        why = "a client has no device";
+    else if (fd <= STDERR_FILENO)
+        why = "the daemon's own input and output are there";
+    else if (fl < 0 || fstat(fd, &st) != 0)
+        why = "nothing is open there";
+    else if (!S_ISREG(st.st_mode))
+        why = "it is no regular file";
+    else if (st.st_size <= 0)
+        why = "the file is empty";
+    else if (fl & O_APPEND)
+        why = "it is open for appending, and a device is written in place";
+    else if ((fl & O_ACCMODE) == O_WRONLY)
+        why = "it is not open for reading";
+    else if (!opts->read_only && (fl & O_ACCMODE) != O_RDWR)
+        why = "it is open for reading alone, and --read-only is not given";
+    if (why) {
+        fprintf(stderr, "stratumd: descriptor %d cannot be the device %s: %s\n",
+                fd, opts->fs_path ? opts->fs_path : "", why);
+        return STM_EINVAL;
+    }
+#if !defined(__thylacine__)
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        if (errno == EWOULDBLOCK) {
+            fprintf(stderr, "stratumd: already open in another stratumd: %s\n", opts->fs_path);
+            return STM_EBUSY;
+        }
+        fprintf(stderr, "stratumd: warning: cannot lock %s (%s), so nothing "
+                        "stops a second daemon opening it\n", opts->fs_path, strerror(errno));
+    }
+#endif
+    return STM_OK;
+}
+
 /* The block layer creates what it is asked to open, and an empty file at a mistyped name helps nobody.
  * One the claim found missing is refused though it is there now: it would be served unclaimed. */
-static stm_status image_must_exist(const char *path, bool missing_at_claim)
+static stm_status image_must_exist(const stm_stratumd_opts *opts, bool missing_at_claim)
 {
 #if !defined(__thylacine__)
+    const char *path = opts->fs_path;
     struct stat st;
+    if (opts->device_fd_named) return STM_OK;
     if (missing_at_claim || (stat(path, &st) != 0 && errno == ENOENT)) {
         fprintf(stderr, "stratumd: no such image: %s\n", path);
         return STM_ENOENT;
     }
 #else
-    (void)path; (void)missing_at_claim;
+    (void)opts; (void)missing_at_claim;
 #endif
     return STM_OK;
 }
@@ -2197,6 +2248,10 @@ stm_status stm_stratumd_run(const stm_stratumd_opts *opts)
 {
     if (!opts || !opts->socket_path)
         return STM_EINVAL;
+    if (opts->device_fd_named) {
+        stm_status s = device_fd_claim(opts);
+        return s == STM_OK ? stratumd_run_locked(opts, &opts->device_fd, false) : s;
+    }
     int lock_fd = -1;
     int lock_hold_fd = -1;
     bool missing = false;
@@ -2259,7 +2314,7 @@ static stm_status stratumd_run_locked(const stm_stratumd_opts *opts, const int *
     };
 
     stm_fs *fs = NULL;
-    stm_status rc = image_must_exist(opts->fs_path, missing_at_claim);
+    stm_status rc = image_must_exist(opts, missing_at_claim);
     if (rc != STM_OK) return rc;
     rc = stm_fs_mount(opts->fs_path, &mopts, &fs);
     if (rc != STM_OK) {

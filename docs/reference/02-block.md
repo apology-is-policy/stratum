@@ -38,7 +38,7 @@ Open options:
 
 | Field | Meaning |
 |---|---|
-| `backend` | `AUTO` (io_uring on Linux, POSIX elsewhere), `POSIX`, `IOURING`. |
+| `backend` | `AUTO` (io_uring on Linux; on Thylacine its own backend, or POSIX for a `claimed_fd`; POSIX elsewhere), `POSIX` (on Thylacine with a `claimed_fd` alone, `STM_ENOTSUPPORTED` without one), `IOURING`, `THYLACINE`. |
 | `direct` | `O_DIRECT` — bypass page cache. Typically false for file-backed tests. |
 | `read_only` | Enforced at write-op time (rejected with `STM_EROFS`). |
 | `queue_depth` | Async queue size. 0 → backend default (512). |
@@ -221,7 +221,7 @@ skipping the per-op copy into kernel memory. Returns
 
 ## Implementation
 
-Four source files under `src/block/`:
+Four source files under `src/block/`, not all of them in every build:
 
 - `bdev.c` — vtable dispatch. Pointer-based fn table (one per backend);
   every public call indirects through the vtable. Adding a backend is
@@ -272,8 +272,10 @@ Four source files under `src/block/`:
   hammer runs on a Pi, and once in CI; `-EAGAIN` reached a sync caller as
   `STM_EAGAIN`, a lock conflict above this layer). Buffers can be
   registered; no op uses them yet. No SQPOLL.
-- `bdev_thylacine.c` -- the Thylacine backend, built there in place of
-  `posix.c`: an async op runs at its submit, its callback called before
+- `bdev_thylacine.c` -- the Thylacine backend, for a pool on hardware of
+  its own. `posix.c` is built there too, for a pool in a file that the
+  process is given open, and never opens one by name: a mistyped name
+  would be created. In this backend an async op runs at its submit, its callback called before
   the submit returns. It drives a virtio-mmio disk itself. The path names
   the disk's slot, `/dev/virtio-blk/<slot>` (0 to 31), or as
   `/dev/virtio-blk` the disk in the highest slot; any other path is
