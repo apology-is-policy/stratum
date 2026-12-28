@@ -100,6 +100,10 @@ static void expect_file(stm_fs *fs, uint64_t dir, const uint8_t *name, uint8_t l
 STM_TEST(commit_timer_off_a_cut_loses_what_nobody_synced) {
     uint64_t dir = 0, ino = 0;
     stm_fs *fs = clean_fs("ct_off", &dir);
+    STM_ASSERT_OK(stm_fs_set_commit_interval(fs, INTERVAL));
+    STM_ASSERT(stm_fs_has_commit_timer_for_test(fs));
+    STM_ASSERT_OK(stm_fs_set_commit_interval(fs, 0));
+    STM_ASSERT(!stm_fs_has_commit_timer_for_test(fs));
     ino = new_file(fs, dir, "f");
     STM_ASSERT_OK(stm_fs_write(fs, 1, ino, 0, g_big, sizeof g_big));
     usleep(5 * INTERVAL * 1000);
@@ -194,21 +198,22 @@ STM_TEST(commit_timer_starts_no_commit_for_a_read) {
     reuse_fs_done(fs);
 }
 
-/* The time counts from the oldest change, so writes that never pause put no commit off. */
+/* The time counts from the oldest change, so changes that never pause put no commit off.
+ * Each is one that asks for room of its own: bytes added to a run that waits do not. */
 STM_TEST(commit_timer_is_not_put_off_by_a_steady_writer) {
     uint64_t dir = 0;
     atomic_uint commits = 0;
     stm_fs *fs = clean_fs("ct_steady", &dir);
     stm_fs_set_uncounted_hook_for_test(fs, count_one, &commits);
-    STM_ASSERT_OK(stm_fs_set_commit_interval(fs, INTERVAL));
+    STM_ASSERT_OK(stm_fs_set_commit_interval(fs, 5 * INTERVAL));
     const uint64_t ino = new_file(fs, dir, "log");
     const uint64_t end = now_ms() + WAIT_MS;
-    uint64_t at = 0;
-    while (atomic_load(&commits) < 4u && now_ms() < end) {
-        STM_ASSERT_OK(stm_fs_write(fs, 1, ino, at++ % 4096u, "l", 1));
+    uint32_t mode = 0600u;
+    while (atomic_load(&commits) < 3u && now_ms() < end) {
+        STM_ASSERT_OK(stm_fs_chmod(fs, 1, ino, mode ^= 0044u));
         usleep(1000);
     }
-    STM_ASSERT(atomic_load(&commits) >= 4u);
+    STM_ASSERT(atomic_load(&commits) >= 3u);
     STM_ASSERT_OK(stm_fs_set_commit_interval(fs, 0));
     stm_fs_set_uncounted_hook_for_test(fs, NULL, NULL);
     reuse_fs_done(fs);
@@ -593,8 +598,7 @@ STM_TEST(commit_timer_of_a_read_only_mount_is_none) {
     mopts.read_only = true;
     STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
     STM_ASSERT_OK(stm_fs_set_commit_interval(fs, INTERVAL));
-    usleep(3 * INTERVAL * 1000);
-    STM_ASSERT(!stm_fs_is_dirty_for_test(fs));
+    STM_ASSERT(!stm_fs_has_commit_timer_for_test(fs));
     STM_ASSERT_EQ(stm_fs_set_commit_interval(NULL, INTERVAL), STM_EINVAL);
     reuse_fs_done(fs);
 }

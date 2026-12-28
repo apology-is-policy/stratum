@@ -4938,6 +4938,11 @@ bool stm_fs_is_dirty_for_test(stm_fs *fs)
 {
     return fs_dirty_since(fs) != 0u;
 }
+
+bool stm_fs_has_commit_timer_for_test(stm_fs *fs)
+{
+    return fs->timer_on;
+}
 #endif
 
 /* Commit the change of `since`, unless a commit has come since it was seen. */

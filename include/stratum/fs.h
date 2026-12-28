@@ -353,8 +353,9 @@ stm_status stm_fs_commit_all(stm_fs *fs);
  * ends it now, and is how a mount begins. A pool without a change is not
  * written to. A commit whose drain fails (no room, or a device that takes
  * no write) is tried again after 1, 2, 4 and up to 16 intervals; one that
- * fails wedges the pool, as any does, and ends the thread with an event. A dropped run is reported where it would be
- * without this (stm_fs_commit). On a read-only mount it does nothing.
+ * fails wedges the pool, as any does, and ends the thread with an event. A
+ * dropped run is reported where it would be without this (stm_fs_commit).
+ * On a read-only mount it does nothing.
  * STM_ENOMEM: no thread. Not beside another call of this, or the unmount. */
 STM_MUST_USE
 stm_status stm_fs_set_commit_interval(stm_fs *fs, uint32_t ms);

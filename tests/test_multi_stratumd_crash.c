@@ -38,6 +38,7 @@
 #include <stratum/9p_client.h>
 #include <stratum/fs.h>
 #include <stratum/types.h>
+#include <stratum/stratumd.h>
 
 #include <errno.h>
 #include <fcntl.h>
@@ -634,7 +635,7 @@ STM_TEST(stratumd_killed_without_it_loses_what_nobody_synced)
     crash_fixture f;
     one_daemon(&f, "lost", "0");
     write_unsynced(&f);
-    usleep(3000 * 1000);
+    usleep((STM_STRATUMD_DEFAULT_COMMIT_S + 3u) * 1000u * 1000u);
     STM_ASSERT(sigkill_and_reap(f.coord_pid));
     f.coord_pid = -1;
     STM_ASSERT(!holds_it(f.fs_path));

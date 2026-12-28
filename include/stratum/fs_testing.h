@@ -461,6 +461,9 @@ stm_status stm_fs_drain_for_test(stm_fs *fs);
  * commit (stm_fs_set_commit_interval) counts its time from. */
 bool stm_fs_is_dirty_for_test(stm_fs *fs);
 
+/* Whether the mount has that thread. */
+bool stm_fs_has_commit_timer_for_test(stm_fs *fs);
+
 /* Admit, in the current epoch, what a test then writes behind the fs:
  * `puts` small records and `dels` deletes on dataset `ds`'s engine (ds 0:
  * none), and `stores` (NULL: none) in the stores. */
