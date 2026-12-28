@@ -20,12 +20,10 @@
  *                                  implicitly handles this at the extent
  *                                  layer).
  *
- * Concurrency: every public call takes the buffer's own mutex. Callers
- * MAY hold fs->lock; the lock ordering is fs->lock outer → dbuf->lock
- * inner. Inverting would risk deadlock with future code paths that touch
- * both. For v1 the FS is single-threaded under fs->lock anyway, so the
- * dbuf->lock is uncontested — kept defensively for the day per-inode FS
- * locks land.
+ * Concurrency: every public call takes the buffer's own mutex, which a
+ * drain holds while the device writes, but for stm_dirty_buffer_inos and the
+ * mark of an inode with nothing buffered. Callers MAY hold the fs's locks;
+ * the ordering is those outer → dbuf's inner.
  *
  * Memory: every range owns its plaintext buffer (heap-allocated, copied
  * from the caller's data on insert). A small write that goes on where a
@@ -417,9 +415,22 @@ void stm_dirty_buffer_drop_ino(stm_dirty_buffer *buf,
                                    uint64_t dataset_id, uint64_t ino);
 
 /*
+ * The inodes that have an entry in part `part` of the buffer, `cap` of them at
+ * most, and their number. For a caller that drains them one after the other: an
+ * entry may be gone when it comes to it, or another there.
+ *
+ * Concurrency: waits for no drain.
+ */
+#define STM_DIRTY_BUFFER_PARTS 256u
+typedef struct { uint64_t ds, ino; } stm_dirty_buffer_ino;
+size_t stm_dirty_buffer_inos(stm_dirty_buffer *buf, uint32_t part,
+                             stm_dirty_buffer_ino *out, size_t cap);
+
+/*
  * The inode's mark now, zeros with nothing buffered for it.
  *
- * Concurrency: takes buf->mu internally.
+ * Concurrency: takes buf->mu internally, but waits for no drain where the inode
+ * has nothing buffered.
  */
 stm_dirty_buffer_mark stm_dirty_buffer_inode_mark(stm_dirty_buffer *buf,
                                                   uint64_t dataset_id,

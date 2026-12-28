@@ -355,10 +355,13 @@ records are asked about again: as much once more for each.
 - Writes below 1 MiB go to a dirty buffer in RAM (8 MiB per inode, 256 MiB overall); larger writes go to the device
   directly. Neither is durable until a commit.
 - **`stratumd` commits by the clock**, 5 s after the oldest change that no commit holds (`--commit-interval S`; 0 is
-  never). So a crash loses what was written in the last 5 s, and in the time that the commit after them takes. A pool
+  never). So a crash loses what was written in the last 5 s, and in the time that the commit after them takes, as long
+  as the device takes what is written to it: a drain that fails is tried again, at the longest after 16 intervals. A pool
   that nobody changes is not written to; a read starts no commit, nor does the count that a read of cold data leaves.
   Commits happen besides on `fsync`, `Tsync`, snapshot, rollback, unmount and space pressure.
-- That commit runs between the operations and beside the reads. If its drain fails, which wedges nothing, it is tried
+- That commit writes the buffered files one by one while the others go on, and then what has come since, between the
+  operations. A read waits for it only where the file itself has bytes in the buffer. Without room for them it makes
+  some, and shuts everybody out meanwhile. If a drain fails, which wedges nothing, it is tried
   again after 1, 2, 4, 8 and then every 16 intervals; if the commit fails, the pool is wedged as by any other, and an
   event says so. A write that a drain had to drop is reported at the file's next `fsync` as before.
 - A program that mounts through the library has no such commit unless it asks (`stm_fs_set_commit_interval`).

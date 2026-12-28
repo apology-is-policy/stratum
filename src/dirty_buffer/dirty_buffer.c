@@ -56,7 +56,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define STM_DBUF_BUCKETS 256u
+#define STM_DBUF_BUCKETS STM_DIRTY_BUFFER_PARTS
 
 /* The covering write a drain makes for a range that partly overlaps
  * extents: every range inside it shares this one charge, so writes into
@@ -139,6 +139,10 @@ typedef struct stm_dbuf_inode {
 
 struct stm_dirty_buffer {
     pthread_mutex_t   mu;
+    pthread_mutex_t   turn;     /* held while waiting for mu (buf_lock) */
+    pthread_mutex_t   chains;   /* a leaf: which inodes have an entry is
+                                 * changed under mu and this, and read
+                                 * under either */
     size_t            inode_cap;
     size_t            global_cap;
     size_t            total_bytes;
@@ -157,6 +161,16 @@ struct stm_dirty_buffer {
 
 /* ───────────────────────────── helpers ────────────────────────────── */
 
+/* A drain holds mu while the device writes, and may take it again at once for
+ * the next inode. A mutex promises its waiters nothing then; behind `turn`
+ * one of them gets it in between. */
+static void buf_lock(stm_dirty_buffer *buf)
+{
+    pthread_mutex_lock(&buf->turn);
+    pthread_mutex_lock(&buf->mu);
+    pthread_mutex_unlock(&buf->turn);
+}
+
 static uint32_t bucket_hash(uint64_t ds, uint64_t ino)
 {
     /* Mix dataset_id + ino. xxHash would be nicer; this is enough for
@@ -168,6 +182,7 @@ static uint32_t bucket_hash(uint64_t ds, uint64_t ino)
     return (uint32_t)(x % STM_DBUF_BUCKETS);
 }
 
+/* Caller holds mu or chains. */
 static stm_dbuf_inode *find_inode_locked(stm_dirty_buffer *buf,
                                            uint64_t ds, uint64_t ino)
 {
@@ -189,8 +204,10 @@ static stm_dbuf_inode *get_or_create_inode_locked(stm_dirty_buffer *buf,
     e->dataset_id = ds;
     e->ino = ino;
     uint32_t b = bucket_hash(ds, ino);
+    pthread_mutex_lock(&buf->chains);
     e->bucket_next = buf->buckets[b];
     buf->buckets[b] = e;
+    pthread_mutex_unlock(&buf->chains);
     return e;
 }
 
@@ -344,7 +361,7 @@ void stm_dirty_buffer_shelf_stats(stm_dirty_buffer *buf,
                                     uint64_t *hits, uint64_t *misses)
 {
     if (!buf) { if (hits) *hits = 0; if (misses) *misses = 0; return; }
-    pthread_mutex_lock(&buf->mu);
+    buf_lock(buf);
     if (hits)   *hits   = buf->shelf_hits;
     if (misses) *misses = buf->shelf_misses;
     pthread_mutex_unlock(&buf->mu);
@@ -376,8 +393,10 @@ static void destroy_inode_locked(stm_dirty_buffer *buf, stm_dbuf_inode *e)
 {
     uint32_t b = bucket_hash(e->dataset_id, e->ino);
     stm_dbuf_inode **slot = &buf->buckets[b];
+    pthread_mutex_lock(&buf->chains);
     while (*slot && *slot != e) slot = &(*slot)->bucket_next;
     if (*slot) *slot = e->bucket_next;
+    pthread_mutex_unlock(&buf->chains);
     buf->total_bytes -= e->bytes;
     buf->total_footprint_blocks -= e->footprint_blocks;
     if (e->footprint_blocks > 0u && buf->release)
@@ -452,7 +471,10 @@ stm_status stm_dirty_buffer_create(size_t per_inode_cap_bytes,
     if (per_inode_cap_bytes > global_cap_bytes) return STM_EINVAL;
     stm_dirty_buffer *buf = calloc(1, sizeof *buf);
     if (!buf) return STM_ENOMEM;
-    if (pthread_mutex_init(&buf->mu, NULL) != 0) {
+    pthread_mutex_t *const m[] = { &buf->mu, &buf->turn, &buf->chains };
+    for (size_t i = 0; i < sizeof m / sizeof m[0]; i++) {
+        if (pthread_mutex_init(m[i], NULL) == 0) continue;
+        while (i > 0u) pthread_mutex_destroy(m[--i]);
         free(buf);
         return STM_ENOMEM;
     }
@@ -467,7 +489,7 @@ stm_status stm_dirty_buffer_create(size_t per_inode_cap_bytes,
 void stm_dirty_buffer_destroy(stm_dirty_buffer *buf)
 {
     if (!buf) return;
-    pthread_mutex_lock(&buf->mu);
+    buf_lock(buf);
     for (uint32_t b = 0; b < STM_DBUF_BUCKETS; b++) {
         stm_dbuf_inode *e = buf->buckets[b];
         while (e) {
@@ -481,6 +503,8 @@ void stm_dirty_buffer_destroy(stm_dirty_buffer *buf)
         free(buf->shelf[i].p);
     buf->shelf_n = 0;
     pthread_mutex_unlock(&buf->mu);
+    pthread_mutex_destroy(&buf->chains);
+    pthread_mutex_destroy(&buf->turn);
     pthread_mutex_destroy(&buf->mu);
     free(buf);
 }
@@ -559,7 +583,7 @@ static stm_status dbuf_insert_bounded(stm_dirty_buffer *buf,
     if (off > UINT64_MAX - len) return STM_EINVAL;
     if (len > buf->inode_cap) return STM_ENOSPC;  /* impossibly large */
 
-    pthread_mutex_lock(&buf->mu);
+    buf_lock(buf);
     uint64_t c_lo = 0, c_hi = 0;
     if (admit) {
         stm_status as = admit(admit_user, dataset_id, ino, off, len,
@@ -842,7 +866,7 @@ void stm_dirty_buffer_set_charge_factor(stm_dirty_buffer *buf,
                                         uint32_t factor)
 {
     if (!buf || factor == 0u) return;
-    pthread_mutex_lock(&buf->mu);
+    buf_lock(buf);
     buf->charge_factor = factor;
     pthread_mutex_unlock(&buf->mu);
 }
@@ -853,7 +877,7 @@ void stm_dirty_buffer_set_reservation(stm_dirty_buffer *buf,
                                       void *user)
 {
     if (!buf) return;
-    pthread_mutex_lock(&buf->mu);
+    buf_lock(buf);
     buf->reserve  = reserve;
     buf->release  = release;
     buf->res_user = user;
@@ -870,7 +894,7 @@ stm_status stm_dirty_buffer_lookup(stm_dirty_buffer *buf,
     if (len == 0) return STM_OK;
     if (off > UINT64_MAX - len) return STM_EINVAL;
 
-    pthread_mutex_lock(&buf->mu);
+    buf_lock(buf);
     stm_dbuf_inode *e = find_inode_locked(buf, dataset_id, ino);
     if (!e) {
         pthread_mutex_unlock(&buf->mu);
@@ -936,7 +960,7 @@ stm_dirty_buffer_mark stm_dirty_buffer_overlay(stm_dirty_buffer *buf,
     if (!buf || !out_buf || req_len == 0 || req_off > UINT64_MAX - req_len)
         return mark_locked(NULL);
 
-    pthread_mutex_lock(&buf->mu);
+    buf_lock(buf);
     stm_dbuf_inode *e = find_inode_locked(buf, dataset_id, ino);
     if (e) overlay_locked(e, req_off, req_off + req_len, (uint8_t *)out_buf);
     const stm_dirty_buffer_mark m = mark_locked(e);
@@ -954,7 +978,7 @@ stm_status stm_dirty_buffer_fill_and_overlay(stm_dirty_buffer *buf,
     if (!buf || !out_buf || !fill || req_len == 0 ||
         req_off > UINT64_MAX - req_len)
         return STM_EINVAL;
-    pthread_mutex_lock(&buf->mu);
+    buf_lock(buf);
     const stm_status s = fill(arg);
     const stm_dbuf_inode *e = find_inode_locked(buf, dataset_id, ino);
     if (s == STM_OK && e)
@@ -1123,7 +1147,7 @@ stm_status stm_dirty_buffer_drain_ino(stm_dirty_buffer *buf,
                                           void *user)
 {
     if (!buf || !cb) return STM_EINVAL;
-    pthread_mutex_lock(&buf->mu);
+    buf_lock(buf);
     stm_dbuf_inode *e = find_inode_locked(buf, dataset_id, ino);
     if (!e || e->ranges.n == 0u) {
         pthread_mutex_unlock(&buf->mu);
@@ -1145,7 +1169,7 @@ static stm_status drain_inodes(stm_dirty_buffer *buf, bool one,
                                stm_dirty_buffer_drain_cb cb, void *user)
 {
     if (!buf || !cb) return STM_EINVAL;
-    pthread_mutex_lock(&buf->mu);
+    buf_lock(buf);
     stm_status first_err = STM_OK;
     bool over = false;
     /* Per-inode iteration uses the same pop-on-success semantics as
@@ -1187,7 +1211,7 @@ void stm_dirty_buffer_drop_ino(stm_dirty_buffer *buf,
                                    uint64_t dataset_id, uint64_t ino)
 {
     if (!buf) return;
-    pthread_mutex_lock(&buf->mu);
+    buf_lock(buf);
     stm_dbuf_inode *e = find_inode_locked(buf, dataset_id, ino);
     if (e) destroy_inode_locked(buf, e);
     pthread_mutex_unlock(&buf->mu);
@@ -1198,17 +1222,36 @@ stm_dirty_buffer_mark stm_dirty_buffer_inode_mark(stm_dirty_buffer *buf,
                                                   uint64_t ino)
 {
     if (!buf) return mark_locked(NULL);
-    pthread_mutex_lock(&buf->mu);
+    /* Most inodes have no entry, and a read of one must not wait for a drain
+     * of others. */
+    pthread_mutex_lock(&buf->chains);
+    const bool none = !find_inode_locked(buf, dataset_id, ino);
+    pthread_mutex_unlock(&buf->chains);
+    if (none) return mark_locked(NULL);
+    buf_lock(buf);
     const stm_dirty_buffer_mark m =
         mark_locked(find_inode_locked(buf, dataset_id, ino));
     pthread_mutex_unlock(&buf->mu);
     return m;
 }
 
+size_t stm_dirty_buffer_inos(stm_dirty_buffer *buf, uint32_t part,
+                             stm_dirty_buffer_ino *out, size_t cap)
+{
+    if (!buf || !out || part >= STM_DBUF_BUCKETS) return 0;
+    size_t n = 0;
+    pthread_mutex_lock(&buf->chains);
+    for (const stm_dbuf_inode *e = buf->buckets[part]; e && n < cap;
+         e = e->bucket_next)
+        out[n++] = (stm_dirty_buffer_ino){ .ds = e->dataset_id, .ino = e->ino };
+    pthread_mutex_unlock(&buf->chains);
+    return n;
+}
+
 uint64_t stm_dirty_buffer_total_footprint_blocks(stm_dirty_buffer *buf)
 {
     if (!buf) return 0;
-    pthread_mutex_lock(&buf->mu);
+    buf_lock(buf);
     uint64_t f = buf->total_footprint_blocks;
     pthread_mutex_unlock(&buf->mu);
     return f;
@@ -1217,7 +1260,7 @@ uint64_t stm_dirty_buffer_total_footprint_blocks(stm_dirty_buffer *buf)
 size_t stm_dirty_buffer_total_bytes(stm_dirty_buffer *buf)
 {
     if (!buf) return 0;
-    pthread_mutex_lock(&buf->mu);
+    buf_lock(buf);
     size_t b = buf->total_bytes;
     pthread_mutex_unlock(&buf->mu);
     return b;
@@ -1227,7 +1270,7 @@ bool stm_dirty_buffer_has_ino(stm_dirty_buffer *buf,
                                   uint64_t dataset_id, uint64_t ino)
 {
     if (!buf) return false;
-    pthread_mutex_lock(&buf->mu);
+    buf_lock(buf);
     stm_dbuf_inode *e = find_inode_locked(buf, dataset_id, ino);
     bool present = (e != NULL && e->ranges.n > 0u);
     pthread_mutex_unlock(&buf->mu);

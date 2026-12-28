@@ -2597,31 +2597,26 @@ static stm_status stratumd_run_locked(const stm_stratumd_opts *opts, const int *
         }
     }
 
-    if (stm_fs_set_commit_interval(fs, opts->commit_interval_ms) != STM_OK) {
-        /* Served without it, what is written and not synced would wait for the stop. */
-        fprintf(stderr, "stratumd: no thread for the periodic commit\n");
-        if (cnc) (void)stm_corvus_notify_stop(cnc);
-        if (ctl_fd >= 0) stm_unix_listen_retire(ctl_fd, opts->ctl_socket_path);
-        if (ctl_started) stratumd_stop_ctl(ctl_fd, ctl_tid, &wctx.own_stop);
-        close(listen_fd);
-        (void)unlink(fs_staged);
-        if (ctl_fd >= 0) close(ctl_fd);
-        if (ctl) stm_ctl_destroy(ctl);
-        if (scrub) stm_scrub_close(scrub);
-        (void)stm_fs_unmount(fs);
-        return STM_ENOMEM;
-    }
-
     /* Every other step that can fail is behind: the FS socket takes its path,
      * unless something took the path since the look. */
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     if (stm_stratumd_test_before_publish) stm_stratumd_test_before_publish();
 #endif
-    int published = stm_unix_listen_publish(listen_fd, fs_staged, opts->socket_path);
+    /* Served without its thread, what is written and not synced would wait for the
+     * stop. */
+    const stm_status timed = stm_fs_set_commit_interval(fs, opts->commit_interval_ms);
+    int published = -1;
+    if (timed != STM_OK) {
+        fprintf(stderr, "stratumd: no thread for the periodic commit\n");
+        (void)unlink(fs_staged);
+    } else {
+        published = stm_unix_listen_publish(listen_fd, fs_staged, opts->socket_path);
+        if (published != 0)
+            fprintf(stderr,
+                "stratumd: listen on %s failed: %s%s\n",
+                opts->socket_path, strerror(-published), stm_unix_listen_hint(published));
+    }
     if (published != 0) {
-        fprintf(stderr,
-            "stratumd: listen on %s failed: %s%s\n",
-            opts->socket_path, strerror(-published), stm_unix_listen_hint(published));
         if (cnc) (void)stm_corvus_notify_stop(cnc);
         if (ctl_fd >= 0) stm_unix_listen_retire(ctl_fd, opts->ctl_socket_path);
         if (ctl_started) stratumd_stop_ctl(ctl_fd, ctl_tid, &wctx.own_stop);
@@ -2630,7 +2625,7 @@ static stm_status stratumd_run_locked(const stm_stratumd_opts *opts, const int *
         if (ctl) stm_ctl_destroy(ctl);
         if (scrub) stm_scrub_close(scrub);
         (void)stm_fs_unmount(fs);
-        return STM_EBACKEND;
+        return timed != STM_OK ? timed : STM_EBACKEND;
     }
 
     /* Deterministic boot-readiness signal (Thylacine launcher contract).

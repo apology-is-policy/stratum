@@ -15,6 +15,7 @@
 #include <stratum/dataset.h>
 #include <stratum/fs.h>
 #include <stratum/fs_testing.h>
+#include <stratum/inode.h>
 #include <stratum/monoclock.h>
 #include <stratum/sync.h>
 
@@ -39,6 +40,17 @@ static uint64_t gen_of(stm_fs *fs)
 }
 
 static void count_one(void *arg) { atomic_fetch_add((atomic_uint *)arg, 1u); }
+
+/* Commits that another thread than `me` made. */
+typedef struct { pthread_t me; atomic_uint n; } others;
+
+static void count_others(void *arg)
+{
+    others *o = arg;
+    if (!pthread_equal(pthread_self(), o->me)) atomic_fetch_add(&o->n, 1u);
+}
+
+static unsigned tries(stm_fs *fs) { return stm_fs_timer_counts_for_test(fs).tries; }
 
 /* Whether every change is in a commit before the wait is over. */
 static bool settles(stm_fs *fs)
@@ -199,21 +211,21 @@ STM_TEST(commit_timer_starts_no_commit_for_a_read) {
 }
 
 /* The time counts from the oldest change, so changes that never pause put no commit off.
- * Each is one that asks for room of its own: bytes added to a run that waits do not. */
+ * The writer commits too, when its changes fill the epoch: those do not count. */
 STM_TEST(commit_timer_is_not_put_off_by_a_steady_writer) {
     uint64_t dir = 0;
-    atomic_uint commits = 0;
+    others o = { .me = pthread_self() };
     stm_fs *fs = clean_fs("ct_steady", &dir);
-    stm_fs_set_uncounted_hook_for_test(fs, count_one, &commits);
+    stm_fs_set_uncounted_hook_for_test(fs, count_others, &o);
     STM_ASSERT_OK(stm_fs_set_commit_interval(fs, 5 * INTERVAL));
     const uint64_t ino = new_file(fs, dir, "log");
     const uint64_t end = now_ms() + WAIT_MS;
     uint32_t mode = 0600u;
-    while (atomic_load(&commits) < 3u && now_ms() < end) {
+    while (atomic_load(&o.n) < 3u && now_ms() < end) {
         STM_ASSERT_OK(stm_fs_chmod(fs, 1, ino, mode ^= 0044u));
         usleep(1000);
     }
-    STM_ASSERT(atomic_load(&commits) >= 3u);
+    STM_ASSERT(atomic_load(&o.n) >= 3u);
     STM_ASSERT_OK(stm_fs_set_commit_interval(fs, 0));
     stm_fs_set_uncounted_hook_for_test(fs, NULL, NULL);
     reuse_fs_done(fs);
@@ -394,28 +406,74 @@ static bool comes(atomic_uint *n, unsigned least)
     return true;
 }
 
-/* A file whose bytes lie in extents is read while the timer's commit runs. */
+/* Holds the timer's thread before a write of the device's, and once before its commit's
+ * lock. */
+typedef struct { pthread_t me; atomic_uint at_write, at_lock; atomic_bool writes, lock; } gate;
+
+static void stays_until(atomic_uint *here, atomic_bool *open)
+{
+    atomic_fetch_add(here, 1u);
+    const uint64_t end = now_ms() + WAIT_MS;
+    while (!atomic_load(open) && now_ms() < end) usleep(1000);
+}
+
+static void at_a_write(void *arg, bool is_write, uint64_t offset, size_t len)
+{
+    gate *g = arg;
+    (void)offset; (void)len;
+    if (is_write && !pthread_equal(pthread_self(), g->me) && !atomic_load(&g->writes))
+        stays_until(&g->at_write, &g->writes);
+}
+
+static void before_the_lock(bool locked, void *arg)
+{
+    gate *g = arg;
+    if (!locked && !pthread_equal(pthread_self(), g->me)) stays_until(&g->at_lock, &g->lock);
+}
+
+/* A file without buffered bytes is read while the device takes the timer's writes: those
+ * of the files' own drains, beside which a file is made too, and those of the drain that
+ * shuts writers out. */
 STM_TEST(commit_timer_lets_reads_go_on) {
     uint64_t dir = 0;
-    door d = { 0 };
+    gate g = { .me = pthread_self() };
     stm_fs *fs = clean_fs("ct_reads", &dir);
     fill(4);
     const uint64_t ino = new_file(fs, dir, "f");
     STM_ASSERT_OK(stm_fs_write(fs, 1, ino, 0, g_big, sizeof g_big));
     STM_ASSERT_OK(stm_fs_commit(fs));
-    stm_fs_set_pressure_hook_for_test(fs, at_the_door, &d);
+    const stm_bdev_io_observer o = { at_a_write, &g };
+    stm_bdev_set_io_observer_for_test(stm_fs_bdev_for_test(fs), &o);
+    stm_fs_set_pressure_hook_for_test(fs, before_the_lock, &g);
+    const uint64_t first = new_file(fs, dir, "first"), second = new_file(fs, dir, "second");
+    STM_ASSERT_OK(stm_fs_write(fs, 1, first, 0, g_big, sizeof g_big));
     STM_ASSERT_OK(stm_fs_set_commit_interval(fs, INTERVAL));
-    (void)new_file(fs, dir, "g");
-    STM_ASSERT(comes(&d.held, 1u));
-    const uint64_t began = now_ms();
+
+    STM_ASSERT(comes(&g.at_write, 1u));
+    STM_ASSERT_EQ(atomic_load(&g.at_lock), 0u);
+    uint64_t began = now_ms();
     expect_file(fs, dir, N("f"), ino);
-    /* Shut out, the read would have ended with the door's own wait. */
+    (void)new_file(fs, dir, "beside");
+    /* Shut out, either would have ended with the gate's own wait. */
+    STM_ASSERT(now_ms() - began < WAIT_MS / 2);
+
+    atomic_store(&g.writes, true);
+    STM_ASSERT(comes(&g.at_lock, 1u));
+    STM_ASSERT_OK(stm_fs_write(fs, 1, second, 0, g_big, sizeof g_big));
+    const unsigned so_far = atomic_load(&g.at_write);
+    atomic_store(&g.writes, false);
+    atomic_store(&g.lock, true);
+    STM_ASSERT(comes(&g.at_write, so_far + 1u));
+    began = now_ms();
+    expect_file(fs, dir, N("f"), ino);
     STM_ASSERT(now_ms() - began < WAIT_MS / 2);
     STM_ASSERT(stm_fs_is_dirty_for_test(fs));
-    atomic_store(&d.go, true);
+    atomic_store(&g.writes, true);
     STM_ASSERT(settles(fs));
     STM_ASSERT_OK(stm_fs_set_commit_interval(fs, 0));
     stm_fs_set_pressure_hook_for_test(fs, NULL, NULL);
+    stm_bdev_set_io_observer_for_test(stm_fs_bdev_for_test(fs), NULL);
+    expect_file(fs, dir, N("second"), second);
     reuse_fs_done(fs);
 }
 
@@ -456,29 +514,53 @@ STM_TEST(commit_timer_ends_with_the_mount) {
     STM_ASSERT(now_ms() - began < WAIT_MS);
 }
 
+/* How many tries fit into so many intervals: at 1, 2, 4, 8, 16, 32, 48 .. */
+static unsigned most_tries(uint64_t intervals)
+{
+    unsigned n = 0;
+    for (uint64_t at = 1, wait = 1; at <= intervals; at += wait, wait = wait < 16u ? 2u * wait : 16u) n++;
+    return n;
+}
+
 /* A drain that fails is no end: the timer tries again, less and less often, and saves
- * when it can. */
+ * when it can. Nobody is shut out for it: room is not what the device wants. */
 STM_TEST(commit_timer_tries_a_failed_drain_again) {
     uint64_t dir = 0;
-    door d = { 0 };
-    atomic_store(&d.go, true);
     stm_fs *fs = clean_fs("ct_drain", &dir);
     fill(6);
-    stm_fs_set_pressure_hook_for_test(fs, at_the_door, &d);
     stm_fs_fail_drains_for_test(fs, STM_EIO);
+    const uint64_t began = now_ms();
     STM_ASSERT_OK(stm_fs_set_commit_interval(fs, INTERVAL));
     const uint64_t ino = new_file(fs, dir, "f");
     STM_ASSERT_OK(stm_fs_write(fs, 1, ino, 0, g_big, sizeof g_big));
-    STM_ASSERT(comes(&d.held, 2u));
-    /* After 1, 2, 4, 8 and 16 intervals: at most six tries in the first 32. */
     usleep(30 * INTERVAL * 1000);
-    STM_ASSERT(atomic_load(&d.held) <= 6u);
-    STM_ASSERT(comes(&d.held, 3u));
+    const unsigned n = tries(fs);
+    STM_ASSERT(n <= most_tries((now_ms() - began) / INTERVAL));
+    const uint64_t end = now_ms() + WAIT_MS;
+    while (tries(fs) < 3u && now_ms() < end) usleep(1000);
+    STM_ASSERT(tries(fs) >= 3u);
     STM_ASSERT(stm_fs_is_dirty_for_test(fs));
+    STM_ASSERT_EQ(stm_fs_timer_counts_for_test(fs).shut_out, 0u);
     stm_fs_fail_drains_for_test(fs, STM_OK);
     STM_ASSERT(settles(fs));
     fs = cut_the_power(fs);
     expect_file(fs, dir, N("f"), ino);
+    reuse_fs_done(fs);
+}
+
+/* The waits stop to grow: doubled for ever, the fifteenth try would come after 160 s. */
+STM_TEST(commit_timer_never_waits_longer_than_sixteen_intervals) {
+    uint64_t dir = 0;
+    stm_fs *fs = clean_fs("ct_most", &dir);
+    stm_fs_fail_drains_for_test(fs, STM_EIO);
+    STM_ASSERT_OK(stm_fs_set_commit_interval(fs, INTERVAL / 10));
+    const uint64_t ino = new_file(fs, dir, "f");
+    STM_ASSERT_OK(stm_fs_write(fs, 1, ino, 0, g_big, sizeof g_big));
+    const uint64_t end = now_ms() + WAIT_MS;
+    while (tries(fs) < 15u && now_ms() < end) usleep(1000);
+    STM_ASSERT(tries(fs) >= 15u);
+    stm_fs_fail_drains_for_test(fs, STM_OK);
+    STM_ASSERT(settles(fs));
     reuse_fs_done(fs);
 }
 
@@ -492,12 +574,12 @@ STM_TEST(commit_timer_forgets_a_failure_that_a_sync_ended) {
     const uint64_t ino = new_file(fs, dir, "f");
     STM_ASSERT_OK(stm_fs_set_commit_interval(fs, INTERVAL));
     for (int i = 0; i < 10 && !soon; i++) {
-        door d = { 0 };
-        atomic_store(&d.go, true);
-        stm_fs_set_pressure_hook_for_test(fs, at_the_door, &d);
+        const unsigned before = tries(fs);
         stm_fs_fail_drains_for_test(fs, STM_EIO);
         STM_ASSERT_OK(stm_fs_write(fs, 1, ino, 0, g_big, sizeof g_big));
-        STM_ASSERT(comes(&d.held, 4u));             /* the next is 8 intervals off */
+        const uint64_t end = now_ms() + WAIT_MS;    /* the next is 8 intervals off */
+        while (tries(fs) < before + 4u && now_ms() < end) usleep(1000);
+        STM_ASSERT(tries(fs) >= before + 4u);
         usleep(50 * 1000);
         stm_fs_fail_drains_for_test(fs, STM_OK);
         STM_ASSERT_OK(stm_fs_commit(fs));
@@ -505,62 +587,185 @@ STM_TEST(commit_timer_forgets_a_failure_that_a_sync_ended) {
         const uint64_t began = now_ms();
         STM_ASSERT(settles(fs));
         soon = now_ms() - began < 5u * INTERVAL;
-        stm_fs_set_pressure_hook_for_test(fs, NULL, NULL);
     }
     STM_ASSERT(soon);
     reuse_fs_done(fs);
 }
 
+/* The commit that makes room has come, and the drains that wait for it go as `then`. */
+typedef struct { stm_fs *fs; stm_status then; } room;
+
 static void room_is_made(bool locked, void *arg)
 {
-    if (!locked) stm_fs_fail_drains_for_test(arg, STM_OK);
+    const room *r = arg;
+    if (!locked) stm_fs_fail_drains_for_test(r->fs, r->then);
+}
+
+/* A pool where a commit gives an old file's room back. */
+static void leave_room(stm_fs *fs, uint64_t dir)
+{
+    const uint64_t old = new_file(fs, dir, "old");
+    STM_ASSERT_OK(stm_fs_write(fs, 1, old, 0, g_big, sizeof g_big));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_unlink(fs, 1, dir, N("old")));
 }
 
 /* Where the bytes find no room until a commit gives some back, the timer's own try makes
  * it, as a sync's does. */
 STM_TEST(commit_timer_makes_the_room_its_drain_needs) {
     uint64_t dir = 0;
-    door d = { 0 };
-    atomic_store(&d.go, true);
     stm_fs *fs = clean_fs("ct_room", &dir);
+    room r = { fs, STM_OK };
     fill(8);
-    const uint64_t old = new_file(fs, dir, "old");
-    STM_ASSERT_OK(stm_fs_write(fs, 1, old, 0, g_big, sizeof g_big));
-    STM_ASSERT_OK(stm_fs_commit(fs));
-    STM_ASSERT_OK(stm_fs_unlink(fs, 1, dir, N("old")));
+    leave_room(fs, dir);
     const uint64_t ino = new_file(fs, dir, "f");
     STM_ASSERT_OK(stm_fs_write(fs, 1, ino, 0, g_big, sizeof g_big));
-    stm_fs_set_pressure_hook_for_test(fs, at_the_door, &d);
-    stm_fs_set_reclaim_hook_for_test(fs, room_is_made, fs);
+    stm_fs_set_reclaim_hook_for_test(fs, room_is_made, &r);
     stm_fs_fail_drains_for_test(fs, STM_ENOSPC);
     STM_ASSERT_OK(stm_fs_set_commit_interval(fs, INTERVAL));
     STM_ASSERT(settles(fs));
     STM_ASSERT_OK(stm_fs_set_commit_interval(fs, 0));
-    STM_ASSERT_EQ(atomic_load(&d.held), 1u);
+    STM_ASSERT_EQ(tries(fs), 1u);
+    STM_ASSERT_EQ(stm_fs_timer_counts_for_test(fs).shut_out, 1u);
+    stm_fs_set_reclaim_hook_for_test(fs, NULL, NULL);
     fs = cut_the_power(fs);
     expect_file(fs, dir, N("f"), ino);
     reuse_fs_done(fs);
 }
 
-static void holds_up(void *arg)
-{
-    if (atomic_fetch_add((atomic_uint *)arg, 1u) == 0u) usleep(5 * INTERVAL * 1000);
+/* Bytes that a drain of the timer's has to drop are reported by those who are asked, as
+ * if a sync had dropped them: the commit before the machine ends, and the file's fsync. On
+ * both ways, the second through the commit that makes room. */
+STM_TEST(commit_timer_leaves_its_losses_to_be_reported) {
+    for (int way = 0; way < 2; way++) {
+        uint64_t dir = 0;
+        stm_fs *fs = clean_fs("ct_lost", &dir);
+        room r = { fs, STM_ECORRUPT };
+        fill(9);
+        if (way == 1) leave_room(fs, dir);
+        const uint64_t ino = new_file(fs, dir, "f");
+        struct stm_inode_value iv = {0};
+        STM_ASSERT_OK(stm_fs_write(fs, 1, ino, 0, g_big, sizeof g_big));
+        STM_ASSERT_OK(stm_fs_stat(fs, 1, ino, &iv));
+        stm_fs_set_reclaim_hook_for_test(fs, way == 1 ? room_is_made : NULL, &r);
+        stm_fs_fail_drains_for_test(fs, way == 1 ? STM_ENOSPC : STM_ECORRUPT);
+        STM_ASSERT_OK(stm_fs_set_commit_interval(fs, INTERVAL));
+        STM_ASSERT(settles(fs));
+        STM_ASSERT_OK(stm_fs_set_commit_interval(fs, 0));
+        STM_ASSERT_EQ(stm_fs_timer_counts_for_test(fs).shut_out, (unsigned)way);
+        stm_fs_fail_drains_for_test(fs, STM_OK);
+        stm_fs_set_reclaim_hook_for_test(fs, NULL, NULL);
+        STM_ASSERT_EQ(stm_fs_commit_all(fs), STM_EIO);
+        STM_ASSERT_OK(stm_fs_commit_all(fs));
+        STM_ASSERT_EQ(stm_fs_fsync(fs, 1, ino, stm_load_le64(iv.si_gen)), STM_EIO);
+        STM_ASSERT_OK(stm_fs_fsync(fs, 1, ino, stm_load_le64(iv.si_gen)));
+        reuse_fs_done(fs);
+    }
 }
 
-/* A sync that runs when the timer's time comes takes the change with it. */
+typedef struct { others o; atomic_bool due; stm_fs *fs; uint64_t until; } slow_sync;
+
+/* The sync's commit is written and its epoch not over yet: the timer's time comes. */
+static void holds_up(void *arg)
+{
+    slow_sync *y = arg;
+    count_others(&y->o);
+    if (!pthread_equal(pthread_self(), y->o.me)) return;
+    const uint64_t end = now_ms() + WAIT_MS;
+    while (tries(y->fs) == 0u && now_ms() < end) usleep(1000);
+    if (tries(y->fs) == 1u && atomic_load(&y->o.n) == 0u) atomic_store(&y->due, true);
+}
+
+/* A sync that runs when the timer's time comes takes the change with it. A machine that
+ * stalls between the change and the sync spoils a try, so it has some. */
 STM_TEST(commit_timer_leaves_to_a_sync_what_it_takes) {
-    uint64_t dir = 0;
-    atomic_uint commits = 0;
-    stm_fs *fs = clean_fs("ct_sync", &dir);
-    (void)new_file(fs, dir, "f");
-    STM_ASSERT_OK(stm_fs_set_commit_interval(fs, INTERVAL));
-    stm_fs_set_uncounted_hook_for_test(fs, holds_up, &commits);
-    STM_ASSERT_OK(stm_fs_commit(fs));
-    usleep(5 * INTERVAL * 1000);
-    STM_ASSERT_OK(stm_fs_set_commit_interval(fs, 0));
-    STM_ASSERT_EQ(atomic_load(&commits), 1u);
-    stm_fs_set_uncounted_hook_for_test(fs, NULL, NULL);
-    reuse_fs_done(fs);
+    bool seen = false;
+    for (int i = 0; i < 10 && !seen; i++) {
+        uint64_t dir = 0;
+        stm_fs *fs = clean_fs("ct_sync", &dir);
+        slow_sync y = { .o = { .me = pthread_self() }, .fs = fs };
+        stm_fs_set_uncounted_hook_for_test(fs, holds_up, &y);
+        STM_ASSERT_OK(stm_fs_set_commit_interval(fs, 5 * INTERVAL));
+        (void)new_file(fs, dir, "f");
+        STM_ASSERT_OK(stm_fs_commit(fs));
+        /* The stop waits for the try that has begun. */
+        STM_ASSERT_OK(stm_fs_set_commit_interval(fs, 0));
+        stm_fs_set_uncounted_hook_for_test(fs, NULL, NULL);
+        if (atomic_load(&y.due)) {
+            STM_ASSERT_EQ(atomic_load(&y.o.n), 0u);
+            seen = true;
+        }
+        reuse_fs_done(fs);
+    }
+    STM_ASSERT(seen);
+}
+
+/* Holds the pin of the inode that a create has just allocated. */
+typedef struct {
+    stm_fs *fs; uint64_t dir, child; pthread_t th; atomic_bool held, release; atomic_uint busy;
+} pinner;
+
+static void *pins_it(void *arg)
+{
+    pinner *p = arg;
+    stm_inode_index *x = stm_sync_inode_index(stm_fs_sync_for_test(p->fs));
+    stm_inode_handle *h = NULL;
+    const bool ok = stm_inode_pin(x, 1, p->child, &h) == STM_OK;
+    atomic_store(&p->held, true);
+    const uint64_t end = now_ms() + 2u * WAIT_MS;
+    while (ok && !atomic_load(&p->release) && now_ms() < end) usleep(1000);
+    if (ok) stm_inode_unpin(x, h);
+    return NULL;
+}
+
+static void has_it_pinned(uint64_t ino, bool busy, void *arg)
+{
+    pinner *p = arg;
+    if (busy) { atomic_fetch_add(&p->busy, 1u); return; }
+    p->child = ino;
+    STM_ASSERT_EQ(pthread_create(&p->th, NULL, pins_it, p), 0);
+    while (!atomic_load(&p->held)) usleep(100);
+}
+
+static void *creates(void *arg)
+{
+    pinner *p = arg;
+    (void)new_file(p->fs, p->dir, "late");
+    return NULL;
+}
+
+/* A create that waits for its inode's pin has it allocated and not named. The timer lets
+ * it end first, for one interval; then the oldest change has waited long enough. */
+STM_TEST(commit_timer_waits_a_little_for_an_inode_without_a_name) {
+    bool waited = false;
+    for (int i = 0; i < 10 && !waited; i++) {
+        uint64_t dir = 0;
+        pthread_t maker;
+        stm_fs *fs = clean_fs("ct_name", &dir);
+        pinner p = { .fs = fs, .dir = dir };
+        stm_fs_set_fresh_pin_hook_for_test(fs, has_it_pinned, &p);
+        STM_ASSERT_OK(stm_fs_set_commit_interval(fs, 5 * INTERVAL));
+        STM_ASSERT_EQ(pthread_create(&maker, NULL, creates, &p), 0);
+        STM_ASSERT(comes(&p.busy, 1u));
+        const uint64_t end = now_ms() + WAIT_MS;
+        while (tries(fs) == 0u && now_ms() < end) usleep(500);
+        STM_ASSERT(tries(fs) > 0u);
+        usleep(20 * 1000);
+        waited = stm_fs_timer_counts_for_test(fs).put_off > 0u && stm_fs_is_dirty_for_test(fs);
+        if (i % 2 == 0 && waited) STM_ASSERT(settles(fs));      /* though it goes on */
+        atomic_store(&p.release, true);
+        STM_ASSERT_EQ(pthread_join(maker, NULL), 0);
+        STM_ASSERT_EQ(pthread_join(p.th, NULL), 0);
+        stm_fs_set_fresh_pin_hook_for_test(fs, NULL, NULL);
+        STM_ASSERT(settles(fs));
+        /* And nothing is counted for ever. */
+        const unsigned so_far = stm_fs_timer_counts_for_test(fs).put_off;
+        (void)new_file(fs, dir, "next");
+        STM_ASSERT(settles(fs));
+        STM_ASSERT_EQ(stm_fs_timer_counts_for_test(fs).put_off, so_far);
+        reuse_fs_done(fs);
+    }
+    STM_ASSERT(waited);
 }
 
 typedef struct { atomic_uint lines; } ear;
@@ -629,25 +834,23 @@ static void *writes_on(void *arg)
 STM_TEST(commit_timer_runs_beside_writers) {
     uint64_t dir = 0;
     atomic_bool stop = false;
-    atomic_uint bad = 0, commits = 0;
+    atomic_uint bad = 0;
     hand h[4];
     pthread_t t[4];
     stm_fs *fs = clean_fs("ct_beside", &dir);
-    stm_fs_set_uncounted_hook_for_test(fs, count_one, &commits);
     STM_ASSERT_OK(stm_fs_set_commit_interval(fs, 1));
     for (unsigned i = 0; i < 4u; i++) {
         h[i] = (hand){ fs, dir, i, &stop, &bad };
         STM_ASSERT_EQ(pthread_create(&t[i], NULL, writes_on, &h[i]), 0);
     }
-    const uint64_t end = now_ms() + 3000u;
-    while (now_ms() < end) usleep(10 * 1000);
+    const uint64_t least = now_ms() + 3000u, end = now_ms() + WAIT_MS;
+    while ((now_ms() < least || tries(fs) < 11u) && now_ms() < end) usleep(10 * 1000);
     atomic_store(&stop, true);
     for (unsigned i = 0; i < 4u; i++) STM_ASSERT_EQ(pthread_join(t[i], NULL), 0);
     STM_ASSERT_EQ(atomic_load(&bad), 0u);
-    STM_ASSERT(atomic_load(&commits) > 10u);
+    STM_ASSERT(tries(fs) > 10u);
     STM_ASSERT(settles(fs));
     STM_ASSERT_OK(stm_fs_set_commit_interval(fs, 0));
-    stm_fs_set_uncounted_hook_for_test(fs, NULL, NULL);
     fs = cut_the_power(fs);
     reuse_fs_done(fs);
 }

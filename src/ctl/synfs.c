@@ -3685,6 +3685,8 @@ static stm_status vops_write(void *ctx, uint32_t fid, uint64_t qid_path,
         }
 
         stm_status rc = verb_op(c->scrub);
+        /* The state goes into the next uberblock. */
+        if (rc == STM_OK && c->fs) stm_fs_note_change(c->fs);
         stm_ctl_log_event(c, "scrub-trigger uid=%u verb=%s result=%s%s",
                             (unsigned)cn->caller_uid, verb_str,
                             rc == STM_OK ? "" : "err:",
@@ -4040,7 +4042,9 @@ static stm_status vops_write(void *ctx, uint32_t fid, uint64_t qid_path,
          * REVERT the in-RAM toggle so RAM matches the un-persisted
          * on-disk state; without this a later unrelated commit would
          * silently persist a change the operator was told failed
-         * (for unmark, that un-gates a rollback — fails unsafe). */
+         * (for unmark, that un-gates a rollback — fails unsafe). The
+         * periodic commit can still come between the two: the change is
+         * then on the device until its next one takes the revert there. */
         if (rc == STM_OK && changed) {
             stm_status crc = stm_fs_commit(c->fs);
             if (crc != STM_OK) {

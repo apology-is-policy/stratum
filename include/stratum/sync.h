@@ -2665,9 +2665,10 @@ stm_status stm_sync_recv_cold_chunk_release(
  *
  * A larger window means the counter accumulates over a longer
  * history (more "memory" for the heuristic); a smaller window means
- * recent read patterns dominate. The default 1024 balances the two —
- * at typical commit cadence this is hours-to-days of activity for
- * active datasets, weeks for idle ones.
+ * recent read patterns dominate. It counts commits, by 2 for each that
+ * writes, and no time: 1024 is 512 commits. Under stratumd's periodic
+ * commit (5 s) a pool that is always written to gets there in 43 minutes,
+ * and an idle one never.
  */
 #define STM_SYNC_PROMOTE_DECAY_WINDOW_DEFAULT_TXGS  ((uint64_t)1024u)
 

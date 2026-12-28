@@ -569,7 +569,7 @@ static void write_unsynced(const crash_fixture *f)
 }
 
 /* Whether the pool in `path` mounts and holds that file whole. */
-static bool holds_it(const char *path)
+static bool holds_it(const char *path, bool copy)
 {
     static uint8_t back[sizeof g_said + 1u];
     stm_fs_mount_opts mopts = rw_mount_opts();
@@ -580,8 +580,9 @@ static bool holds_it(const char *path)
     bool ok = stm_fs_lookup(fs, 1, 1, (const uint8_t *)"kept", 4, &ino) == STM_OK &&
               stm_fs_read(fs, 1, ino, 0, back, sizeof back, &got) == STM_OK &&
               got == sizeof g_said && memcmp(back, g_said, sizeof g_said) == 0;
-    STM_ASSERT_OK(stm_fs_unmount(fs));
-    return ok;
+    const stm_status down = stm_fs_unmount(fs);
+    STM_ASSERT(copy || down == STM_OK);
+    return ok && down == STM_OK;
 }
 
 /* The same of a copy of the pool a daemon serves. One taken while a commit writes may not
@@ -598,7 +599,7 @@ static bool a_copy_holds_it(const char *path)
     STM_ASSERT_EQ(n, (ssize_t)0);
     close(in);
     close(out);
-    const bool ok = holds_it(copy);
+    const bool ok = holds_it(copy, true);
     unlink(copy);
     return ok;
 }
@@ -614,7 +615,7 @@ static void kept_after_a_kill(const char *tag, const char *commit_s)
     while (!a_copy_holds_it(f.fs_path) && monotonic_seconds() < end) usleep(100 * 1000);
     STM_ASSERT(sigkill_and_reap(f.coord_pid));
     f.coord_pid = -1;
-    STM_ASSERT(holds_it(f.fs_path));
+    STM_ASSERT(holds_it(f.fs_path, false));
     crash_fixture_teardown(&f);
 }
 
@@ -628,18 +629,29 @@ STM_TEST(stratumd_commits_by_the_clock_unless_told_otherwise)
     kept_after_a_kill("kept5", NULL);
 }
 
-STM_TEST(stratumd_killed_without_it_loses_what_nobody_synced)
+static void lost_after_a_kill(const char *tag, const char *commit_s)
 {
     resolve_stratumd_bin();
     STM_ASSERT(g_stratumd_bin != NULL);
     crash_fixture f;
-    one_daemon(&f, "lost", "0");
+    one_daemon(&f, tag, commit_s);
     write_unsynced(&f);
     usleep((STM_STRATUMD_DEFAULT_COMMIT_S + 3u) * 1000u * 1000u);
     STM_ASSERT(sigkill_and_reap(f.coord_pid));
     f.coord_pid = -1;
-    STM_ASSERT(!holds_it(f.fs_path));
+    STM_ASSERT(!holds_it(f.fs_path, false));
     crash_fixture_teardown(&f);
+}
+
+STM_TEST(stratumd_killed_without_it_loses_what_nobody_synced)
+{
+    lost_after_a_kill("lost", "0");
+}
+
+/* The number is seconds: 100 of anything shorter would be over. */
+STM_TEST(stratumd_killed_before_its_time_loses_what_nobody_synced)
+{
+    lost_after_a_kill("lost100", "100");
 }
 
 /* Refused before anything is opened: the pool it names is not there, which is another

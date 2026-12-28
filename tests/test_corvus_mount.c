@@ -1390,6 +1390,44 @@ STM_TEST(corvus_logout_flushes_dirty_home_before_key_eviction) {
     unlink(g_tmp_path); unlink(key_path);
 }
 
+/* A home whose root cannot be made leaves no dataset: with one, its name would answer
+ * every later login with EEXIST, and the periodic commit would keep it so. */
+STM_TEST(corvus_provision_without_a_root_leaves_nothing) {
+    make_tmp("rootless");
+    char key_path[300];
+    snprintf(key_path, sizeof key_path, "%s.key", g_tmp_path);
+    unlink(key_path);
+    STM_ASSERT_OK(stm_keyfile_generate(key_path));
+    stm_fs_format_opts fo = {
+        .device_size_bytes = TEST_DEVICE_BYTES,
+        .bootstrap_size_bytes = TEST_BOOTSTRAP_BYTES,
+        .pool_uuid = {0xc0c0face, 0xfeed5252},
+        .device_uuid = {0x9090a0a0, 0xb0b0c1c1},
+        .keyfile_path = key_path,
+    };
+    STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fo));
+    stm_fs_mount_opts mo = {.keyfile_path = key_path};
+    stm_fs *fs = NULL;
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mo, &fs));
+    fake_corvus fc;
+    fake_corvus_start(&fc, "rootless", STM_CORVUS_STATUS_OK, NULL);
+    stm_corvus_mount_cfg cc = {.socket_path = fc.sock_path, .session_token = TEST_TOKEN};
+    uint64_t ds = 7, found = 0, ino = 0;
+    stm_fs_fail_next_new_root_for_test(fs, STM_ENOMEM);
+    STM_ASSERT_EQ(stm_fs_provision_corvus_dataset(fs, 1, "home", "users/alice", 11,
+                                                 1000, 1000, &cc, &ds), STM_ENOMEM);
+    STM_ASSERT_EQ(ds, 0u);
+    STM_ASSERT_EQ(stm_fs_lookup_child_dataset(fs, 1, "home", 4, &found), STM_ENOENT);
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_provision_corvus_dataset(fs, 1, "home", "users/alice", 11,
+                                                 1000, 1000, &cc, &ds));
+    STM_ASSERT_OK(stm_fs_create_file(fs, ds, 1, (const uint8_t *)"file", 4,
+                                    0600, 1000, 1000, &ino));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    fake_corvus_stop(&fc);
+    unlink(g_tmp_path); unlink(key_path);
+}
+
 /* T0.91: a clone's own writes go under a key the pool seals, so a clone of a
  * user's dataset would take the user's new data out of the user's seal.
  * Refused with the user logged in, logged out, and after a remount with no

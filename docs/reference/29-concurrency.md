@@ -149,7 +149,11 @@ fs->global                  (stm_rwlock; EX compound, SH per-inode +
    -> subsystem idx->lock   (inode idx->lock -> dataset idx->lock; R175 SA-3)
    -> engine serial_mu      (serial APIs + serial scans + the mini's trylock)
    -> engine commit_mu      (chain fold/commit; load_root_locked single-flight)
-   -> dirty_buffer->mu      (global; src/dirty_buffer/dirty_buffer.c)
+   -> dirty_buffer->mu      (global; src/dirty_buffer/dirty_buffer.c. Taken
+                             behind ->turn, so that a drain that comes back for
+                             the next file lets a waiter in between. ->chains is
+                             a leaf below it: which files have buffered bytes,
+                             which a read asks without mu)
    -> sync->lock            (src/sync/sync.c:163)
       -> sync->dcache_wlock (RC-1 dcache writer mutex; readers EBR-pinned
                              lock-free; never takes sync->lock; section 29.12)
@@ -252,15 +256,19 @@ has every answer.
 
 A single-inode write holds `fs->global` SH; a commit takes EX, which drains
 SH holders first — writes and commit are mutually exclusive, no quiesce
-primitive needed. The one committer that runs under SH, the ENOSPC reclaim
-(31-durability-commit.md section 31.2.2), takes `fs->txn` EX instead. A
+primitive needed. Two committers run under SH, the ENOSPC reclaim
+(31-durability-commit.md section 31.2.2) and the periodic commit
+(21-stratumd.md), and take `fs->txn` EX instead. A
 namespace op (create, mkdir, symlink, link, unlink, rmdir, rename, and
 the anonymous create, link and unlink) holds `fs->txn` SH from just before
 its first mutation to its release of `fs->global`, so that commit lands
 before the op or after it, never between its steps. The one exception is a
-create that must wait for its new inode's pin (section 29.5): it leaves its
-span while it waits, and a commit then finds the new inode allocated with no
-name, which a crash leaves leaked (unreferenced, not corrupt).
+create that must wait for its new inode's pin (section 29.5) or for room to
+clean a reused number: it leaves its span while it waits, and a commit then
+finds the new inode allocated with no name, which a crash leaves leaked
+(unreferenced, not corrupt). It is counted meanwhile (`fs->nameless`), and the
+periodic commit, which can come at any fill of the pool, waits for it up to one
+interval; the reclaim does not.
 
 The data ops whose extent change and inode update are two steps hold a span
 the same way: fallocate's punch, zero, collapse and insert range, a truncate

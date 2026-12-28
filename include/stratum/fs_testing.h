@@ -464,6 +464,14 @@ bool stm_fs_is_dirty_for_test(stm_fs *fs);
 /* Whether the mount has that thread. */
 bool stm_fs_has_commit_timer_for_test(stm_fs *fs);
 
+/* What it did since the mount: tries, those that went on as stm_fs_commit, with every
+ * op shut out, and those put off for a create between its spans. */
+typedef struct { unsigned tries, shut_out, put_off; } stm_fs_timer_counts;
+stm_fs_timer_counts stm_fs_timer_counts_for_test(stm_fs *fs);
+
+/* The next making of a dataset's root inode answers `fail`. One-shot. */
+void stm_fs_fail_next_new_root_for_test(stm_fs *fs, stm_status fail);
+
 /* Admit, in the current epoch, what a test then writes behind the fs:
  * `puts` small records and `dels` deletes on dataset `ds`'s engine (ds 0:
  * none), and `stores` (NULL: none) in the stores. */

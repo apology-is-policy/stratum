@@ -319,13 +319,10 @@ A-F2) so conn-destroy auto-evicts it on any login exit -- closing the window
 where a provision NOT followed by a successful install-dek (the install fails,
 or login exits/crashes before it) would leave the cleartext DEK resident until
 unmount. The per-login install-dek that follows finds the lease (owner==cn) ->
-idempotent OK. v1.0 residual: an `init_dataset_root` failure
-(ENOMEM/ECORRUPT only, ~unreachable on a fresh dataset) returns without
-committing -> the keyed-but-rootless dataset is RAM-only and heals on
-coordinator restart; if persisted by an intervening commit, a retry's
-EEXIST->OK leaves it rootless and login's Tattach to ino=1 fails closed (no
-corruption, no mis-attributed home). The fully-atomic
-create+key+root+rollback single transaction is a v1.x lift.
+idempotent OK. The dataset, its root inode and its key are made under one
+hold of `fs->global`, and taken back if one of them fails, so no commit, the
+periodic one included, finds a home without its root: that home's name would
+answer every later login with EEXIST, and its attach would fail for good.
 
 ### Writable kinds discipline
 

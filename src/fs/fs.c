@@ -26,7 +26,8 @@
  *               stm_rwlock, so sustained SH traffic cannot starve an
  *               EX taker, R133 P1-1) ->
  *      [per-inode handle->mu  →]      (PARALLEL-3 impl-1: SH path only)
- *      [fs->txn  →]                   (SH spans + the ENOSPC reclaim's EX;
+ *      [fs->txn  →]                   (SH spans + the ENOSPC reclaim's and
+ *                                      the periodic commit's EX;
  *                                      no blocking pin and no second span
  *                                      inside a span: struct stm_fs)
  *      sync->lock  →  alloc->lock  →  alloc's btree rwlock
@@ -297,7 +298,7 @@ struct stm_fs {
      * big-fs-lock semantics. */
     stm_rwlock global;
     /* The transaction lock: what the reclaim-on-ENOSPC commit family,
-     * the only committer that runs under fs->global SH, waits for
+     * and the periodic commit, the committers under fs->global SH, wait for
      * (stm_fs_commit / snapshot / unmount hold EX, which excludes every
      * SH op wholesale). Four kinds of span hold it SHARED, each a run of
      * steps no commit may land inside:
@@ -463,6 +464,9 @@ struct stm_fs {
     uint64_t               dirty_since;
     pthread_cond_t         dirty_cv;
     uint64_t               timer_ns;
+    atomic_uint            nameless;      /* creates that wait outside their
+                                           * span with an inode allocated that
+                                           * nothing names (fs_txn_end_nameless) */
     pthread_t              timer_tid;
     bool                   timer_on, timer_stop;
     stm_status             admit_err;     /* the last epoch's failed read */
@@ -590,6 +594,8 @@ struct stm_fs {
     void *buffer_insert_hook_arg;
     _Atomic(stm_status) fail_drains;
     atomic_uint fail_drains_skip;    /* drain writes run before it */
+    atomic_uint timer_tries, timer_shut_out, timer_put_off;
+    atomic_int  fail_new_root;       /* stm_status, once */
     atomic_uint refuse_admits;       /* admissions to refuse, each once */
     atomic_uint refuse_spends;       /* the same of drains that claim anew */
     atomic_uint refuse_ops;          /* ... and after the commit too */
@@ -1171,12 +1177,26 @@ static size_t fs_admit_ino_slot(uint64_t ds, uint64_t ino, uint32_t cap)
 
 /* The epoch holds a change that the next commit writes, and that the timer
  * commits where nobody asks for one. Caller holds admit_mu. */
-static void fs_admit_mark_locked(stm_fs *fs)
+static void fs_dirty_mark_locked(stm_fs *fs)
 {
-    fs->admit_any = true;
     if (fs->dirty_since != 0u) return;
     fs->dirty_since = stm_mono_ns() | 1u;       /* 0 says none */
     pthread_cond_signal(&fs->dirty_cv);
+}
+
+/* The same of a claim. */
+static void fs_admit_mark_locked(stm_fs *fs)
+{
+    fs->admit_any = true;
+    fs_dirty_mark_locked(fs);
+}
+
+void stm_fs_note_change(stm_fs *fs)
+{
+    if (!fs) return;
+    pthread_mutex_lock(&fs->admit_mu);
+    fs_dirty_mark_locked(fs);
+    pthread_mutex_unlock(&fs->admit_mu);
 }
 
 /* Caller holds admit_mu. */
@@ -1581,6 +1601,7 @@ static void fs_mark_wedged_locked(stm_fs *fs)
  * whether or not the span began. */
 typedef struct {
     bool held;
+    bool nameless;      /* counted in fs->nameless until the op lets fs->global go */
 } fs_txn;
 
 /* The spans this thread holds. */
@@ -1739,9 +1760,21 @@ static void fs_txn_end(stm_fs *fs, fs_txn *tx)
     fs_txn_rd_end(fs);
 }
 
+/* A create gives its span up with its child allocated and not named yet. A commit
+ * now would make that durable, and a cut of the power would leave it for ever: the
+ * periodic commit waits a little for such an op, one for room does not. */
+static void fs_txn_end_nameless(stm_fs *fs, fs_txn *tx)
+{
+    if (!tx->nameless) atomic_fetch_add_explicit(&fs->nameless, 1u, memory_order_relaxed);
+    tx->nameless = true;
+    fs_txn_end(fs, tx);
+}
+
 static void fs_txn_unlock_global(stm_fs *fs, fs_txn *tx)
 {
     fs_txn_end(fs, tx);
+    if (tx->nameless) atomic_fetch_sub_explicit(&fs->nameless, 1u, memory_order_relaxed);
+    tx->nameless = false;
     stm_rwlock_unlock(&fs->global);
 }
 
@@ -3660,12 +3693,12 @@ static void fs_press_lock(stm_fs *fs)
  * starts with the debt flushed and what this commit supersedes back.
  * Drains first, as every commit does (the buffer's claims are its
  * inserts'). Caller holds fs->global (SH or EX) and fs->txn exclusive. A
- * failed drain leaves the buffer to a later commit and answers STM_ENOSPC;
+ * failed drain leaves the buffer to a later commit and answers its status;
  * a failed commit is crash-equivalent (R154) and wedges. */
-static stm_status fs_press_commit(stm_fs *fs)
+static stm_status fs_drain_and_commit(stm_fs *fs)
 {
     stm_status s = fs_drain_once(fs, FS_DRAIN_POOL, 0, 0, false);
-    if (s != STM_OK) return STM_ENOSPC;
+    if (s != STM_OK) return s;
     s = fs_sync_commit(fs);
     if (s != STM_OK) {
         fs_mark_wedged_locked(fs);
@@ -3675,6 +3708,13 @@ static stm_status fs_press_commit(stm_fs *fs)
     if (fs->pressed_hook) fs->pressed_hook(fs->pressed_hook_arg);
 #endif
     return STM_OK;
+}
+
+/* For an op that wants room, a drain that failed made none, whatever it says. */
+static stm_status fs_press_commit(stm_fs *fs)
+{
+    const stm_status s = fs_drain_and_commit(fs);
+    return s == STM_OK || s == STM_EWEDGED ? s : STM_ENOSPC;
 }
 
 /* The next commit for an op that one bought nothing: the runs freed by generation
@@ -4488,7 +4528,7 @@ static stm_status fs_iou_spend(stm_fs *fs, const fs_ext_claim *need)
 /* fs_txn_rd on the op's admitted claim (fs_txn_begin_claim). */
 static stm_status fs_txn_rd_claim(stm_fs *fs)
 {
-    fs_txn tx = { false };
+    fs_txn tx = {0};
     return fs_txn_begin_claim(fs, &tx);
 }
 
@@ -4918,12 +4958,21 @@ static stm_status stm_fs_commit_inner(stm_fs *fs,
  * oldest change no commit holds, so a pool that nobody writes to is not
  * written to, and one that somebody writes to all the time is not put off.
  *
- * To the ops beside it, it is the commit a refused op runs for room: under
- * fs->global SH and fs->txn exclusive, between their spans. Reads go on. */
+ * First it drains the files one by one, each under its own pin, as a flush
+ * of one does. Then, under fs->global SH and fs->txn exclusive, as a
+ * refused op commits for room, what has come since, and the commit. Beside
+ * the first part others go on, one that needs the buffer (a buffered write,
+ * a read of a file with buffered bytes) behind the drain of one file; behind
+ * the second waits whoever changes the pool. A read of a file without
+ * buffered bytes waits for neither. */
 
 /* How long the timer waits after a commit that failed, in intervals: twice
  * as long each time, up to this. Each try drains, and may commit, again. */
 #define FS_TIMER_WAITS_MAX 16u
+
+/* And before it looks again for a create that is between its spans
+ * (fs_txn_end_nameless); after one interval of that it commits. */
+#define FS_TIMER_SOON_NS 10000000ull
 
 static uint64_t fs_dirty_since(stm_fs *fs)
 {
@@ -4943,20 +4992,90 @@ bool stm_fs_has_commit_timer_for_test(stm_fs *fs)
 {
     return fs->timer_on;
 }
+
+stm_fs_timer_counts stm_fs_timer_counts_for_test(stm_fs *fs)
+{
+    return (stm_fs_timer_counts){ .tries    = atomic_load(&fs->timer_tries),
+                                  .shut_out = atomic_load(&fs->timer_shut_out),
+                                  .put_off  = atomic_load(&fs->timer_put_off) };
+}
+
+void stm_fs_fail_next_new_root_for_test(stm_fs *fs, stm_status fail)
+{
+    atomic_store(&fs->fail_new_root, (int)fail);
+}
+
+#define FS_TIMER_COUNT(what) (void)atomic_fetch_add(&fs->what, 1u)
+#else
+#define FS_TIMER_COUNT(what) (void)0
 #endif
 
-/* Commit the change of `since`, unless a commit has come since it was seen. */
-static stm_status fs_commit_dirty(stm_fs *fs, uint64_t since)
+/* Whether the change of `since` still waits for the timer. */
+static bool fs_timer_wanted(stm_fs *fs, uint64_t since)
 {
-    stm_status s = STM_OK;
+    pthread_mutex_lock(&fs->admit_mu);
+    const bool yes = !fs->timer_stop && fs->dirty_since == since;
+    pthread_mutex_unlock(&fs->admit_mu);
+    return yes;
+}
+
+/* Drain `of` as an op on it would. An inode that is gone took its bytes along. */
+static stm_status fs_timer_drain_ino(stm_fs *fs, stm_dirty_buffer_ino of)
+{
     stm_rwlock_rdlock(&fs->global);
     FS_GUARD_WRITE_NOGROW(fs);
-    fs_press_lock(fs);
-    if (fs_dirty_since(fs) == since) s = fs_press_commit(fs);
-    stm_rwlock_unlock(&fs->txn);
+    stm_inode_index *iidx = stm_sync_inode_index(fs->sync);
+    stm_inode_handle *h = NULL;
+    stm_status s = STM_OK;
+    if (iidx && stm_inode_pin(iidx, of.ds, of.ino, &h) == STM_OK) {
+        s = fs_drain_once(fs, FS_DRAIN_INO, of.ds, of.ino, false);
+        stm_inode_unpin(iidx, h);
+    }
     stm_rwlock_unlock(&fs->global);
-    /* The drain fell short: the ordinary commit makes room and tries again. */
-    return s == STM_ENOSPC ? stm_fs_commit_inner(fs, NULL, false) : s;
+    return s;
+}
+
+/* Drain the files one by one, while the change of `since` waits. What this
+ * leaves, the commit's own drain takes. */
+static stm_status fs_timer_drain(stm_fs *fs, uint64_t since)
+{
+    for (uint32_t part = 0; part < STM_DIRTY_BUFFER_PARTS; part++) {
+        stm_dirty_buffer_ino of[16];
+        const size_t n = stm_dirty_buffer_inos(fs->dirty_buffer, part, of,
+                                               sizeof of / sizeof of[0]);
+        for (size_t i = 0; i < n; i++) {
+            if (!fs_timer_wanted(fs, since)) return STM_OK;
+            const stm_status s = fs_timer_drain_ino(fs, of[i]);
+            if (s != STM_OK) return s;
+        }
+    }
+    return STM_OK;
+}
+
+/* Commit the change of `since`, unless a commit has come since it was seen.
+ * *soon, and nothing done: a create is between its spans. */
+static stm_status fs_commit_dirty(stm_fs *fs, uint64_t since, bool *soon)
+{
+    FS_TIMER_COUNT(timer_tries);
+    stm_status s = fs_timer_drain(fs, since);
+    if (s == STM_OK) {
+        stm_rwlock_rdlock(&fs->global);
+        FS_GUARD_WRITE_NOGROW(fs);
+        fs_press_lock(fs);
+        if (fs_dirty_since(fs) == since) {
+            *soon = atomic_load_explicit(&fs->nameless, memory_order_relaxed) != 0u &&
+                    stm_mono_ns() < since + 2u * fs->timer_ns;
+            if (*soon) FS_TIMER_COUNT(timer_put_off);
+            else s = fs_drain_and_commit(fs);
+        }
+        stm_rwlock_unlock(&fs->txn);
+        stm_rwlock_unlock(&fs->global);
+    }
+    /* No room for the buffered bytes: the ordinary commit makes some and tries
+     * again, with everybody shut out. Nothing else is helped by that. */
+    if (s != STM_ENOSPC) return s;
+    FS_TIMER_COUNT(timer_shut_out);
+    return stm_fs_commit_inner(fs, NULL, false);
 }
 
 static void *fs_commit_timer_main(void *arg)
@@ -4975,7 +5094,8 @@ static void *fs_commit_timer_main(void *arg)
         const uint64_t due = since == failed ? again : since + fs->timer_ns;
         if (stm_mono_cv_wait(&fs->dirty_cv, &fs->admit_mu, due)) continue;
         pthread_mutex_unlock(&fs->admit_mu);
-        const stm_status s = fs_commit_dirty(fs, since);
+        bool soon = false;
+        const stm_status s = fs_commit_dirty(fs, since, &soon);
         if (s == STM_EWEDGED ||
             atomic_load_explicit(&fs->wedged, memory_order_acquire)) {
             pthread_mutex_lock(&fs->werr_mu);
@@ -4986,11 +5106,11 @@ static void *fs_commit_timer_main(void *arg)
             return NULL;
         }
         pthread_mutex_lock(&fs->admit_mu);
-        if (s == STM_OK) continue;
-        if (since != failed) waits = 1u;
-        else if (waits < FS_TIMER_WAITS_MAX) waits *= 2u;
+        if (s == STM_OK && !soon) continue;
+        if (since != failed) waits = 0;
         failed = since;
-        again  = stm_mono_ns() + waits * fs->timer_ns;
+        if (!soon) waits = waits == 0u ? 1u : waits < FS_TIMER_WAITS_MAX ? 2u * waits : waits;
+        again = stm_mono_ns() + (soon ? FS_TIMER_SOON_NS : waits * fs->timer_ns);
     }
     pthread_mutex_unlock(&fs->admit_mu);
     return NULL;
@@ -8165,7 +8285,7 @@ static stm_status fs_clean_reused_ino_locked(stm_fs *fs, fs_txn *tx,
     }
     if (s == STM_OK) s = fs_admit_in_span(fs);
     if (s == STM_ENOSPC) {
-        fs_txn_end(fs, tx);
+        fs_txn_end_nameless(fs, tx);
         s = fs_txn_begin_claim(fs, tx);
     }
     if (s != STM_OK) return s;
@@ -8238,7 +8358,7 @@ static stm_status fs_txn_pin_fresh(stm_fs *fs, fs_txn *tx,
     if (stm_inode_pin_try(iidx, dataset_id, child_ino, h_child) == STM_OK)
         return STM_OK;
     fs_fresh_pin_event(fs, child_ino, true);
-    fs_txn_end(fs, tx);
+    fs_txn_end_nameless(fs, tx);
     stm_status s;
     if (!h_parent) {
         s = stm_inode_pin(iidx, dataset_id, child_ino, h_child);
@@ -8317,7 +8437,7 @@ static stm_status fs_create_inode_and_link_once(stm_fs *fs,
      * The new_ino isn't known until after alloc, so it is pinned after
      * the parent, out of ascending order: tried, never waited for while
      * the parent is held (fs_txn_pin_fresh). */
-    fs_txn tx = { false };
+    fs_txn tx = {0};
     stm_rwlock_rdlock(&fs->global);
     FS_GUARD_WRITE(fs);
 
@@ -8534,7 +8654,52 @@ static stm_status fs_create_file(stm_fs *fs, uint64_t dataset_id,
  * with mode S_IFDIR | (mode & 0777). Refuses if the dataset
  * already has an inode at ino=1 (returns STM_EEXIST). The 9P
  * server's Tattach handler binds the connection's root fid to
- * (dataset_id, 1); this wrapper closes the bootstrap gap. */
+ * (dataset_id, 1); this wrapper closes the bootstrap gap.
+ * Caller holds fs->global EX. */
+static stm_status fs_init_dataset_root_locked(stm_fs *fs, uint64_t dataset_id,
+                                              uint32_t mode, uint32_t uid,
+                                              uint32_t gid)
+{
+    uint32_t effective_mode = (mode & 07777u) | (uint32_t)S_IFDIR;
+    stm_inode_index *iidx = stm_sync_inode_index(fs->sync);
+    if (!iidx) return STM_EINVAL;
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    const int fail = atomic_exchange(&fs->fail_new_root, (int)STM_OK);
+    if (fail != (int)STM_OK) return (stm_status)fail;
+#endif
+
+    /* Refuse if dataset already has ino=1 — caller invoked twice or
+     * the dataset was already initialized via the test seam. */
+    struct stm_inode_value probe = {0};
+    stm_status ps = stm_inode_lookup(iidx, dataset_id, /*ino=*/1u, &probe);
+    if (ps == STM_OK) return STM_EEXIST;
+    if (ps != STM_ENOENT) return ps;
+
+    uint64_t new_ino = 0;
+    /* The root's alloc and its stamp. */
+    stm_status as = fs_claim_ns(fs, dataset_id, 2u, 0u);
+    if (as == STM_OK) as = fs_admit(fs);
+    if (as != STM_OK) return as;
+    /* Under fs->global EX, which no reclaim runs beside: no txn span. */
+    as = (stm_inode_alloc)(iidx, dataset_id, effective_mode,
+                           uid, gid, &new_ino);
+    if (as != STM_OK) return as;
+    /* Allocator state on a fresh dataset MUST yield ino=1. If not,
+     * the dataset was non-fresh in a way the EEXIST probe missed
+     * (e.g., ino=2 exists but ino=1 doesn't — pathological). */
+    if (new_ino != 1u) return STM_ECORRUPT;
+
+    /* Stamp creation timestamps + persist (mirrors stm_fs_create_anon
+     * + the regular create-stamp shape). */
+    struct stm_inode_value iv = {0};
+    stm_status ls = stm_inode_lookup(iidx, dataset_id, new_ino, &iv);
+    if (ls == STM_OK) {
+        fs_stamp_create_times(&iv);
+        (void)stm_inode_set(iidx, dataset_id, new_ino, &iv);
+    }
+    return STM_OK;
+}
+
 stm_status stm_fs_init_dataset_root(stm_fs *fs, uint64_t dataset_id,
                                        uint32_t mode, uint32_t uid,
                                        uint32_t gid,
@@ -8545,65 +8710,13 @@ stm_status stm_fs_init_dataset_root(stm_fs *fs, uint64_t dataset_id,
     if (!fs || !out_root_ino) return STM_EINVAL;
     FS_REFUSE_DAMAGED(fs, dataset_id);
     if (dataset_id == 0u) return STM_EINVAL;
-    uint32_t effective_mode = (mode & 07777u) | (uint32_t)S_IFDIR;
 
     stm_rwlock_wrlock(&fs->global);
     FS_GUARD_WRITE(fs);
-
-    stm_inode_index *iidx = stm_sync_inode_index(fs->sync);
-    if (!iidx) {
-        stm_rwlock_unlock(&fs->global);
-        return STM_EINVAL;
-    }
-
-    /* Refuse if dataset already has ino=1 — caller invoked twice or
-     * the dataset was already initialized via the test seam. */
-    struct stm_inode_value probe = {0};
-    stm_status ps = stm_inode_lookup(iidx, dataset_id, /*ino=*/1u, &probe);
-    if (ps == STM_OK) {
-        stm_rwlock_unlock(&fs->global);
-        return STM_EEXIST;
-    }
-    if (ps != STM_ENOENT) {
-        stm_rwlock_unlock(&fs->global);
-        return ps;
-    }
-
-    uint64_t new_ino = 0;
-    /* The root's alloc and its stamp. */
-    stm_status as = fs_claim_ns(fs, dataset_id, 2u, 0u);
-    if (as == STM_OK) as = fs_admit(fs);
-    if (as != STM_OK) {
-        stm_rwlock_unlock(&fs->global);
-        return as;
-    }
-    /* Under fs->global EX, which no reclaim runs beside: no txn span. */
-    as = (stm_inode_alloc)(iidx, dataset_id, effective_mode,
-                           uid, gid, &new_ino);
-    if (as != STM_OK) {
-        stm_rwlock_unlock(&fs->global);
-        return as;
-    }
-    /* Allocator state on a fresh dataset MUST yield ino=1. If not,
-     * the dataset was non-fresh in a way the EEXIST probe missed
-     * (e.g., ino=2 exists but ino=1 doesn't — pathological). */
-    if (new_ino != 1u) {
-        stm_rwlock_unlock(&fs->global);
-        return STM_ECORRUPT;
-    }
-
-    /* Stamp creation timestamps + persist (mirrors stm_fs_create_anon
-     * + the regular create-stamp shape). */
-    struct stm_inode_value iv = {0};
-    stm_status ls = stm_inode_lookup(iidx, dataset_id, new_ino, &iv);
-    if (ls == STM_OK) {
-        fs_stamp_create_times(&iv);
-        (void)stm_inode_set(iidx, dataset_id, new_ino, &iv);
-    }
-
-    *out_root_ino = new_ino;
+    const stm_status s = fs_init_dataset_root_locked(fs, dataset_id, mode, uid, gid);
     stm_rwlock_unlock(&fs->global);
-    return STM_OK;
+    if (s == STM_OK) *out_root_ino = 1u;
+    return s;
 }
 
 /* An anonymous create that fails tells nobody the ino, so what its free
@@ -8661,7 +8774,7 @@ static stm_status fs_create_anon(stm_fs *fs, uint64_t dataset_id,
      * a future feature that exposes new_ino mid-create (e.g., a
      * fid-bind hook for janus/9p before stamp completes) doesn't
      * become a latent race. */
-    fs_txn tx = { false };
+    fs_txn tx = {0};
     stm_rwlock_rdlock(&fs->global);
     FS_GUARD_WRITE(fs);
 
@@ -8764,7 +8877,7 @@ static stm_status fs_linkat_anon(stm_fs *fs, uint64_t dataset_id,
     /* PARALLEL-3 impl-2: 2-inode op (parent + existing orphan). Both
      * ids known upfront — use sorted pin to prevent the 2-cycle
      * deadlock with a concurrent linkat_anon on the swapped pair. */
-    fs_txn tx = { false };
+    fs_txn tx = {0};
     stm_rwlock_rdlock(&fs->global);
     FS_GUARD_WRITE(fs);
 
@@ -8964,7 +9077,7 @@ static stm_status fs_orphan_step(stm_fs *fs, stm_inode_index *iidx,
                                  const struct stm_inode_value *iv, size_t max,
                                  size_t *out_n)
 {
-    fs_txn tx = { false };
+    fs_txn tx = {0};
     fs_orphan_part p = { .n = 0 };
     stm_status s;
     *out_n = 0;
@@ -9031,7 +9144,7 @@ static stm_status fs_free_orphan_try(stm_fs *fs, uint64_t dataset_id,
     FS_REFUSE_DAMAGED(fs, dataset_id);
 
     /* PARALLEL-3 impl-2: single-inode op (just the orphan). SH + pin. */
-    fs_txn tx = { false };
+    fs_txn tx = {0};
     stm_rwlock_rdlock(&fs->global);
     FS_GUARD_WRITE_NOGROW(fs);
     fs_mark_if_shared(fs, dataset_id);
@@ -9768,7 +9881,7 @@ static stm_status fs_unlink_inode_and_dirent_once(stm_fs *fs,
                                                   uint64_t *out_big)
 {
     *out_big = 0;
-    fs_txn tx = { false };
+    fs_txn tx = {0};
     stm_rwlock_rdlock(&fs->global);
     FS_GUARD_WRITE_NOGROW(fs);
     fs_mark_if_shared(fs, dataset_id);
@@ -10428,7 +10541,7 @@ static stm_status fs_link(stm_fs *fs, uint64_t dataset_id,
      * its own dirent layer's internal mutex protection. Since
      * src_ino is discovered via dirent lookup, use the TOCTOU
      * re-verify loop pattern from fs_unlink_inode_and_dirent. */
-    fs_txn tx = { false };
+    fs_txn tx = {0};
     stm_rwlock_rdlock(&fs->global);
     FS_GUARD_WRITE(fs);
 
@@ -10681,7 +10794,7 @@ static stm_status fs_link_by_ino(stm_fs *fs, uint64_t dataset_id,
 
     /* PARALLEL-3 impl-2: 2-inode op (src + dst_parent) with both ids
      * known upfront. SH + sorted pin. */
-    fs_txn tx = { false };
+    fs_txn tx = {0};
     stm_rwlock_rdlock(&fs->global);
     FS_GUARD_WRITE(fs);
 
@@ -10864,7 +10977,7 @@ static stm_status fs_symlink_once(stm_fs *fs, uint64_t dataset_id,
 
     /* PARALLEL-3 impl-2: CREATE-shape — SH + parent pin + fresh-child pin
      * (same posture as fs_create_inode_and_link). */
-    fs_txn tx = { false };
+    fs_txn tx = {0};
     stm_rwlock_rdlock(&fs->global);
     FS_GUARD_WRITE(fs);
 
@@ -11211,7 +11324,7 @@ static stm_status fs_truncate(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
      * inode index is required (legacy direct-extent inodes can't be
      * truncated — they have no si_size to update). On STM_ENOENT from
      * pin, surface ENOENT (preserves the pre-impl-5 contract). */
-    fs_txn tx = { false };
+    fs_txn tx = {0};
     stm_rwlock_rdlock(&fs->global);
     FS_GUARD_WRITE(fs);
 
@@ -12097,7 +12210,7 @@ static stm_status fs_rename_once(stm_fs *fs, uint64_t dataset_id,
      * stm_inode_pin_many — the first place NoCircularWait in
      * compound_ops_per_inode.tla becomes load-bearing under more
      * than 2 inodes. */
-    fs_txn tx = { false };
+    fs_txn tx = {0};
     stm_rwlock_rdlock(&fs->global);
     FS_GUARD_WRITE(fs);
 
@@ -13788,7 +13901,7 @@ static stm_status fs_reflink_locked(stm_fs *fs,
      * does not know them. */
     /* A record in dst per src record (or a rollback dropping each), and
      * dst's inode update. */
-    fs_txn tx = { false };
+    fs_txn tx = {0};
     stm_extent_index *eidx = stm_sync_extent_index(fs->sync);
     size_t n_src = 0;
     stm_status s = eidx ? stm_extent_count_for_ino(eidx, src_dataset_id,
@@ -15290,11 +15403,15 @@ stm_status stm_fs_lookup_child_dataset(stm_fs *fs, uint64_t parent_id,
     return s;
 }
 
-stm_status stm_fs_create_dataset_corvus(stm_fs *fs, uint64_t parent_id,
+/* Whose root the new dataset is born with (stm_fs_provision_corvus_dataset). */
+typedef struct { uint32_t mode, uid, gid; } fs_new_root;
+
+static stm_status fs_create_dataset_corvus(stm_fs *fs, uint64_t parent_id,
                                            const char *name,
                                            const char *corvus_dataset_path,
                                            size_t corvus_dataset_path_len,
                                            const stm_corvus_mount_cfg *corvus,
+                                           const fs_new_root *root,
                                            uint64_t *out_id)
 {
     if (!fs || !name || !corvus_dataset_path || !corvus || !out_id)
@@ -15325,6 +15442,9 @@ stm_status stm_fs_create_dataset_corvus(stm_fs *fs, uint64_t parent_id,
         return s;
     }
     s = fs_admit_enter_new(fs, new_id);
+    /* Before the key, so that nothing can fail behind the WRAP. */
+    if (s == STM_OK && root)
+        s = fs_init_dataset_root_locked(fs, new_id, root->mode, root->uid, root->gid);
     if (s != STM_OK) {
         fs_unwind_new_dataset(fs, new_id);
         stm_rwlock_unlock(&fs->global);
@@ -15353,32 +15473,31 @@ stm_status stm_fs_create_dataset_corvus(stm_fs *fs, uint64_t parent_id,
     return STM_OK;
 }
 
+stm_status stm_fs_create_dataset_corvus(stm_fs *fs, uint64_t parent_id,
+                                           const char *name,
+                                           const char *corvus_dataset_path,
+                                           size_t corvus_dataset_path_len,
+                                           const stm_corvus_mount_cfg *corvus,
+                                           uint64_t *out_id)
+{
+    return fs_create_dataset_corvus(fs, parent_id, name, corvus_dataset_path,
+                                    corvus_dataset_path_len, corvus, NULL, out_id);
+}
+
 /*
  * TLY-A5b #826c: first-login home provisioning -- the runtime composition the
- * login coordinator's /ctl provision-dek verb drives. Mints `name`'s corvus-
- * encrypted dataset under `parent_id`, inits its root inode user-owned 0700
- * (F1 isolation), and commits for durability:
- *   1. stm_fs_create_dataset_corvus -- create the child + mint a fresh DEK +
- *      corvus WRAP -> CURRENT keyslot (rolls the child back on a WRAP fail).
- *   2. stm_fs_init_dataset_root(0700, owner) -- born user-owned so a second
- *      user cannot read this home (the A-3 kernel rwx keys on owner).
- *   3. stm_fs_commit -- the running coordinator has no unmount to ride, so it
- *      commits explicitly; a minted keyslot lost to a crash = the home DEK
- *      gone.
+ * login coordinator's /ctl provision-dek verb drives. Under one hold of
+ * fs->global EX it mints `name`'s dataset under `parent_id`, makes its root
+ * inode, 0700 and the owner's (so that a second user cannot read this home:
+ * the A-3 kernel rwx keys on the owner), and mints a DEK that corvus WRAPs into
+ * the CURRENT keyslot; then it commits, for a keyslot lost to a crash is the
+ * home's DEK gone. No commit can take the dataset without its root or its key
+ * (the periodic commit takes whatever is there when it comes), and a step that
+ * fails takes the dataset back.
  *
- * Idempotency is the CALLER's concern: a returning user's name collides at
- * step 1 with STM_EEXIST (out_id unset), which the /ctl handler maps to OK
- * WITHOUT re-minting -- so this never re-WRAPs an existing home's DEK.
- *
- * Failure handling: an init_dataset_root failure (step 2) is ENOMEM/ECORRUPT
- * only (catastrophic + rare on a fresh dataset) -- we return WITHOUT
- * committing, so the keyed-but-rootless dataset stays in-RAM-only and a
- * coordinator restart re-mounts a clean pool (the provision never landed). If
- * an intervening successful provision commits first, the rootless leftover
- * persists; a later retry's EEXIST (mapped to OK) then leaves it rootless and
- * login's Tattach to ino=1 fails closed -- no corruption, no mis-attributed
- * home; the user simply cannot log in until re-provisioned. The fully-atomic
- * single-transaction create+key+root with rollback is a v1.x lift.
+ * Idempotency is the CALLER's concern: a returning user's name collides with
+ * STM_EEXIST (out_id unset), which the /ctl handler maps to OK WITHOUT
+ * re-minting -- so this never re-WRAPs an existing home's DEK.
  */
 stm_status stm_fs_provision_corvus_dataset(stm_fs *fs, uint64_t parent_id,
                                               const char *name,
@@ -15392,24 +15511,14 @@ stm_status stm_fs_provision_corvus_dataset(stm_fs *fs, uint64_t parent_id,
     if (!fs || !out_id) return STM_EINVAL;
     *out_id = 0;
 
+    const fs_new_root root = { .mode = 0700u, .uid = owner_uid, .gid = owner_gid };
     uint64_t new_id = 0;
-    stm_status s = stm_fs_create_dataset_corvus(fs, parent_id, name,
-                                                  corvus_dataset_path,
-                                                  corvus_dataset_path_len,
-                                                  corvus, &new_id);
-    if (s != STM_OK) return s;   /* EEXIST (caller maps to OK) OR a real
-                                  * failure already rolled back inside. */
-
-    uint64_t root_ino = 0;
-    s = stm_fs_init_dataset_root(fs, new_id, 0700u, owner_uid, owner_gid,
-                                   &root_ino);
-    if (s != STM_OK) return s;   /* rootless; uncommitted -> not durable. */
-
-    s = stm_fs_commit(fs);
-    if (s != STM_OK) return s;
-
-    *out_id = new_id;
-    return STM_OK;
+    stm_status s = fs_create_dataset_corvus(fs, parent_id, name, corvus_dataset_path,
+                                            corvus_dataset_path_len, corvus, &root,
+                                            &new_id);
+    if (s == STM_OK) s = stm_fs_commit(fs);
+    if (s == STM_OK) *out_id = new_id;
+    return s;
 }
 
 /* ========================================================================= */
@@ -17743,7 +17852,7 @@ static stm_status fs_fallocate(stm_fs *fs,
      *
      * UNSHARE_RANGE drops the lock + pin BEFORE chaining into
      * stm_fs_promote_to_hot — see that branch below. */
-    fs_txn tx = { false };
+    fs_txn tx = {0};
     stm_rwlock_rdlock(&fs->global);
     FS_GUARD_WRITE(fs);
 

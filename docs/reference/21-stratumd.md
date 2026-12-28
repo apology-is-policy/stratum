@@ -286,15 +286,30 @@ refuses the option.
   before it does (`fs_admit_mark_locked`), and each commit starts an epoch
   without a claim. The first claim of an epoch wakes the thread, which sleeps
   without a timeout until then: an idle daemon is not woken by it.
-- It commits as an operation out of room does: `fs->global` shared and `fs->txn`
-  exclusive, so between the spans of all others, and extents are read
-  meanwhile. Where its drain fails for the room, it goes on as `stm_fs_commit`,
-  which gives back what was freed.
+- It drains the files with buffered bytes one by one, each under its own pin, as
+  a flush of one does (`fs_timer_drain`). Then it commits as an operation out of
+  room does: `fs->global` shared and `fs->txn` exclusive, so between the spans of
+  all others, with a drain of what has come since. Beside the first part the
+  others go on; what needs the buffer (a buffered write, a read of a file with
+  buffered bytes) waits for the drain of one file, 8 MiB at the most. Behind the
+  second waits what changes the pool. A read of a file without buffered bytes
+  waits for neither.
+- Where there is no room for the buffered bytes, it goes on as `stm_fs_commit`,
+  which gives back what was freed and shuts everybody out meanwhile. A drain that
+  fails for another reason, a device that refuses writes, does not: room is no
+  help there.
+- A create that waits outside its span with an inode allocated and not named yet
+  (reference/29) has the thread look again 10 ms later, for one interval at the
+  most: a commit there and a cut of the power would leave that inode for ever.
+- A scrub's state goes into the next uberblock and is no operation's; `/ctl`'s
+  verbs mark it themselves (`stm_fs_note_change`).
 - A sync that comes first takes the change with it, and the thread finds
   nothing to do.
 - A failed drain is tried again after 1, 2, 4, 8 and 16 intervals, and every 16
   from there. A failed commit wedges the pool. Nobody asked for that one, so an
   event says it (`periodic-commit: ends, ...`), and the thread ends.
+- With `--read-only` and in the provisioning mode the option is taken and does
+  nothing: neither has a change that waits.
 
 Tests: `test_fs_commit_timer`; with a real daemon and a `kill -9`,
 `test_multi_stratumd_crash`.

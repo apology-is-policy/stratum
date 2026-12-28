@@ -3895,6 +3895,8 @@ STM_TEST(ctl_d5_scrub_trigger_start_drives_running)
     STM_ASSERT_EQ(resp[4], STM_LP9_RWRITE);
     /* Server returns the byte count written. */
     STM_ASSERT_EQ(load_u32(resp + 7), 5u);
+    /* The next uberblock has it, and the periodic commit knows. */
+    STM_ASSERT(stm_fs_is_dirty_for_test(f.fs));
 
     char body[1024];
     read_scrub_state(&f, 5, 12, body, sizeof body);

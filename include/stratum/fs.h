@@ -360,6 +360,11 @@ stm_status stm_fs_commit_all(stm_fs *fs);
 STM_MUST_USE
 stm_status stm_fs_set_commit_interval(stm_fs *fs, uint32_t ms);
 
+/* For a change that the next commit writes and that no op of this interface
+ * made (a scrub's state): the periodic commit counts its time from the first of
+ * them too. Call it after the change. */
+void stm_fs_note_change(stm_fs *fs);
+
 /* fsync(2) for one file: stm_fs_commit, then STM_EIO if a flush dropped a
  * run of its buffered bytes (see stm_fs_commit) that no fsync has
  * reported yet; the report is then seen. gen names the incarnation (a 9P
@@ -1753,11 +1758,11 @@ stm_status stm_fs_create_dataset_corvus(stm_fs *fs, uint64_t parent_id,
  * NULL fs / out_id (the rest are checked by stm_fs_create_dataset_corvus).
  * STM_EEXIST when `name` collides with an existing sibling -- the caller
  * treats this as the idempotent returning-user case (the home is already
- * provisioned; never re-minted). Other errors propagate from the three
- * composed steps; on an init_dataset_root failure the function returns
- * WITHOUT committing (the keyed-but-rootless dataset is in-RAM-only; see the
- * fs.c header for the crash-recovery semantics). The corvus session token is
- * supplied via `corvus->session_token`.
+ * provisioned; never re-minted). Other errors propagate from the composed
+ * steps, and leave no dataset behind but where the commit is what failed.
+ * No commit, the periodic one included, can find the home without its root
+ * or its key. The corvus session token is supplied via
+ * `corvus->session_token`.
  */
 STM_MUST_USE
 stm_status stm_fs_provision_corvus_dataset(stm_fs *fs, uint64_t parent_id,
@@ -2549,7 +2554,10 @@ stm_status stm_fs_migrate_to_cold(stm_fs *fs,
  * NOVEL #3.3's "Migration engine: heuristic v1" in NOVEL.md):
  * an ino is eligible iff every live extent at (dataset_id, ino) is
  * HOT and the newest extent's `link_gen` is at least `min_age_txgs`
- * behind the sync layer's current_gen at the call site. The intent
+ * behind the sync layer's current_gen at the call site. (That number goes up
+ * by 2 with each commit that writes: with stratumd's periodic commit, 5 s, a
+ * pool that is always written to counts some 1,400 an hour, more where
+ * programs sync, and an idle one stands still.) The intent
  * is to leave recently-written files HOT (where access locality and
  * the absence of dedup wins favor the hot tier) and migrate inos
  * whose data has stabilized.
@@ -2768,7 +2776,7 @@ stm_status stm_fs_promote_to_hot(stm_fs *fs,
  *   - Eligible iff `max(read_count) >= min_read_count` AND
  *     `max(last_read_gen) >= cutoff_recency_gen` where
  *     `cutoff_recency_gen = sync.current_gen - min_recency_txgs`
- *     (saturating).
+ *     (saturating; for the time that stands for see `min_age_txgs`).
  *   - If eligible AND under budget caps, call stm_fs_promote_to_hot
  *     for the ino.
  *
