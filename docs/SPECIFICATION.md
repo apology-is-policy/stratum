@@ -354,9 +354,14 @@ records are asked about again: as much once more for each.
 - `O_SYNC` and `O_DSYNC` are defined and not consulted.
 - Writes below 1 MiB go to a dirty buffer in RAM (8 MiB per inode, 256 MiB overall); larger writes go to the device
   directly. Neither is durable until a commit.
-- *By reading*, **there is no periodic commit.** Commits happen on `fsync`, `Tsync`, snapshot, rollback, unmount and
-  space pressure. Data written with no later `fsync` is lost in a crash however old it is. ZFS and btrfs commit every few
-  seconds by default.
+- **`stratumd` commits by the clock**, 5 s after the oldest change that no commit holds (`--commit-interval S`; 0 is
+  never). So a crash loses what was written in the last 5 s, and in the time that the commit after them takes. A pool
+  that nobody changes is not written to; a read starts no commit, nor does the count that a read of cold data leaves.
+  Commits happen besides on `fsync`, `Tsync`, snapshot, rollback, unmount and space pressure.
+- That commit runs between the operations and beside the reads. If its drain fails, which wedges nothing, it is tried
+  again after 1, 2, 4, 8 and then every 16 intervals; if the commit fails, the pool is wedged as by any other, and an
+  event says so. A write that a drain had to drop is reported at the file's next `fsync` as before.
+- A program that mounts through the library has no such commit unless it asks (`stm_fs_set_commit_interval`).
 
 ### 6.5 Cost of a commit
 
@@ -737,8 +742,8 @@ All are tracked. Those marked *by reading* have not been reproduced yet.
 
 ### 16.4 Unbuilt
 
-Compression. Reed-Solomon and LRC. Metadata replicas: **all metadata is on device 0, and a corrupt metadata node is unrepairable.** Reconstruction of a failed device. Evacuating a range above 4 MiB. Periodic commit,
-per-file fsync, and an intent log. fsck. Encryption-preserving (raw) send. Send of inodes, names, xattrs and deletes. Metadata scrub. Wrap-key and passphrase change. Per-dataset metadata keys. Hardware key backends.
+Compression. Reed-Solomon and LRC. Metadata replicas: **all metadata is on device 0, and a corrupt metadata node is unrepairable.** Reconstruction of a failed device. Evacuating a range above 4 MiB.
+Per-file fsync, and an intent log. fsck. Encryption-preserving (raw) send. Send of inodes, names, xattrs and deletes. Metadata scrub. Wrap-key and passphrase change. Per-dataset metadata keys. Hardware key backends.
 Long symlinks. Blocking locks. ACLs. Quotas. Per-snapshot space accounting. FUSE and language bindings. Node merge, node eviction, and bootstrap growth. Format freeze.
 
 `PRODUCTION-PLAN.md` orders all of this into a plan, with a definition of production quality.
@@ -779,7 +784,7 @@ Sourced from each project's documentation or source on 2026-11-05. "Not found" m
 |---|---|---|---|---|---|
 | Metadata | COW B+tree with messages, 16 KiB; older trees rewritten whole | Block pointer tree, 128-byte bp [Z-spa] | COW B-trees, 16 KiB default [B-mkfs] | Log-structured b+tree nodes, 256 KiB default [BC-pdf] | B-trees, 4 KiB [A-ref] |
 | fsync | Whole-pool commit | ZIL, optional SLOG [Z-zil] | Log tree [B-btrees] | Ordered journal [BC-pop] | Not found |
-| Periodic commit | None, *by reading* | 5 s default [Z-mod] | 30 s default [B-man5] | Journal flush 1 s default [BC-pop] | Not found |
+| Periodic commit | 5 s default | 5 s default [Z-mod] | 30 s default [B-man5] | Journal flush 1 s default [BC-pop] | Not found |
 | Merkle parent links | Yes, over ciphertext | Yes (derived) [Z-spa] | No; generation only (derived) [L-btrtree] | Yes, "chain of trust" [BC-enc] | Fletcher in each object [A-ref]; hash tree only on signed system volumes [A-ssv] |
 | Default checksum | BLAKE3 for nodes; AEAD for data | fletcher4 [Z-props] | crc32c [B-csum] | crc32c [BC-pop] | Fletcher 64 [A-ref] |
 | Redundancy | Mirror, Library; metadata none | Mirror, raidz, dRAID, copies [Z-pool] | RAID profiles; RAID5/6 not for production [B-man5] | Replicas, erasure coding [BC-pop] | Not in the filesystem layer [A-faq] |

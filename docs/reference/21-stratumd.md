@@ -272,6 +272,33 @@ volume's, which stays as it was byte for byte, or nobody's, which is not
 created; each refusal by its sentence, the volume unchanged; reading alone; a
 second daemon, by descriptor and by name; and two that read, which keep a writer out.
 
+### The periodic commit (`--commit-interval S`)
+
+What nobody syncs is committed 5 s after it was written, or S seconds; 0 is
+never. The thread is the mount's (`stm_fs_set_commit_interval`, `src/fs/fs.c`);
+the daemon starts it as the last step before its socket takes its path, and the
+unmount ends it, a commit that runs being finished first. In the library, and
+so in `stm_stratumd_opts`, 0 is the default. `--role client` has no pool and
+refuses the option.
+
+- The time counts from the oldest change that no commit holds. That is known
+  from the admission: every operation that changes the pool claims what it adds
+  before it does (`fs_admit_mark_locked`), and each commit starts an epoch
+  without a claim. The first claim of an epoch wakes the thread, which sleeps
+  without a timeout until then: an idle daemon is not woken by it.
+- It commits as an operation out of room does: `fs->global` shared and `fs->txn`
+  exclusive, so between the spans of all others, and extents are read
+  meanwhile. Where its drain fails for the room, it goes on as `stm_fs_commit`,
+  which gives back what was freed.
+- A sync that comes first takes the change with it, and the thread finds
+  nothing to do.
+- A failed drain is tried again after 1, 2, 4, 8 and 16 intervals, and every 16
+  from there. A failed commit wedges the pool. Nobody asked for that one, so an
+  event says it (`periodic-commit: ends, ...`), and the thread ends.
+
+Tests: `test_fs_commit_timer`; with a real daemon and a `kill -9`,
+`test_multi_stratumd_crash`.
+
 ### The CF-2a dispatch pool (per-connection worker pool)
 
 `--fs-workers N` (opts `fs_workers`; 0 = auto = 4 flat, 1 = the serial

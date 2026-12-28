@@ -432,7 +432,7 @@ Commits are the only point writers serialize. They batch a transaction group (tx
 A commit happens when any of:
 
 - **Explicit**: a client issues `Tsync` (9P fsync equivalent).
-- **Timer**: 5 seconds since last commit (configurable).
+- **Timer**: 5 seconds (configurable) since the oldest change that no commit holds. A pool that nobody changes is not committed, and one that somebody changes all the time is not put off.
 - **Memory pressure**: total dirty delta bytes across all nodes exceeds a threshold (default 128 MiB).
 - **Writer-count**: ≥ 32 writers have issued ops since last commit.
 

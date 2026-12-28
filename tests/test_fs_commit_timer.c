@@ -477,6 +477,35 @@ STM_TEST(commit_timer_tries_a_failed_drain_again) {
     reuse_fs_done(fs);
 }
 
+/* Once anybody's commit has taken what the timer failed for, the next change waits one
+ * interval and not what is left of the long one. A machine that stalls spoils a try, so it
+ * has some. */
+STM_TEST(commit_timer_forgets_a_failure_that_a_sync_ended) {
+    uint64_t dir = 0;
+    bool soon = false;
+    stm_fs *fs = clean_fs("ct_heals", &dir);
+    const uint64_t ino = new_file(fs, dir, "f");
+    STM_ASSERT_OK(stm_fs_set_commit_interval(fs, INTERVAL));
+    for (int i = 0; i < 10 && !soon; i++) {
+        door d = { 0 };
+        atomic_store(&d.go, true);
+        stm_fs_set_pressure_hook_for_test(fs, at_the_door, &d);
+        stm_fs_fail_drains_for_test(fs, STM_EIO);
+        STM_ASSERT_OK(stm_fs_write(fs, 1, ino, 0, g_big, sizeof g_big));
+        STM_ASSERT(comes(&d.held, 4u));             /* the next is 8 intervals off */
+        usleep(50 * 1000);
+        stm_fs_fail_drains_for_test(fs, STM_OK);
+        STM_ASSERT_OK(stm_fs_commit(fs));
+        STM_ASSERT_OK(stm_fs_write(fs, 1, ino, 0, "x", 1));
+        const uint64_t began = now_ms();
+        STM_ASSERT(settles(fs));
+        soon = now_ms() - began < 5u * INTERVAL;
+        stm_fs_set_pressure_hook_for_test(fs, NULL, NULL);
+    }
+    STM_ASSERT(soon);
+    reuse_fs_done(fs);
+}
+
 static void room_is_made(bool locked, void *arg)
 {
     if (!locked) stm_fs_fail_drains_for_test(arg, STM_OK);

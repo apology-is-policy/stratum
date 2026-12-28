@@ -4957,7 +4957,9 @@ static stm_status fs_commit_dirty(stm_fs *fs, uint64_t since)
 static void *fs_commit_timer_main(void *arg)
 {
     stm_fs *fs = arg;
-    uint64_t not_before = 0, waits = 1u;
+    /* The change a commit has failed for: one of anybody's that succeeds
+     * takes it, and the next change waits one interval again. */
+    uint64_t failed = 0, again = 0, waits = 0;
     pthread_mutex_lock(&fs->admit_mu);
     while (!fs->timer_stop) {
         const uint64_t since = fs->dirty_since;
@@ -4965,8 +4967,7 @@ static void *fs_commit_timer_main(void *arg)
             pthread_cond_wait(&fs->dirty_cv, &fs->admit_mu);
             continue;
         }
-        uint64_t due = since + fs->timer_ns;
-        if (due < not_before) due = not_before;
+        const uint64_t due = since == failed ? again : since + fs->timer_ns;
         if (stm_mono_cv_wait(&fs->dirty_cv, &fs->admit_mu, due)) continue;
         pthread_mutex_unlock(&fs->admit_mu);
         const stm_status s = fs_commit_dirty(fs, since);
@@ -4980,13 +4981,11 @@ static void *fs_commit_timer_main(void *arg)
             return NULL;
         }
         pthread_mutex_lock(&fs->admit_mu);
-        if (s == STM_OK) {
-            not_before = 0;
-            waits = 1u;
-        } else {
-            not_before = stm_mono_ns() + waits * fs->timer_ns;
-            if (waits < FS_TIMER_WAITS_MAX) waits *= 2u;
-        }
+        if (s == STM_OK) continue;
+        if (since != failed) waits = 1u;
+        else if (waits < FS_TIMER_WAITS_MAX) waits *= 2u;
+        failed = since;
+        again  = stm_mono_ns() + waits * fs->timer_ns;
     }
     pthread_mutex_unlock(&fs->admit_mu);
     return NULL;

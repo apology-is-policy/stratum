@@ -351,9 +351,9 @@ stm_status stm_fs_commit_all(stm_fs *fs);
 /* Commit also where nobody asks: `ms` after the oldest change that no
  * commit holds, in a thread of the mount's own that the unmount ends. 0
  * ends it now, and is how a mount begins. A pool without a change is not
- * written to. A commit that fails for the room, or for a drain, is tried
- * again after 1, 2, 4 and up to 16 intervals; one that wedges the pool ends
- * the thread with an event. A dropped run is reported where it would be
+ * written to. A commit whose drain fails (no room, or a device that takes
+ * no write) is tried again after 1, 2, 4 and up to 16 intervals; one that
+ * fails wedges the pool, as any does, and ends the thread with an event. A dropped run is reported where it would be
  * without this (stm_fs_commit). On a read-only mount it does nothing.
  * STM_ENOMEM: no thread. Not beside another call of this, or the unmount. */
 STM_MUST_USE
