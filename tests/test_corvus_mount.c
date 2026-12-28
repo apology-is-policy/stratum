@@ -1390,9 +1390,10 @@ STM_TEST(corvus_logout_flushes_dirty_home_before_key_eviction) {
     unlink(g_tmp_path); unlink(key_path);
 }
 
-/* A home whose root cannot be made leaves no dataset: with one, its name would answer
- * every later login with EEXIST, and the periodic commit would keep it so. */
-STM_TEST(corvus_provision_without_a_root_leaves_nothing) {
+/* A home whose root cannot be made, or whose key corvus refuses to wrap, leaves no
+ * dataset: with one, its name would answer every later login with EEXIST, and the
+ * periodic commit would keep it so. */
+STM_TEST(corvus_provision_that_fails_leaves_nothing) {
     make_tmp("rootless");
     char key_path[300];
     snprintf(key_path, sizeof key_path, "%s.key", g_tmp_path);
@@ -1419,6 +1420,17 @@ STM_TEST(corvus_provision_without_a_root_leaves_nothing) {
     STM_ASSERT_EQ(ds, 0u);
     STM_ASSERT_EQ(stm_fs_lookup_child_dataset(fs, 1, "home", 4, &found), STM_ENOENT);
     STM_ASSERT_OK(stm_fs_commit(fs));
+
+    fake_corvus no;
+    fake_corvus_start(&no, "refuses", STM_CORVUS_STATUS_PERM_DENIED, NULL);
+    stm_corvus_mount_cfg nc = {.socket_path = no.sock_path, .session_token = TEST_TOKEN};
+    STM_ASSERT_EQ(stm_fs_provision_corvus_dataset(fs, 1, "home", "users/alice", 11,
+                                                 1000, 1000, &nc, &ds), STM_ECORVUSPERM);
+    fake_corvus_stop(&no);
+    STM_ASSERT_EQ(ds, 0u);
+    STM_ASSERT_EQ(stm_fs_lookup_child_dataset(fs, 1, "home", 4, &found), STM_ENOENT);
+    STM_ASSERT_OK(stm_fs_commit(fs));
+
     STM_ASSERT_OK(stm_fs_provision_corvus_dataset(fs, 1, "home", "users/alice", 11,
                                                  1000, 1000, &cc, &ds));
     STM_ASSERT_OK(stm_fs_create_file(fs, ds, 1, (const uint8_t *)"file", 4,

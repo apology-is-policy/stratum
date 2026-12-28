@@ -698,8 +698,8 @@ stm_status stm_dataset_destroy(stm_dataset_index *idx, uint64_t id) {
     }
     /* The engine goes with the slot: a get on a slot not PRESENT answers
      * STM_ENOENT. Closing drops whatever it holds uncommitted, so a caller
-     * whose dataset has an engine commits first (stm_fs_destroy_dataset;
-     * the create rollbacks' datasets never opened one). */
+     * whose dataset has an engine commits first (stm_fs_destroy_dataset; a
+     * create that is undone has nothing there that anybody was promised). */
     dataset_engine_close_locked(idx->slots[s]);
     idx->slots[s]->present = false;
     idx->n_present--;

@@ -15216,6 +15216,7 @@ stm_status stm_fs_promote_policy_pass_all(
  * once that walk has left it. */
 static void fs_unwind_new_dataset(stm_fs *fs, uint64_t id)
 {
+    stm_inode_dsstate_forget(stm_sync_inode_index(fs->sync), id);
     (void)stm_dataset_destroy(stm_sync_dataset_index(fs->sync), id);
 }
 
