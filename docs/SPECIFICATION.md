@@ -668,7 +668,7 @@ Stratum is the opposite trade to VeraCrypt: it does not hide that it exists, but
 
 ## 15. Evidence of correctness
 
-**Tests.** 83 suites and 2,567 test legs, in C. The manager has 38 Rust integration tests, two of them in `concurrent_ctl`, and 200 unit tests, and three drivers run the real binary: `volume_smoke.sh`, `stop_with_clients.py`, and `manager_keys.py`, which plays the manager's keys in a terminal and reads the screen.
+**Tests.** 99 suites and 3,789 test legs, in C. The manager has 38 Rust integration tests, two of them in `concurrent_ctl`, and 200 unit tests, and three drivers run the real binary: `volume_smoke.sh`, `stop_with_clients.py`, and `manager_keys.py`, which plays the manager's keys in a terminal and reads the screen.
 
 **TLA+.** 43 specifications with 191 configurations, of which 135 are deliberately broken and must fail. Coverage includes commit and quorum, allocator and deferred free, nonce uniqueness,
 Merkle links, COW commit, delta chains and epochs, the namespace layer, compound operations, dead lists, clones, CAS, and the key schema. CI runs 12 of these configurations. The rest are run by

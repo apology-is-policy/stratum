@@ -1,14 +1,11 @@
 set(STM_BLOCK_SRCS
-    bdev.c)
+    bdev.c
+    posix.c)
 
 if(STM_PLATFORM_THYLACINE)
-    # Thylacine arm: in-process virtio-blk driver replaces the POSIX
-    # backend. pouch's musl lacks pread/pwrite/fsync at v1.0 so the
-    # POSIX arm would be a runtime hazard (ENOSYS via the 0xFFFF
-    # sentinel). See src/block/bdev_thylacine.c.
+    # An in-process virtio-blk driver, for a pool on hardware of its own;
+    # posix.c is for a pool in a file that the process is given open.
     list(APPEND STM_BLOCK_SRCS bdev_thylacine.c)
-else()
-    list(APPEND STM_BLOCK_SRCS posix.c)
 endif()
 
 if(STM_ENABLE_IOURING)

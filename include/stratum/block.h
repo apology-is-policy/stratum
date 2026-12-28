@@ -82,7 +82,8 @@ typedef struct {
      * the caller asked of the file it has open is asked of the device, wherever the
      * name leads by now. The caller keeps the descriptor and closes it; a negative
      * one stands for none. Nothing is created, and `direct` cannot be asked: the
-     * open is the caller's. */
+     * open is the caller's. On Thylacine only a file is had this way, by the POSIX
+     * backend, which there opens none by its name. */
     const int *claimed_fd;
 } stm_bdev_open_opts;
 
