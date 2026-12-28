@@ -126,6 +126,7 @@
 #include <stratum/janus.h>
 #include <stratum/keyfile.h>
 #include <stratum/pool.h>
+#include <stratum/quiet_thread.h>
 #include <stratum/rwlock.h>
 #include <stratum/super.h>
 #include <stratum/cas.h>
@@ -138,7 +139,6 @@
 #include <unistd.h>              /* geteuid (TLY-A3-keyslot token-mode gate) */
 
 #include <pthread.h>
-#include <signal.h>
 #include <stdatomic.h>           /* 9.8-LF-3: atomic wedged + read_only */
 #include <stdio.h>
 #include <stdlib.h>
@@ -5009,14 +5009,8 @@ stm_status stm_fs_set_commit_interval(stm_fs *fs, uint32_t ms)
     if (ms == 0u || atomic_load_explicit(&fs->read_only, memory_order_acquire))
         return STM_OK;
     fs->timer_ns = (uint64_t)ms * 1000000ull;
-    /* The process's signals are for the thread that waits for them. */
-    sigset_t all, was;
-    sigfillset(&all);
-    (void)pthread_sigmask(SIG_SETMASK, &all, &was);
-    const int rc = pthread_create(&fs->timer_tid, NULL, fs_commit_timer_main, fs);
-    (void)pthread_sigmask(SIG_SETMASK, &was, NULL);
-    fs->timer_on = rc == 0;
-    return rc == 0 ? STM_OK : STM_ENOMEM;
+    fs->timer_on = stm_quiet_thread_create(&fs->timer_tid, fs_commit_timer_main, fs) == 0;
+    return fs->timer_on ? STM_OK : STM_ENOMEM;
 }
 
 /* P7-4: POSIX-shape extent write/read. Thin wrappers over the sync

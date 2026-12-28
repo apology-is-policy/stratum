@@ -2,6 +2,7 @@ add_library(stm_util STATIC
     status.c
     listen.c
     monoclock.c
+    quiet_thread.c
     rwlock.c
     takename.c)
 
