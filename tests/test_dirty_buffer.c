@@ -1163,7 +1163,7 @@ STM_TEST(dbuf_a_part_is_named_once)
     enum { MANY = 50 };
     stm_dirty_buffer *b = NULL;
     uint64_t inos[MANY + 1];
-    unsigned seen[MANY] = { 0 }, n = 0, calls = 0;
+    unsigned seen[MANY + 1] = { 0 }, n = 0, calls = 0;
     const uint8_t x = 1;
     STM_ASSERT_OK(stm_dirty_buffer_create(INO_CAP_8MIB, GLOBAL_CAP_64M, &b));
     for (uint64_t i = 1; n <= MANY; i++)

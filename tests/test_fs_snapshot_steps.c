@@ -850,7 +850,8 @@ STM_TEST(fs_a_commit_that_wrote_nothing_is_no_proof) {
 
 /* The epoch after a commit begins with a reading of the lists. Where the device is away
  * for that one, the first op after it reads again and goes on, whichever it is, and
- * nobody commits for it; where it still is, that op is told, and the next goes on. */
+ * nobody commits for it; where it still is, that op is told, and the next goes on. A change
+ * noted before it still waits for a commit, and its time counts on. */
 STM_TEST(fs_an_epoch_that_did_not_read_is_read_again) {
     stm_fs_mount_opts mopts;
     stm_fs *fs = st_mount("snapstep_epoch", 64u * ST_MIB, 16u * ST_MIB, &mopts);
@@ -875,6 +876,10 @@ STM_TEST(fs_an_epoch_that_did_not_read_is_read_again) {
             STM_ASSERT_TRUE(t->fail_debts < 100u);
             t->fail_debts = away - 1u;
             const uint64_t gen = stm_sync_current_gen(stm_fs_sync_for_test(fs));
+            STM_ASSERT_EQ(stm_fs_dirty_since_for_test(fs), 0u);
+            stm_fs_note_change(fs);
+            const uint64_t since = stm_fs_dirty_since_for_test(fs);
+            STM_ASSERT_TRUE(since != 0u);
             char nm[16];
             const uint8_t *nmb = (const uint8_t *)nm;
             for (uint32_t left = away; left != 0u; left--) {
@@ -894,8 +899,10 @@ STM_TEST(fs_an_epoch_that_did_not_read_is_read_again) {
                 else                       STM_ASSERT_OK(s);
                 STM_ASSERT_EQ(t->fail_debts, 0u);
             }
-            if (op < 4u || op == 7u)
+            if (op < 4u || op == 7u) {
                 STM_ASSERT_EQ(stm_sync_current_gen(stm_fs_sync_for_test(fs)), gen);
+                STM_ASSERT_EQ(stm_fs_dirty_since_for_test(fs), since);
+            }
         }
     }
     st_done(fs);

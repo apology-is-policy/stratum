@@ -748,26 +748,6 @@ STM_TEST(commit_timer_keeps_a_change_that_came_beside_a_commit) {
     reuse_fs_done(fs);
 }
 
-/* Nor does an epoch that could not be read as it began and is read again for the next op:
- * the time counts from the change before it. */
-STM_TEST(commit_timer_keeps_a_change_of_an_epoch_that_is_read_again) {
-    uint64_t dir = 0;
-    stm_fs *fs = clean_fs("ct_again", &dir);
-    (void)new_file(fs, dir, "f");
-    stm_fs_fail_debt_reads_for_test(fs, 1, STM_EIO);
-    STM_ASSERT_OK(stm_fs_commit(fs));
-    STM_ASSERT(!stm_fs_is_dirty_for_test(fs));
-    stm_fs_note_change(fs);
-    const uint64_t since = stm_fs_dirty_since_for_test(fs);
-    STM_ASSERT(since != 0u);
-    uint64_t ino = 0;
-    STM_ASSERT_EQ(stm_fs_create_file(fs, 1, dir, N("g"), 0644u, 0, 0, &ino), STM_EIO);
-    stm_fs_fail_debt_reads_for_test(fs, 1, STM_OK);
-    (void)new_file(fs, dir, "g");
-    STM_ASSERT_EQ(stm_fs_dirty_since_for_test(fs), since);
-    reuse_fs_done(fs);
-}
-
 typedef struct { others o; atomic_bool due; stm_fs *fs; uint64_t until; } slow_sync;
 
 /* The sync's commit is written and its epoch not over yet: the timer's time comes. */
@@ -960,13 +940,14 @@ static void *writes_on(void *arg)
         if (s == STM_OK) s = stm_fs_write(h->fs, 1, ino, (i % 64u) * 512u, g_big, 3000);
         if (s == STM_OK && i % 5u == 4u)
             s = stm_fs_unlink(h->fs, 1, h->dir, (const uint8_t *)name, (uint8_t)n);
-        if (s == STM_OK && h->id == 0u && i % 16u == 15u) s = stm_fs_commit(h->fs);
+        if (s == STM_OK && h->id == 0u && i < 1000u && i % 16u == 15u) s = stm_fs_commit(h->fs);
         if (s != STM_OK) atomic_fetch_add(h->bad, 1u);
     }
     return NULL;
 }
 
-/* Beside writers, a syncer and a pool with little room, with an interval of 1 ms. */
+/* Beside writers and a pool with little room, with an interval of 1 ms. One of them syncs
+ * at first, and then no more: what a sync has taken is no work for the timer. */
 STM_TEST(commit_timer_runs_beside_writers) {
     uint64_t dir = 0;
     atomic_bool stop = false;
