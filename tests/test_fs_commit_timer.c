@@ -13,6 +13,8 @@
 
 #include <stratum/block_inject.h>
 #include <stratum/dataset.h>
+#include <stratum/dirent.h>
+#include <stratum/dirty_buffer_testing.h>
 #include <stratum/fs.h>
 #include <stratum/fs_testing.h>
 #include <stratum/inode.h>
@@ -528,10 +530,12 @@ STM_TEST(commit_timer_tries_a_failed_drain_again) {
     uint64_t dir = 0;
     stm_fs *fs = clean_fs("ct_drain", &dir);
     fill(6);
+    /* The write alone is the change: the file's making could be saved before it. */
+    const uint64_t ino = new_file(fs, dir, "f");
+    STM_ASSERT_OK(stm_fs_commit(fs));
     stm_fs_fail_drains_for_test(fs, STM_EIO);
     const uint64_t began = now_ms();
     STM_ASSERT_OK(stm_fs_set_commit_interval(fs, INTERVAL));
-    const uint64_t ino = new_file(fs, dir, "f");
     STM_ASSERT_OK(stm_fs_write(fs, 1, ino, 0, g_big, sizeof g_big));
     usleep(30 * INTERVAL * 1000);
     const unsigned n = tries(fs);
@@ -610,26 +614,40 @@ static void leave_room(stm_fs *fs, uint64_t dir)
     STM_ASSERT_OK(stm_fs_unlink(fs, 1, dir, N("old")));
 }
 
-/* Where the bytes find no room until a commit gives some back, the timer's own try makes
- * it, as a sync's does. */
+/* Where the bytes of a file find no room until a commit gives some back, the timer's own
+ * try makes it, as a sync's does. Every other file is drained before anybody is shut out. */
 STM_TEST(commit_timer_makes_the_room_its_drain_needs) {
-    uint64_t dir = 0;
+    enum { MANY = 24 };
+    uint64_t dir = 0, ino = 0;
+    char who[16] = "";
     stm_fs *fs = clean_fs("ct_room", &dir);
     room r = { fs, STM_OK };
     fill(8);
     leave_room(fs, dir);
-    const uint64_t ino = new_file(fs, dir, "f");
-    STM_ASSERT_OK(stm_fs_write(fs, 1, ino, 0, g_big, sizeof g_big));
+    /* The one without room is the first in the timer's way. */
+    uint32_t first = STM_DIRTY_BUFFER_PARTS;
+    for (int i = 0; i < MANY; i++) {
+        char name[16];
+        (void)snprintf(name, sizeof name, "m%d", i);
+        const uint64_t it = new_file(fs, dir, name);
+        const uint32_t part = stm_dirty_buffer_part_for_test(1, it);
+        STM_ASSERT_OK(stm_fs_write(fs, 1, it, 0, g_big, sizeof g_big));
+        if (part >= first) continue;
+        first = part;
+        ino = it;
+        memcpy(who, name, sizeof who);
+    }
     stm_fs_set_reclaim_hook_for_test(fs, room_is_made, &r);
-    stm_fs_fail_drains_for_test(fs, STM_ENOSPC);
+    stm_fs_fail_drains_of_for_test(fs, ino, STM_ENOSPC);
     STM_ASSERT_OK(stm_fs_set_commit_interval(fs, INTERVAL));
     STM_ASSERT(settles(fs));
     STM_ASSERT_OK(stm_fs_set_commit_interval(fs, 0));
     STM_ASSERT_EQ(tries(fs), 1u);
     STM_ASSERT_EQ(stm_fs_timer_counts_for_test(fs).shut_out, 1u);
+    STM_ASSERT_EQ(stm_fs_timer_counts_for_test(fs).left, 1u);
     stm_fs_set_reclaim_hook_for_test(fs, NULL, NULL);
     fs = cut_the_power(fs);
-    expect_file(fs, dir, N("f"), ino);
+    expect_file(fs, dir, (const uint8_t *)who, (uint8_t)strlen(who), ino);
     reuse_fs_done(fs);
 }
 
@@ -662,6 +680,92 @@ STM_TEST(commit_timer_leaves_its_losses_to_be_reported) {
         STM_ASSERT_OK(stm_fs_fsync(fs, 1, ino, &gen));
         reuse_fs_done(fs);
     }
+}
+
+/* However many files there are, and in one part of the buffer's table: each is drained by
+ * itself, and none is left for the drain that shuts writers out. */
+STM_TEST(commit_timer_drains_every_file_by_itself) {
+    enum { MANY = 20, MOST = 10000 };
+    static uint64_t made[MOST];
+    unsigned in[STM_DIRTY_BUFFER_PARTS] = { 0 }, part = 0;
+    int n = 0;
+    uint64_t dir = 0;
+    stm_fs *fs = clean_fs("ct_many", &dir);
+    while (in[part] < MANY && n < MOST) {
+        char name[16];
+        (void)snprintf(name, sizeof name, "m%d", n);
+        made[n] = new_file(fs, dir, name);
+        part = stm_dirty_buffer_part_for_test(1, made[n++]);
+        in[part]++;
+    }
+    STM_ASSERT_EQ(in[part], (unsigned)MANY);
+    for (int i = 0; i < n; i++)
+        if (stm_dirty_buffer_part_for_test(1, made[i]) == part)
+            STM_ASSERT_OK(stm_fs_write(fs, 1, made[i], 0, g_big, 5000));
+    STM_ASSERT_OK(stm_fs_set_commit_interval(fs, INTERVAL));
+    STM_ASSERT(settles(fs));
+    STM_ASSERT_OK(stm_fs_set_commit_interval(fs, 0));
+    STM_ASSERT(stm_fs_timer_counts_for_test(fs).commits >= 1u);
+    STM_ASSERT_EQ(stm_fs_timer_counts_for_test(fs).left, 0u);
+    reuse_fs_done(fs);
+}
+
+/* Notes a change while a commit is between its writing and its epoch's end. */
+typedef struct { stm_fs *fs; pthread_t t; atomic_bool begun, noted; } noter;
+
+static void *notes_it(void *arg)
+{
+    noter *n = arg;
+    stm_fs_note_change(n->fs);
+    atomic_store(&n->noted, true);
+    return NULL;
+}
+
+static void a_change_comes(void *arg)
+{
+    noter *n = arg;
+    if (atomic_exchange(&n->begun, true)) return;
+    STM_ASSERT_EQ(pthread_create(&n->t, NULL, notes_it, n), 0);
+    /* It must not end here, so this waits in vain, and only where it does not. */
+    for (int i = 0; i < 300 && !atomic_load(&n->noted); i++) usleep(1000);
+}
+
+/* A scrub's start that a commit has not taken is in the next one: the end of that commit
+ * does not end its mark. */
+STM_TEST(commit_timer_keeps_a_change_that_came_beside_a_commit) {
+    uint64_t dir = 0;
+    stm_fs *fs = clean_fs("ct_note", &dir);
+    noter n = { .fs = fs };
+    (void)new_file(fs, dir, "f");
+    stm_fs_set_uncounted_hook_for_test(fs, a_change_comes, &n);
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT(atomic_load(&n.begun));
+    STM_ASSERT_EQ(pthread_join(n.t, NULL), 0);
+    stm_fs_set_uncounted_hook_for_test(fs, NULL, NULL);
+    STM_ASSERT(stm_fs_is_dirty_for_test(fs));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT(!stm_fs_is_dirty_for_test(fs));
+    reuse_fs_done(fs);
+}
+
+/* Nor does an epoch that could not be read as it began and is read again for the next op:
+ * the time counts from the change before it. */
+STM_TEST(commit_timer_keeps_a_change_of_an_epoch_that_is_read_again) {
+    uint64_t dir = 0;
+    stm_fs *fs = clean_fs("ct_again", &dir);
+    (void)new_file(fs, dir, "f");
+    stm_fs_fail_debt_reads_for_test(fs, 1, STM_EIO);
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT(!stm_fs_is_dirty_for_test(fs));
+    stm_fs_note_change(fs);
+    const uint64_t since = stm_fs_dirty_since_for_test(fs);
+    STM_ASSERT(since != 0u);
+    uint64_t ino = 0;
+    STM_ASSERT_EQ(stm_fs_create_file(fs, 1, dir, N("g"), 0644u, 0, 0, &ino), STM_EIO);
+    stm_fs_fail_debt_reads_for_test(fs, 1, STM_OK);
+    (void)new_file(fs, dir, "g");
+    STM_ASSERT_EQ(stm_fs_dirty_since_for_test(fs), since);
+    reuse_fs_done(fs);
 }
 
 typedef struct { others o; atomic_bool due; stm_fs *fs; uint64_t until; } slow_sync;
@@ -769,6 +873,37 @@ STM_TEST(commit_timer_waits_a_little_for_an_inode_without_a_name) {
     STM_ASSERT(waited);
 }
 
+static void counts_the_nameless(bool locked, void *arg)
+{
+    pinner *p = arg;
+    if (!locked && stm_fs_timer_counts_for_test(p->fs).nameless == 1u)
+        atomic_fetch_add(&p->busy, 1u);
+}
+
+/* The other create that waits so: its number was somebody's, whose records it takes away,
+ * and its span has no room for that. */
+STM_TEST(commit_timer_knows_a_create_that_cleans_a_reused_number) {
+    uint64_t dir = 0, old = 0, got = 0;
+    stm_fs *fs = clean_fs("ct_reused", &dir);
+    pinner p = { .fs = fs };
+    STM_ASSERT_OK(raw_inode_alloc(fs, 1, (uint32_t)S_IFDIR | 0755u, 0, 0, &old));
+    raw_claim(fs, 1, 2, 0);
+    STM_ASSERT_OK(stm_dirent_alloc(stm_sync_dirent_index(stm_fs_sync_for_test(fs)), 1, old,
+                                   N("ghost"), dir, 0, STM_DT_DIR));
+    raw_claim(fs, 1, 1, 0);
+    STM_ASSERT_OK(stm_inode_free(stm_sync_inode_index(stm_fs_sync_for_test(fs)), 1, old));
+
+    stm_fs_set_pressure_hook_for_test(fs, counts_the_nameless, &p);
+    stm_fs_refuse_span_admissions_for_test(fs, 1u);
+    stm_fs_refuse_admissions_for_test(fs, 2u);      /* as it begins, and as it goes on */
+    got = new_file(fs, dir, "n");
+    stm_fs_set_pressure_hook_for_test(fs, NULL, NULL);
+    STM_ASSERT_EQ(got, old);
+    STM_ASSERT(atomic_load(&p.busy) >= 1u);
+    STM_ASSERT_EQ(stm_fs_timer_counts_for_test(fs).nameless, 0u);
+    reuse_fs_done(fs);
+}
+
 typedef struct { atomic_uint lines; } ear;
 
 static void hears(void *ctx, const char *line)
@@ -845,11 +980,12 @@ STM_TEST(commit_timer_runs_beside_writers) {
         STM_ASSERT_EQ(pthread_create(&t[i], NULL, writes_on, &h[i]), 0);
     }
     const uint64_t least = now_ms() + 3000u, end = now_ms() + WAIT_MS;
-    while ((now_ms() < least || tries(fs) < 11u) && now_ms() < end) usleep(10 * 1000);
+    while ((now_ms() < least || stm_fs_timer_counts_for_test(fs).commits < 11u) && now_ms() < end)
+        usleep(10 * 1000);
     atomic_store(&stop, true);
     for (unsigned i = 0; i < 4u; i++) STM_ASSERT_EQ(pthread_join(t[i], NULL), 0);
     STM_ASSERT_EQ(atomic_load(&bad), 0u);
-    STM_ASSERT(tries(fs) > 10u);
+    STM_ASSERT(stm_fs_timer_counts_for_test(fs).commits > 10u);
     STM_ASSERT(settles(fs));
     STM_ASSERT_OK(stm_fs_set_commit_interval(fs, 0));
     fs = cut_the_power(fs);

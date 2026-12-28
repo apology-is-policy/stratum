@@ -22,7 +22,8 @@
  *
  * Concurrency: every public call takes the buffer's own mutex, which a
  * drain holds while the device writes, but for stm_dirty_buffer_inos and the
- * mark of an inode with nothing buffered. Callers MAY hold the fs's locks;
+ * mark of an inode with nothing buffered. Who waits for a drain gets the mutex
+ * before the next one does. Callers MAY hold the fs's locks;
  * the ordering is those outer → dbuf's inner.
  *
  * Memory: every range owns its plaintext buffer (heap-allocated, copied
@@ -415,16 +416,20 @@ void stm_dirty_buffer_drop_ino(stm_dirty_buffer *buf,
                                    uint64_t dataset_id, uint64_t ino);
 
 /*
- * The inodes that have an entry in part `part` of the buffer, `cap` of them at
- * most, and their number. For a caller that drains them one after the other: an
- * entry may be gone when it comes to it, or another there.
+ * Inodes that have an entry in part `part` of the buffer, `cap` of them at
+ * most, and their number, for a caller that drains them one after the other.
+ * *before is UINT64_MAX for the first of them and says then where the next call
+ * goes on. Such a row of calls names each entry once and ends, for it names none
+ * that was made after its first call. An entry may be gone when the caller comes
+ * to it, or another there.
  *
  * Concurrency: waits for no drain.
  */
 #define STM_DIRTY_BUFFER_PARTS 256u
 typedef struct { uint64_t ds, ino; } stm_dirty_buffer_ino;
 size_t stm_dirty_buffer_inos(stm_dirty_buffer *buf, uint32_t part,
-                             stm_dirty_buffer_ino *out, size_t cap);
+                             uint64_t *before, stm_dirty_buffer_ino *out,
+                             size_t cap);
 
 /*
  * The inode's mark now, zeros with nothing buffered for it.

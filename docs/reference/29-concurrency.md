@@ -149,9 +149,11 @@ fs->global                  (stm_rwlock; EX compound, SH per-inode +
    -> subsystem idx->lock   (inode idx->lock -> dataset idx->lock; R175 SA-3)
    -> engine serial_mu      (serial APIs + serial scans + the mini's trylock)
    -> engine commit_mu      (chain fold/commit; load_root_locked single-flight)
-   -> dirty_buffer->mu      (global; src/dirty_buffer/dirty_buffer.c. Taken
-                             behind ->turn, so that a drain that comes back for
-                             the next file lets a waiter in between. ->chains is
+   -> dirty_buffer->mu      (global; src/dirty_buffer/dirty_buffer.c. A drain
+                             takes it behind ->turn, which whoever waits for mu
+                             holds, so one that comes back for the next file
+                             lets a waiter in between; the others take a free
+                             mu past the waiters. ->chains is
                              a leaf below it: which files have buffered bytes,
                              which a read asks without mu)
    -> sync->lock            (src/sync/sync.c:163)

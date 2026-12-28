@@ -28,6 +28,7 @@
 #include "tharness.h"
 
 #include <stratum/dirty_buffer.h>
+#include <stratum/dirty_buffer_testing.h>
 #include <stratum/types.h>
 
 #include <pthread.h>
@@ -1091,6 +1092,134 @@ STM_TEST(dbuf_fill_and_overlay_holds_the_drains_off)
     STM_ASSERT_EQ(out[24], 0);
     STM_ASSERT_EQ(stm_dirty_buffer_total_bytes(b), (size_t)0);
     stm_dirty_buffer_destroy(b);
+}
+
+typedef struct {
+    stm_dirty_buffer *b;
+    pthread_t         t;
+    bool              waited, first;
+    atomic_bool       in;
+} between;
+
+/* Under the buffer's lock. */
+static stm_status is_in(void *user, uint64_t ds, uint64_t ino, uint64_t off, uint64_t len,
+                        uint64_t *extra, uint64_t *lo, uint64_t *hi)
+{
+    (void)ds; (void)ino; (void)off; (void)len;
+    *extra = *lo = *hi = 0u;
+    atomic_store(&((between *)user)->in, true);
+    return STM_OK;
+}
+
+static void *inserts_one(void *arg)
+{
+    between *w = arg;
+    const uint8_t x = 1;
+    STM_ASSERT_OK(stm_dirty_buffer_insert_admitted(w->b, 1, 3, 0, 1, &x, is_in, w));
+    return NULL;
+}
+
+/* The first file's drain goes on until somebody waits for the buffer, and the second
+ * one's begins at once behind it. */
+static stm_status drains_two(void *user, uint64_t ds, uint64_t ino, uint64_t off, uint64_t len,
+                             const void *data, const stm_dirty_buffer_drain_view *view,
+                             uint64_t *out_end)
+{
+    between *w = user;
+    (void)ds; (void)off; (void)data; (void)len; (void)view; (void)out_end;
+    if (ino == 1u) {
+        STM_ASSERT_EQ(pthread_create(&w->t, NULL, inserts_one, w), 0);
+        for (int i = 0; i < 60000 && !w->waited; i++) {
+            w->waited = stm_dirty_buffer_is_waited_for_for_test(w->b);
+            if (!w->waited) (void)nanosleep(&(struct timespec){ .tv_nsec = 1000000 }, NULL);
+        }
+    } else if (ino == 2u) {
+        w->first = !atomic_load(&w->in);
+    }
+    return STM_OK;
+}
+
+STM_TEST(dbuf_who_waits_for_a_drain_gets_in_before_the_next)
+{
+    /* Without the rule the second drain wins nearly always, and not always. */
+    for (int i = 0; i < 20; i++) {
+        between w = { 0 };
+        const uint8_t x = 1;
+        STM_ASSERT_OK(stm_dirty_buffer_create(INO_CAP_8MIB, GLOBAL_CAP_64M, &w.b));
+        STM_ASSERT_OK(stm_dirty_buffer_insert(w.b, 1, 1, 0, 1, &x));
+        STM_ASSERT_OK(stm_dirty_buffer_insert(w.b, 1, 2, 0, 1, &x));
+        STM_ASSERT_OK(stm_dirty_buffer_drain_ino(w.b, 1, 1, drains_two, &w));
+        STM_ASSERT_OK(stm_dirty_buffer_drain_ino(w.b, 1, 2, drains_two, &w));
+        STM_ASSERT_EQ(pthread_join(w.t, NULL), 0);
+        STM_ASSERT_TRUE(w.waited);
+        STM_ASSERT_TRUE(!w.first);
+        stm_dirty_buffer_destroy(w.b);
+    }
+}
+
+/* A row of calls names each of a part's inodes once, whatever leaves and comes meanwhile. */
+STM_TEST(dbuf_a_part_is_named_once)
+{
+    enum { MANY = 50 };
+    stm_dirty_buffer *b = NULL;
+    uint64_t inos[MANY + 1];
+    unsigned seen[MANY] = { 0 }, n = 0, calls = 0;
+    const uint8_t x = 1;
+    STM_ASSERT_OK(stm_dirty_buffer_create(INO_CAP_8MIB, GLOBAL_CAP_64M, &b));
+    for (uint64_t i = 1; n <= MANY; i++)
+        if (stm_dirty_buffer_part_for_test(1, i) == stm_dirty_buffer_part_for_test(1, 1))
+            inos[n++] = i;
+    for (int i = 0; i < MANY; i++) STM_ASSERT_OK(stm_dirty_buffer_insert(b, 1, inos[i], 0, 1, &x));
+    const uint32_t part = stm_dirty_buffer_part_for_test(1, 1);
+    uint64_t before = UINT64_MAX;
+    stm_dirty_buffer_ino of[7];
+    size_t k;
+    do {
+        k = stm_dirty_buffer_inos(b, part, &before, of, 7);
+        for (size_t i = 0; i < k; i++) {
+            unsigned at = 0;
+            while (at < MANY && inos[at] != of[i].ino) at++;
+            STM_ASSERT_TRUE(at < MANY);
+            seen[at]++;
+            if (at % 3u == 0u) stm_dirty_buffer_drop_ino(b, 1, of[i].ino);
+        }
+        if (calls++ == 0u) STM_ASSERT_OK(stm_dirty_buffer_insert(b, 1, inos[MANY], 0, 1, &x));
+    } while (k == 7u);
+    for (int i = 0; i < MANY; i++) STM_ASSERT_EQ(seen[i], 1u);
+    STM_ASSERT_EQ(stm_dirty_buffer_inos(b, part, NULL, of, 7), (size_t)0);
+    stm_dirty_buffer_destroy(b);
+}
+
+typedef struct { stm_dirty_buffer *b; const uint64_t *inos; atomic_bool stop; } marker;
+
+static void *marks_on(void *arg)
+{
+    marker *m = arg;
+    for (unsigned i = 0; !atomic_load(&m->stop); i++)
+        (void)stm_dirty_buffer_inode_mark(m->b, 1, m->inos[i % 16u]);
+    return NULL;
+}
+
+/* Marks of files whose neighbours in the table come and go: what a thread sanitizer reads. */
+STM_TEST(dbuf_marks_beside_changes_of_the_same_part)
+{
+    uint64_t inos[16];
+    unsigned n = 0;
+    const uint8_t x = 1;
+    pthread_t t;
+    marker m = { .inos = inos };
+    STM_ASSERT_OK(stm_dirty_buffer_create(INO_CAP_8MIB, GLOBAL_CAP_64M, &m.b));
+    for (uint64_t i = 1; n < 16u; i++)
+        if (stm_dirty_buffer_part_for_test(1, i) == stm_dirty_buffer_part_for_test(1, 1))
+            inos[n++] = i;
+    STM_ASSERT_EQ(pthread_create(&t, NULL, marks_on, &m), 0);
+    for (unsigned i = 0; i < 20000u; i++) {
+        STM_ASSERT_OK(stm_dirty_buffer_insert(m.b, 1, inos[i * 7u % 16u], 0, 1, &x));
+        stm_dirty_buffer_drop_ino(m.b, 1, inos[i * 5u % 16u]);
+    }
+    atomic_store(&m.stop, true);
+    STM_ASSERT_EQ(pthread_join(t, NULL), 0);
+    stm_dirty_buffer_destroy(m.b);
 }
 
 /* A write of up to 32 KiB that goes on where a range ends grows it, up to

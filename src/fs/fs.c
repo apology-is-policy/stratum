@@ -594,7 +594,8 @@ struct stm_fs {
     void *buffer_insert_hook_arg;
     _Atomic(stm_status) fail_drains;
     atomic_uint fail_drains_skip;    /* drain writes run before it */
-    atomic_uint timer_tries, timer_shut_out, timer_put_off;
+    _Atomic(uint64_t) fail_drains_ino;  /* 0: any inode's */
+    atomic_uint timer_tries, timer_commits, timer_shut_out, timer_put_off, timer_left;
     atomic_int  fail_new_root;       /* stm_status, once */
     atomic_uint refuse_admits;       /* admissions to refuse, each once */
     atomic_uint refuse_spends;       /* the same of drains that claim anew */
@@ -1191,12 +1192,17 @@ static void fs_admit_mark_locked(stm_fs *fs)
     fs_dirty_mark_locked(fs);
 }
 
+/* Where no commit runs: one that has not taken the change would end its mark. */
 void stm_fs_note_change(stm_fs *fs)
 {
     if (!fs) return;
+    stm_rwlock_rdlock(&fs->global);
+    stm_rwlock_rdlock(&fs->txn);
     pthread_mutex_lock(&fs->admit_mu);
     fs_dirty_mark_locked(fs);
     pthread_mutex_unlock(&fs->admit_mu);
+    stm_rwlock_unlock(&fs->txn);
+    stm_rwlock_unlock(&fs->global);
 }
 
 /* Caller holds admit_mu. */
@@ -3350,7 +3356,6 @@ static void fs_admit_reset(stm_fs *fs)
     fs->admit_iou_n = 0;
     fs->admit_err = s;
     fs->admit_any = false;
-    fs->dirty_since = 0;        /* no commit leaves bytes buffered */
     fs->admit_epoch++;
     atomic_store_explicit(&fs->meta_growing, false, memory_order_release);
 #ifdef STRATUM_BUILD_TESTING_HOOKS
@@ -3664,6 +3669,9 @@ static stm_status fs_sync_commit_only(stm_fs *fs)
 #endif
         fs_admit_reset(fs);
         fs_commits_here++;
+        pthread_mutex_lock(&fs->admit_mu);
+        fs->dirty_since = 0;        /* no commit leaves bytes buffered */
+        pthread_mutex_unlock(&fs->admit_mu);
     }
     return s;
 }
@@ -3758,7 +3766,17 @@ static void fs_admit_reread(stm_fs *fs)
     if (fs->admit_err != STM_OK) fs_admit_reset(fs);
 }
 
-/* Admit the op's claim, refused in `epoch`, under fs->txn exclusive, which
+/* What an op refused for room asks again after each commit that makes some. */
+typedef stm_status (*fs_ask)(stm_fs *fs, void *arg);
+
+static stm_status fs_ask_claim(stm_fs *fs, void *arg)
+{
+    (void)arg;
+    fs_claim_remeasure(fs);
+    return fs_admit_try(fs);
+}
+
+/* Ask again for what was refused in `epoch`, under fs->txn exclusive, which
  * is the caller's when this answers STM_OK. An op admitted beside others
  * asks inside its span, so none is admitted between the commit here and the
  * asking: STM_ENOSPC then says that the claim does not fit an
@@ -3769,28 +3787,30 @@ static void fs_admit_reread(stm_fs *fs)
  * asks before it commits again. And no run freed by then waits for a sweep any
  * more, nor does a deleted snapshot owe anything, which would have made some
  * (fs_press_sweep). Caller holds fs->global and no span. */
-static stm_status fs_press_admit(stm_fs *fs, uint64_t epoch)
+static stm_status fs_press_ask(stm_fs *fs, uint64_t epoch, fs_ask ask, void *arg)
 {
     stm_status s = STM_ENOSPC;
     fs_press_lock(fs);
     fs_admit_reread(fs);
-    if (fs_admit_epoch(fs) != epoch) {
-        fs_claim_remeasure(fs);
-        s = fs_admit_try(fs);
-    }
+    if (fs_admit_epoch(fs) != epoch) s = ask(fs, arg);
     if (s == STM_ENOSPC) {
         uint64_t by = stm_sync_current_gen(fs->sync);
         bool more = true;
         stm_status c = fs_press_commit(fs);
         while (c == STM_OK && s == STM_ENOSPC && more) {
-            fs_claim_remeasure(fs);
-            s = fs_admit_try(fs);
+            s = ask(fs, arg);
             if (s == STM_ENOSPC) c = fs_press_sweep(fs, &by, &more);
         }
         if (c != STM_OK) s = c;
     }
     if (s != STM_OK) stm_rwlock_unlock(&fs->txn);
     return s;
+}
+
+/* The same of the op's claim. */
+static stm_status fs_press_admit(stm_fs *fs, uint64_t epoch)
+{
+    return fs_press_ask(fs, epoch, fs_ask_claim, NULL);
 }
 
 /* The op's first asking. */
@@ -4963,18 +4983,23 @@ static stm_status stm_fs_commit_inner(stm_fs *fs,
  * refused op commits for room, what has come since, and the commit. Beside
  * the first part others go on, one that needs the buffer (a buffered write,
  * a read of a file with buffered bytes) behind the drain of one file; behind
- * the second waits whoever changes the pool. A read of a file without
- * buffered bytes waits for neither. */
+ * the second waits whoever changes the pool, and such a read for as long as
+ * its drain takes. A read of a file without buffered bytes waits for neither. */
 
 /* How long the timer waits after a commit that failed, in intervals: twice
  * as long each time, up to this. Each try drains, and may commit, again. */
 #define FS_TIMER_WAITS_MAX 16u
 
 /* And before it looks again for a create that is between its spans
- * (fs_txn_end_nameless); after one interval of that it commits. */
+ * (fs_txn_end_nameless). */
 #define FS_TIMER_SOON_NS 10000000ull
 
-static uint64_t fs_dirty_since(stm_fs *fs)
+/* It commits all the same so long after its time, or after one interval more
+ * where that is less. */
+#define FS_TIMER_PUT_OFF_NS 1000000000ull
+
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+uint64_t stm_fs_dirty_since_for_test(stm_fs *fs)
 {
     pthread_mutex_lock(&fs->admit_mu);
     const uint64_t since = fs->dirty_since;
@@ -4982,10 +5007,9 @@ static uint64_t fs_dirty_since(stm_fs *fs)
     return since;
 }
 
-#ifdef STRATUM_BUILD_TESTING_HOOKS
 bool stm_fs_is_dirty_for_test(stm_fs *fs)
 {
-    return fs_dirty_since(fs) != 0u;
+    return stm_fs_dirty_since_for_test(fs) != 0u;
 }
 
 bool stm_fs_has_commit_timer_for_test(stm_fs *fs)
@@ -4996,6 +5020,9 @@ bool stm_fs_has_commit_timer_for_test(stm_fs *fs)
 stm_fs_timer_counts stm_fs_timer_counts_for_test(stm_fs *fs)
 {
     return (stm_fs_timer_counts){ .tries    = atomic_load(&fs->timer_tries),
+                                  .commits  = atomic_load(&fs->timer_commits),
+                                  .left     = atomic_load(&fs->timer_left),
+                                  .nameless = atomic_load(&fs->nameless),
                                   .shut_out = atomic_load(&fs->timer_shut_out),
                                   .put_off  = atomic_load(&fs->timer_put_off) };
 }
@@ -5005,9 +5032,25 @@ void stm_fs_fail_next_new_root_for_test(stm_fs *fs, stm_status fail)
     atomic_store(&fs->fail_new_root, (int)fail);
 }
 
+/* The files that the drain which shuts others out finds buffered. */
+static void fs_timer_left(stm_fs *fs)
+{
+    unsigned n = 0;
+    for (uint32_t part = 0; part < STM_DIRTY_BUFFER_PARTS; part++) {
+        stm_dirty_buffer_ino of[64];
+        uint64_t before = UINT64_MAX;
+        size_t k;
+        do n += (unsigned)(k = stm_dirty_buffer_inos(fs->dirty_buffer, part, &before, of, 64));
+        while (k == 64u);
+    }
+    atomic_store(&fs->timer_left, n);
+}
+
 #define FS_TIMER_COUNT(what) (void)atomic_fetch_add(&fs->what, 1u)
+#define FS_TIMER_LEFT(fs) fs_timer_left(fs)
 #else
 #define FS_TIMER_COUNT(what) (void)0
+#define FS_TIMER_LEFT(fs) (void)0
 #endif
 
 /* Whether the change of `since` still waits for the timer. */
@@ -5035,21 +5078,28 @@ static stm_status fs_timer_drain_ino(stm_fs *fs, stm_dirty_buffer_ino of)
     return s;
 }
 
-/* Drain the files one by one, while the change of `since` waits. What this
- * leaves, the commit's own drain takes. */
+/* Drain the files one by one, while the change of `since` waits. What comes
+ * meanwhile, the commit's own drain takes. A file without room keeps no other
+ * from going: what is left then is drained with everybody shut out. */
 static stm_status fs_timer_drain(stm_fs *fs, uint64_t since)
 {
+    stm_status room = STM_OK;
     for (uint32_t part = 0; part < STM_DIRTY_BUFFER_PARTS; part++) {
         stm_dirty_buffer_ino of[16];
-        const size_t n = stm_dirty_buffer_inos(fs->dirty_buffer, part, of,
-                                               sizeof of / sizeof of[0]);
-        for (size_t i = 0; i < n; i++) {
-            if (!fs_timer_wanted(fs, since)) return STM_OK;
-            const stm_status s = fs_timer_drain_ino(fs, of[i]);
-            if (s != STM_OK) return s;
-        }
+        const size_t cap = sizeof of / sizeof of[0];
+        uint64_t before = UINT64_MAX;
+        size_t n;
+        do {
+            n = stm_dirty_buffer_inos(fs->dirty_buffer, part, &before, of, cap);
+            for (size_t i = 0; i < n; i++) {
+                if (!fs_timer_wanted(fs, since)) return STM_OK;
+                const stm_status s = fs_timer_drain_ino(fs, of[i]);
+                if (s == STM_ENOSPC) room = s;
+                else if (s != STM_OK) return s;
+            }
+        } while (n == cap);
     }
-    return STM_OK;
+    return room;
 }
 
 /* Commit the change of `since`, unless a commit has come since it was seen.
@@ -5062,11 +5112,14 @@ static stm_status fs_commit_dirty(stm_fs *fs, uint64_t since, bool *soon)
         stm_rwlock_rdlock(&fs->global);
         FS_GUARD_WRITE_NOGROW(fs);
         fs_press_lock(fs);
-        if (fs_dirty_since(fs) == since) {
+        FS_TIMER_LEFT(fs);
+        if (fs_timer_wanted(fs, since)) {
+            const uint64_t more = fs->timer_ns < FS_TIMER_PUT_OFF_NS ? fs->timer_ns
+                                                                     : FS_TIMER_PUT_OFF_NS;
             *soon = atomic_load_explicit(&fs->nameless, memory_order_relaxed) != 0u &&
-                    stm_mono_ns() < since + 2u * fs->timer_ns;
+                    stm_mono_ns() < since + fs->timer_ns + more;
             if (*soon) FS_TIMER_COUNT(timer_put_off);
-            else s = fs_drain_and_commit(fs);
+            else if ((s = fs_drain_and_commit(fs)) == STM_OK) FS_TIMER_COUNT(timer_commits);
         }
         stm_rwlock_unlock(&fs->txn);
         stm_rwlock_unlock(&fs->global);
@@ -5075,6 +5128,7 @@ static stm_status fs_commit_dirty(stm_fs *fs, uint64_t since, bool *soon)
      * again, with everybody shut out. Nothing else is helped by that. */
     if (s != STM_ENOSPC) return s;
     FS_TIMER_COUNT(timer_shut_out);
+    FS_TIMER_LEFT(fs);
     return stm_fs_commit_inner(fs, NULL, false);
 }
 
@@ -5916,7 +5970,8 @@ static stm_status fs_drain_run(stm_fs *fs, bool *refused, bool all,
     fs_ext_claim need = { .ds = ds, .ino = ino };
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     drc = atomic_load_explicit(&fs->fail_drains, memory_order_acquire);
-    if (drc != STM_OK && !fs_take_count(&fs->fail_drains_skip)) {
+    const uint64_t of = atomic_load_explicit(&fs->fail_drains_ino, memory_order_relaxed);
+    if (drc != STM_OK && (of == 0u || of == ino) && !fs_take_count(&fs->fail_drains_skip)) {
         fate.unwritable = (drc == STM_EBADTAG || drc == STM_ECORRUPT);
     } else
 #endif
@@ -8118,6 +8173,14 @@ void stm_fs_fail_drains_after_for_test(stm_fs *fs, stm_status fail,
                                        uint32_t skip)
 {
     atomic_store_explicit(&fs->fail_drains_skip, skip, memory_order_relaxed);
+    atomic_store_explicit(&fs->fail_drains_ino, 0u, memory_order_relaxed);
+    atomic_store_explicit(&fs->fail_drains, fail, memory_order_release);
+}
+
+void stm_fs_fail_drains_of_for_test(stm_fs *fs, uint64_t ino, stm_status fail)
+{
+    atomic_store_explicit(&fs->fail_drains_skip, 0u, memory_order_relaxed);
+    atomic_store_explicit(&fs->fail_drains_ino, ino, memory_order_relaxed);
     atomic_store_explicit(&fs->fail_drains, fail, memory_order_release);
 }
 
@@ -8655,17 +8718,19 @@ static stm_status fs_create_file(stm_fs *fs, uint64_t dataset_id,
  * already has an inode at ino=1 (returns STM_EEXIST). The 9P
  * server's Tattach handler binds the connection's root fid to
  * (dataset_id, 1); this wrapper closes the bootstrap gap.
- * Caller holds fs->global EX. */
+ * Caller holds fs->global EX. `half_made`: the dataset may not be committed
+ * as it stands, so a refusal is the caller's. */
 static stm_status fs_init_dataset_root_locked(stm_fs *fs, uint64_t dataset_id,
                                               uint32_t mode, uint32_t uid,
-                                              uint32_t gid)
+                                              uint32_t gid, bool half_made)
 {
     uint32_t effective_mode = (mode & 07777u) | (uint32_t)S_IFDIR;
     stm_inode_index *iidx = stm_sync_inode_index(fs->sync);
     if (!iidx) return STM_EINVAL;
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     const int fail = atomic_exchange(&fs->fail_new_root, (int)STM_OK);
-    if (fail != (int)STM_OK) return (stm_status)fail;
+    if (fail == (int)STM_ENOSPC) atomic_store(&fs->refuse_admits, 1u);
+    else if (fail != (int)STM_OK) return (stm_status)fail;
 #endif
 
     /* Refuse if dataset already has ino=1 — caller invoked twice or
@@ -8678,7 +8743,7 @@ static stm_status fs_init_dataset_root_locked(stm_fs *fs, uint64_t dataset_id,
     uint64_t new_ino = 0;
     /* The root's alloc and its stamp. */
     stm_status as = fs_claim_ns(fs, dataset_id, 2u, 0u);
-    if (as == STM_OK) as = fs_admit(fs);
+    if (as == STM_OK) as = half_made ? fs_admit_ask(fs) : fs_admit(fs);
     if (as != STM_OK) return as;
     /* Under fs->global EX, which no reclaim runs beside: no txn span. */
     as = (stm_inode_alloc)(iidx, dataset_id, effective_mode,
@@ -8713,7 +8778,8 @@ stm_status stm_fs_init_dataset_root(stm_fs *fs, uint64_t dataset_id,
 
     stm_rwlock_wrlock(&fs->global);
     FS_GUARD_WRITE(fs);
-    const stm_status s = fs_init_dataset_root_locked(fs, dataset_id, mode, uid, gid);
+    const stm_status s = fs_init_dataset_root_locked(fs, dataset_id, mode, uid, gid,
+                                                     false);
     stm_rwlock_unlock(&fs->global);
     if (s == STM_OK) *out_root_ino = 1u;
     return s;
@@ -15220,6 +15286,53 @@ static void fs_unwind_new_dataset(stm_fs *fs, uint64_t id)
     (void)stm_dataset_destroy(stm_sync_dataset_index(fs->sync), id);
 }
 
+/* Whose root a new dataset is born with (stm_fs_provision_corvus_dataset). */
+typedef struct { uint32_t mode, uid, gid; } fs_new_root;
+
+typedef struct {
+    uint64_t           parent;
+    const char        *name;
+    const fs_new_root *root;    /* NULL: none */
+    uint64_t           id;      /* out */
+} fs_new_dataset;
+
+/* Make the dataset as far as its key, or leave nothing of it. A refusal is
+ * answered and no commit runs here: it would take the dataset without its
+ * root and its key. */
+static stm_status fs_ask_new_dataset(stm_fs *fs, void *arg)
+{
+    fs_new_dataset *d = arg;
+    const stm_sync_store_growth g = { .datasets = 1u, .keys = 1u };
+    fs_claim_restart(fs);       /* one refused named another id */
+    fs_claim_store(fs, &g);
+    stm_status s = fs_admit_ask(fs);
+    if (s != STM_OK) return s;
+    s = stm_dataset_create_child(stm_sync_dataset_index(fs->sync), d->parent,
+                                 d->name, &d->id);
+    if (s != STM_OK) return s;
+    s = fs_admit_enter_new(fs, d->id);
+    if (s == STM_OK && d->root)
+        s = fs_init_dataset_root_locked(fs, d->id, d->root->mode, d->root->uid,
+                                        d->root->gid, true);
+    if (s != STM_OK) fs_unwind_new_dataset(fs, d->id);
+    return s;
+}
+
+/* The same, asked again after a commit where room is what it lacks. Caller
+ * holds fs->global EX and no span. */
+static stm_status fs_make_dataset(stm_fs *fs, fs_new_dataset *d)
+{
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (fs_take_count(&fs->refuse_ops)) return STM_ENOSPC;
+#endif
+    const uint64_t epoch = fs_admit_epoch(fs);
+    stm_status s = fs_ask_new_dataset(fs, d);
+    if (s == STM_OK || !fs_admit_goes_on(fs, s)) return s;
+    s = fs_press_ask(fs, epoch, fs_ask_new_dataset, d);
+    if (s == STM_OK) stm_rwlock_unlock(&fs->txn);
+    return s;
+}
+
 /*
  * Composes stm_dataset_create_child + stm_sync_add_dataset_key under
  * fs->lock so the FS observer never sees a half-created dataset
@@ -15317,25 +15430,10 @@ stm_status stm_fs_create_dataset(stm_fs *fs, uint64_t parent_id,
     stm_status s = stm_sync_dataset_key_user_sealed(fs->sync, parent_id,
                                                     &parent_sealed);
     if (s == STM_OK && parent_sealed) s = STM_ENOTSUPPORTED;
-    if (s == STM_OK) s = fs_admit_store_ex(fs, 1u, 0u, 1u);
+    fs_new_dataset d = { .parent = parent_id, .name = name };
+    if (s == STM_OK) s = fs_make_dataset(fs, &d);
+    const uint64_t new_id = d.id;
     if (s != STM_OK) {
-        stm_rwlock_unlock(&fs->global);
-        stm_hybrid_keys_wipe(&wk);
-        if (janus) stm_janus_client_disconnect(janus);
-        return s;
-    }
-
-    uint64_t new_id = 0;
-    s = stm_dataset_create_child(didx, parent_id, name, &new_id);
-    if (s != STM_OK) {
-        stm_rwlock_unlock(&fs->global);
-        stm_hybrid_keys_wipe(&wk);
-        if (janus) stm_janus_client_disconnect(janus);
-        return s;
-    }
-    s = fs_admit_enter_new(fs, new_id);
-    if (s != STM_OK) {
-        fs_unwind_new_dataset(fs, new_id);
         stm_rwlock_unlock(&fs->global);
         stm_hybrid_keys_wipe(&wk);
         if (janus) stm_janus_client_disconnect(janus);
@@ -15404,9 +15502,6 @@ stm_status stm_fs_lookup_child_dataset(stm_fs *fs, uint64_t parent_id,
     return s;
 }
 
-/* Whose root the new dataset is born with (stm_fs_provision_corvus_dataset). */
-typedef struct { uint32_t mode, uid, gid; } fs_new_root;
-
 static stm_status fs_create_dataset_corvus(stm_fs *fs, uint64_t parent_id,
                                            const char *name,
                                            const char *corvus_dataset_path,
@@ -15434,20 +15529,11 @@ static stm_status fs_create_dataset_corvus(stm_fs *fs, uint64_t parent_id,
         return STM_ECORRUPT;
     }
 
-    uint64_t new_id = 0;
-    stm_status s = fs_admit_store_ex(fs, 1u, 0u, 1u);
-    if (s == STM_OK)
-        s = stm_dataset_create_child(didx, parent_id, name, &new_id);
+    /* The root before the key, so that nothing can fail behind the WRAP. */
+    fs_new_dataset d = { .parent = parent_id, .name = name, .root = root };
+    stm_status s = fs_make_dataset(fs, &d);
+    const uint64_t new_id = d.id;
     if (s != STM_OK) {
-        stm_rwlock_unlock(&fs->global);
-        return s;
-    }
-    s = fs_admit_enter_new(fs, new_id);
-    /* Before the key, so that nothing can fail behind the WRAP. */
-    if (s == STM_OK && root)
-        s = fs_init_dataset_root_locked(fs, new_id, root->mode, root->uid, root->gid);
-    if (s != STM_OK) {
-        fs_unwind_new_dataset(fs, new_id);
         stm_rwlock_unlock(&fs->global);
         return s;
     }

@@ -40,6 +40,7 @@
 #include <stratum/fs_testing.h>
 #include <stratum/hash.h>
 #include <stratum/inode.h>
+#include <stratum/inode_testing.h>
 #include <stratum/locks.h>
 #include <stratum/block.h>
 #include <stratum/block_inject.h>
@@ -1414,6 +1415,8 @@ STM_TEST(corvus_provision_that_fails_leaves_nothing) {
     fake_corvus_start(&fc, "rootless", STM_CORVUS_STATUS_OK, NULL);
     stm_corvus_mount_cfg cc = {.socket_path = fc.sock_path, .session_token = TEST_TOKEN};
     uint64_t ds = 7, found = 0, ino = 0;
+    const size_t states =
+        stm_inode_dsstate_count_for_test(stm_sync_inode_index(stm_fs_sync(fs)));
     stm_fs_fail_next_new_root_for_test(fs, STM_ENOMEM);
     STM_ASSERT_EQ(stm_fs_provision_corvus_dataset(fs, 1, "home", "users/alice", 11,
                                                  1000, 1000, &cc, &ds), STM_ENOMEM);
@@ -1426,11 +1429,26 @@ STM_TEST(corvus_provision_that_fails_leaves_nothing) {
     stm_corvus_mount_cfg nc = {.socket_path = no.sock_path, .session_token = TEST_TOKEN};
     STM_ASSERT_EQ(stm_fs_provision_corvus_dataset(fs, 1, "home", "users/alice", 11,
                                                  1000, 1000, &nc, &ds), STM_ECORVUSPERM);
-    fake_corvus_stop(&no);
     STM_ASSERT_EQ(ds, 0u);
     STM_ASSERT_EQ(stm_fs_lookup_child_dataset(fs, 1, "home", 4, &found), STM_ENOENT);
+    STM_ASSERT_EQ(stm_inode_dsstate_count_for_test(stm_sync_inode_index(stm_fs_sync(fs))),
+                  states);
     STM_ASSERT_OK(stm_fs_commit(fs));
 
+    /* Its root finds no room until a commit has made some. That commit takes nothing of
+     * the home: with the power cut behind corvus's refusal, there is none. */
+    stm_fs_fail_next_new_root_for_test(fs, STM_ENOSPC);
+    STM_ASSERT_EQ(stm_fs_provision_corvus_dataset(fs, 1, "home", "users/alice", 11,
+                                                 1000, 1000, &nc, &ds), STM_ECORVUSPERM);
+    fake_corvus_stop(&no);
+    stm_fs_mark_wedged(fs);
+    (void)stm_fs_unmount(fs);
+    fs = NULL;
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mo, &fs));
+    STM_ASSERT_EQ(stm_fs_lookup_child_dataset(fs, 1, "home", 4, &found), STM_ENOENT);
+
+    /* And with corvus willing the home is made. */
+    stm_fs_fail_next_new_root_for_test(fs, STM_ENOSPC);
     STM_ASSERT_OK(stm_fs_provision_corvus_dataset(fs, 1, "home", "users/alice", 11,
                                                  1000, 1000, &cc, &ds));
     STM_ASSERT_OK(stm_fs_create_file(fs, ds, 1, (const uint8_t *)"file", 4,

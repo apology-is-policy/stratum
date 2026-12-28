@@ -48,6 +48,7 @@
  */
 
 #include <stratum/dirty_buffer.h>
+#include <stratum/dirty_buffer_testing.h>
 #include <stratum/super.h>     /* STM_UB_SIZE — extent block granularity */
 
 #include <pthread.h>
@@ -108,6 +109,7 @@ typedef struct stm_dbuf_inode {
     uint64_t                held_end; /* bytes below it only here
                                        * (stm_dirty_buffer_insert_held) */
     uint64_t                writes;  /* a drain's writes begun, failed ones too */
+    uint64_t                born;    /* its number among the entries made */
     struct stm_dbuf_inode  *bucket_next;
 } stm_dbuf_inode;
 
@@ -139,7 +141,7 @@ typedef struct stm_dbuf_inode {
 
 struct stm_dirty_buffer {
     pthread_mutex_t   mu;
-    pthread_mutex_t   turn;     /* held while waiting for mu (buf_lock) */
+    pthread_mutex_t   turn;     /* held while waiting for mu */
     pthread_mutex_t   chains;   /* a leaf: which inodes have an entry is
                                  * changed under mu and this, and read
                                  * under either */
@@ -147,7 +149,8 @@ struct stm_dirty_buffer {
     size_t            global_cap;
     size_t            total_bytes;
     uint64_t          total_footprint_blocks; /* #40: sum of inodes' footprint */
-    stm_dbuf_inode   *buckets[STM_DBUF_BUCKETS];
+    stm_dbuf_inode   *buckets[STM_DBUF_BUCKETS];    /* the newest first */
+    uint64_t          born;     /* entries made so far */
     struct { uint8_t *p; uint64_t cap; } shelf[DBUF_SHELF_SLOTS];
     uint32_t          shelf_n;
     uint64_t          shelf_hits;    /* shelf_alloc served from the shelf */
@@ -161,14 +164,21 @@ struct stm_dirty_buffer {
 
 /* ───────────────────────────── helpers ────────────────────────────── */
 
-/* A drain holds mu while the device writes, and may take it again at once for
- * the next inode. A mutex promises its waiters nothing then; behind `turn`
- * one of them gets it in between. */
-static void buf_lock(stm_dirty_buffer *buf)
+/* mu for a drain. It holds mu while the device writes, and may take it again
+ * at once for the next inode. A mutex promises its waiters nothing then; a
+ * drain waits behind the one that holds `turn`, who gets mu in between. */
+static void buf_lock_to_drain(stm_dirty_buffer *buf)
 {
     pthread_mutex_lock(&buf->turn);
     pthread_mutex_lock(&buf->mu);
     pthread_mutex_unlock(&buf->turn);
+}
+
+/* mu for everybody else: a free one is taken past whoever waits, for handing
+ * it over costs two threads a switch at every call. */
+static void buf_lock(stm_dirty_buffer *buf)
+{
+    if (pthread_mutex_trylock(&buf->mu) != 0) buf_lock_to_drain(buf);
 }
 
 static uint32_t bucket_hash(uint64_t ds, uint64_t ino)
@@ -205,6 +215,7 @@ static stm_dbuf_inode *get_or_create_inode_locked(stm_dirty_buffer *buf,
     e->ino = ino;
     uint32_t b = bucket_hash(ds, ino);
     pthread_mutex_lock(&buf->chains);
+    e->born = buf->born++;
     e->bucket_next = buf->buckets[b];
     buf->buckets[b] = e;
     pthread_mutex_unlock(&buf->chains);
@@ -1147,7 +1158,7 @@ stm_status stm_dirty_buffer_drain_ino(stm_dirty_buffer *buf,
                                           void *user)
 {
     if (!buf || !cb) return STM_EINVAL;
-    buf_lock(buf);
+    buf_lock_to_drain(buf);
     stm_dbuf_inode *e = find_inode_locked(buf, dataset_id, ino);
     if (!e || e->ranges.n == 0u) {
         pthread_mutex_unlock(&buf->mu);
@@ -1169,7 +1180,7 @@ static stm_status drain_inodes(stm_dirty_buffer *buf, bool one,
                                stm_dirty_buffer_drain_cb cb, void *user)
 {
     if (!buf || !cb) return STM_EINVAL;
-    buf_lock(buf);
+    buf_lock_to_drain(buf);
     stm_status first_err = STM_OK;
     bool over = false;
     /* Per-inode iteration uses the same pop-on-success semantics as
@@ -1236,17 +1247,37 @@ stm_dirty_buffer_mark stm_dirty_buffer_inode_mark(stm_dirty_buffer *buf,
 }
 
 size_t stm_dirty_buffer_inos(stm_dirty_buffer *buf, uint32_t part,
-                             stm_dirty_buffer_ino *out, size_t cap)
+                             uint64_t *before, stm_dirty_buffer_ino *out,
+                             size_t cap)
 {
-    if (!buf || !out || part >= STM_DBUF_BUCKETS) return 0;
+    if (!buf || !before || !out || part >= STM_DBUF_BUCKETS) return 0;
     size_t n = 0;
+    uint64_t last = *before;
     pthread_mutex_lock(&buf->chains);
     for (const stm_dbuf_inode *e = buf->buckets[part]; e && n < cap;
-         e = e->bucket_next)
+         e = e->bucket_next) {
+        if (e->born >= *before) continue;
         out[n++] = (stm_dirty_buffer_ino){ .ds = e->dataset_id, .ino = e->ino };
+        last = e->born;
+    }
     pthread_mutex_unlock(&buf->chains);
+    *before = last;
     return n;
 }
+
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+bool stm_dirty_buffer_is_waited_for_for_test(stm_dirty_buffer *buf)
+{
+    if (pthread_mutex_trylock(&buf->turn) != 0) return true;
+    pthread_mutex_unlock(&buf->turn);
+    return false;
+}
+
+uint32_t stm_dirty_buffer_part_for_test(uint64_t dataset_id, uint64_t ino)
+{
+    return bucket_hash(dataset_id, ino);
+}
+#endif
 
 uint64_t stm_dirty_buffer_total_footprint_blocks(stm_dirty_buffer *buf)
 {

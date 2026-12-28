@@ -291,18 +291,22 @@ refuses the option.
   room does: `fs->global` shared and `fs->txn` exclusive, so between the spans of
   all others, with a drain of what has come since. Beside the first part the
   others go on; what needs the buffer (a buffered write, a read of a file with
-  buffered bytes) waits for the drain of one file, 8 MiB at the most. Behind the
-  second waits what changes the pool. A read of a file without buffered bytes
-  waits for neither.
-- Where there is no room for the buffered bytes, it goes on as `stm_fs_commit`,
+  buffered bytes) waits for the drain of one file, of which 8 MiB at the most are
+  buffered (small pieces inside large records have each record written anew).
+  Behind the second waits what changes the pool, and such a read for as long as
+  its drain takes. A read of a file without buffered bytes waits for neither.
+- A file that finds no room for its bytes keeps no other from being drained. For
+  those that are left it goes on as `stm_fs_commit`,
   which gives back what was freed and shuts everybody out meanwhile. A drain that
   fails for another reason, a device that refuses writes, does not: room is no
   help there.
 - A create that waits outside its span with an inode allocated and not named yet
-  (reference/29) has the thread look again 10 ms later, for one interval at the
-  most: a commit there and a cut of the power would leave that inode for ever.
+  (reference/29) has the thread look again 10 ms later, for one interval and for
+  one second at the most: a commit there and a cut of the power would leave that
+  inode for ever.
 - A scrub's state goes into the next uberblock and is no operation's; `/ctl`'s
-  verbs mark it themselves (`stm_fs_note_change`).
+  verbs mark it themselves (`stm_fs_note_change`), which waits for a commit that
+  runs: the end of one that has not taken the state must not end its mark.
 - A sync that comes first takes the change with it, and the thread finds
   nothing to do.
 - A failed drain is tried again after 1, 2, 4, 8 and 16 intervals, and every 16

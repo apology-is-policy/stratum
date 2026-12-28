@@ -322,7 +322,9 @@ unmount. The per-login install-dek that follows finds the lease (owner==cn) ->
 idempotent OK. The dataset, its root inode and its key are made under one
 hold of `fs->global`, and taken back if one of them fails, so no commit, the
 periodic one included, finds a home without its root: that home's name would
-answer every later login with EEXIST, and its attach would fail for good.
+answer every later login with EEXIST, and its attach would fail for good. Nor
+does the commit that the call itself runs where it finds no room: the home is
+taken back first and made anew behind it (`fs_make_dataset`).
 
 ### Writable kinds discipline
 

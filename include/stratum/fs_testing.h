@@ -461,15 +461,23 @@ stm_status stm_fs_drain_for_test(stm_fs *fs);
  * commit (stm_fs_set_commit_interval) counts its time from. */
 bool stm_fs_is_dirty_for_test(stm_fs *fs);
 
+/* And that time (stm_mono_ns), 0 for none. */
+uint64_t stm_fs_dirty_since_for_test(stm_fs *fs);
+
 /* Whether the mount has that thread. */
 bool stm_fs_has_commit_timer_for_test(stm_fs *fs);
 
-/* What it did since the mount: tries, those that went on as stm_fs_commit, with every
- * op shut out, and those put off for a create between its spans. */
-typedef struct { unsigned tries, shut_out, put_off; } stm_fs_timer_counts;
+/* What it did since the mount: tries, those that committed beside others, those that went
+ * on as stm_fs_commit, with every op shut out, and those put off for a create between its
+ * spans. `left`: the files that the last drain which shut others out had to take.
+ * `nameless`: such creates now. */
+typedef struct {
+    unsigned tries, commits, shut_out, put_off, left, nameless;
+} stm_fs_timer_counts;
 stm_fs_timer_counts stm_fs_timer_counts_for_test(stm_fs *fs);
 
-/* The next making of a dataset's root inode answers `fail`. One-shot. */
+/* The next making of a dataset's root inode answers `fail`; STM_ENOSPC: its claim is
+ * refused, once, and it goes on as it does then. One-shot. */
 void stm_fs_fail_next_new_root_for_test(stm_fs *fs, stm_status fail);
 
 /* Admit, in the current epoch, what a test then writes behind the fs:
@@ -550,6 +558,9 @@ void stm_fs_set_buffer_insert_hook_for_test(stm_fs *fs,
  * device or the room would (the run stays).
  */
 void stm_fs_fail_drains_for_test(stm_fs *fs, stm_status fail);
+
+/* The same for the writes of one inode's drain. */
+void stm_fs_fail_drains_of_for_test(stm_fs *fs, uint64_t ino, stm_status fail);
 
 /* As stm_fs_fail_drains_for_test, after the next `skip` drain writes run. */
 void stm_fs_fail_drains_after_for_test(stm_fs *fs, stm_status fail,

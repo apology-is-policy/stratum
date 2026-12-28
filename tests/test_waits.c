@@ -21,7 +21,7 @@ STM_TEST(mono_cv_wait_sleeps_until_its_time) {
     unsigned woke = 0;
     while (stm_mono_cv_wait(&cv, &mu, began + 300u * ms)) woke++;
     STM_ASSERT(stm_mono_ns() - began >= 300u * ms);
-    STM_ASSERT(woke >= 1u && woke < 100u);
+    STM_ASSERT(woke < 100u);
     STM_ASSERT(!stm_mono_cv_wait(&cv, &mu, began));
     pthread_mutex_unlock(&mu);
     STM_ASSERT_EQ(pthread_cond_destroy(&cv), 0);

@@ -349,7 +349,8 @@ STM_MUST_USE
 stm_status stm_fs_commit_all(stm_fs *fs);
 
 /* Commit also where nobody asks: `ms` after the oldest change that no
- * commit holds, in a thread of the mount's own that the unmount ends. 0
+ * commit holds, or up to as much again and 1 s at the most behind that where
+ * a create is at work, in a thread of the mount's own that the unmount ends. 0
  * ends it now, and is how a mount begins. A pool without a change is not
  * written to. A commit whose drain fails (no room, or a device that takes
  * no write) is tried again after 1, 2, 4 and up to 16 intervals; one that
@@ -362,7 +363,8 @@ stm_status stm_fs_set_commit_interval(stm_fs *fs, uint32_t ms);
 
 /* For a change that the next commit writes and that no op of this interface
  * made (a scrub's state): the periodic commit counts its time from the first of
- * them too. Call it after the change. */
+ * them too. Call it after the change, with no lock of the fs's held: it waits
+ * for a commit that runs. */
 void stm_fs_note_change(stm_fs *fs);
 
 /* fsync(2) for one file: stm_fs_commit, then STM_EIO if a flush dropped a
