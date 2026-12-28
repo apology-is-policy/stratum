@@ -657,8 +657,9 @@ STM_TEST(commit_timer_leaves_its_losses_to_be_reported) {
         stm_fs_set_reclaim_hook_for_test(fs, NULL, NULL);
         STM_ASSERT_EQ(stm_fs_commit_all(fs), STM_EIO);
         STM_ASSERT_OK(stm_fs_commit_all(fs));
-        STM_ASSERT_EQ(stm_fs_fsync(fs, 1, ino, stm_load_le64(iv.si_gen)), STM_EIO);
-        STM_ASSERT_OK(stm_fs_fsync(fs, 1, ino, stm_load_le64(iv.si_gen)));
+        const uint64_t gen = stm_load_le64(iv.si_gen);
+        STM_ASSERT_EQ(stm_fs_fsync(fs, 1, ino, &gen), STM_EIO);
+        STM_ASSERT_OK(stm_fs_fsync(fs, 1, ino, &gen));
         reuse_fs_done(fs);
     }
 }
