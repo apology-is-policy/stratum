@@ -113,6 +113,8 @@ static void usage(const char *argv0)
             "(default: 128 KiB)\n"
         "  --fs-workers <n>         Per-connection FS worker-pool size "
             "(default 1 = serial; >= 2 enables the pool; max 16) [CF-2]\n"
+        "  --commit-interval <s>    Seconds until what was written is on the device "
+            "though nobody syncs it (default: %u; 0 = never)\n"
         "  --root-dataset <id>      Dataset ID for new attachers "
             "(default: 1)\n"
         "  --backlog <n>            listen() backlog "
@@ -120,7 +122,7 @@ static void usage(const char *argv0)
         "  --bind-pool-serial <hex> 32-hex-char (16-byte) pool_serial "
             "that the on-disk superblock must match. Refuses to mount on "
             "mismatch (STRATUM-API-V1.md §3.3 — TLY-A1).\n",
-        argv0, STM_STRATUMD_DEFAULT_BACKLOG);
+        argv0, STM_STRATUMD_DEFAULT_COMMIT_S, STM_STRATUMD_DEFAULT_BACKLOG);
     /* Split into a second fprintf: the concatenated literal exceeds
      * the C99 4095-byte minimum for a single string literal
      * (-Woverlength-strings). No format args in this half. */
@@ -264,6 +266,7 @@ int stm_cmd_stratumd_main(int argc, char **argv)
     opts.backlog      = STM_STRATUMD_DEFAULT_BACKLOG;
     opts.root_dataset = 1u;
     opts.stop_flag    = &g_stop_flag;
+    opts.commit_interval_ms = STM_STRATUMD_DEFAULT_COMMIT_S * 1000u;
     /* SWISS-4r-11: default msize_max to MAX (1 MiB) so clients that
      * dial without explicit --msize get the bigger negotiation. The
      * prior default-zero clamp to MIN (4 KiB) was the source of the
@@ -285,6 +288,7 @@ int stm_cmd_stratumd_main(int argc, char **argv)
     opts.admin_uid = (uid_t)-1;
 
     bool want_passphrase_stdin = false;
+    bool commit_interval_set = false;
 
     /* TLY-A2-impl-1: per-uid policy table, populated by repeated
      * --user-policy flags. Owned by this function; freed before
@@ -728,6 +732,21 @@ int stm_cmd_stratumd_main(int argc, char **argv)
             opts.fs_workers = (uint32_t)v;
             continue;
         }
+        if (!strcmp(a, "--commit-interval") && i + 1 < argc) {
+            const char *arg = argv[++i];
+            char *end = NULL;
+            unsigned long v = strtoul(arg, &end, 10);
+            if (*arg < '0' || *arg > '9' || *end != '\0' || v > 86400ul) {
+                fprintf(stderr,
+                    "stratumd: invalid --commit-interval: %s "
+                    "(expected seconds, at most 86400; 0 = never)\n", arg);
+                stm_ds_policy_table_close(&user_policy_table);
+                return 1;
+            }
+            opts.commit_interval_ms = (uint32_t)v * 1000u;
+            commit_interval_set = true;
+            continue;
+        }
         if (!strcmp(a, "--idle-timeout") && i + 1 < argc) {
             /* SWISS-4q P1: per-connection idle timeout in milliseconds.
              * 0 disables (mapped to UINT32_MAX so accept_loop's
@@ -779,6 +798,13 @@ int stm_cmd_stratumd_main(int argc, char **argv)
         fprintf(stderr,
             "stratumd: --role client does not take a positional "
             "fs-path argument (got: %s)\n", opts.fs_path);
+        stm_ds_policy_table_close(&user_policy_table);
+        return 1;
+    }
+    if (opts.client_mode && commit_interval_set) {
+        fprintf(stderr,
+            "stratumd: --commit-interval is the coordinator's "
+            "(--role client mounts no filesystem; the flag has no effect)\n");
         stm_ds_policy_table_close(&user_policy_table);
         return 1;
     }

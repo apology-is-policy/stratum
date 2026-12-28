@@ -1,6 +1,7 @@
 add_library(stm_util STATIC
     status.c
     listen.c
+    monoclock.c
     rwlock.c
     takename.c)
 

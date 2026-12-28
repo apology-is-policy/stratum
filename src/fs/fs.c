@@ -120,6 +120,7 @@
 #include <stratum/extent.h>
 #include <stratum/inode.h>
 #include <stratum/locks.h>
+#include <stratum/monoclock.h>
 #include <stratum/xattr.h>
 #include <stratum/corvus_client.h>
 #include <stratum/janus.h>
@@ -137,6 +138,7 @@
 #include <unistd.h>              /* geteuid (TLY-A3-keyslot token-mode gate) */
 
 #include <pthread.h>
+#include <signal.h>
 #include <stdatomic.h>           /* 9.8-LF-3: atomic wedged + read_only */
 #include <stdio.h>
 #include <stdlib.h>
@@ -454,6 +456,15 @@ struct stm_fs {
     uint64_t               admit_epoch;
     bool                   admit_any;     /* a claim was admitted in it, or
                                            * nodes freed: a commit makes room */
+    /* The periodic commit (stm_fs_set_commit_interval), under admit_mu.
+     * dirty_since: when the oldest change no commit holds was admitted
+     * (stm_mono_ns), 0 with none; dirty_cv: it has just come, or the timer
+     * is to stop. */
+    uint64_t               dirty_since;
+    pthread_cond_t         dirty_cv;
+    uint64_t               timer_ns;
+    pthread_t              timer_tid;
+    bool                   timer_on, timer_stop;
     stm_status             admit_err;     /* the last epoch's failed read */
     uint64_t               admit_avail;   /* nodes, as the epoch began */
     /* What a rollback's commit frees, which the commit after it finds
@@ -1158,6 +1169,16 @@ static size_t fs_admit_ino_slot(uint64_t ds, uint64_t ino, uint32_t cap)
     return (size_t)(h & (uint64_t)(cap - 1u));
 }
 
+/* The epoch holds a change that the next commit writes, and that the timer
+ * commits where nobody asks for one. Caller holds admit_mu. */
+static void fs_admit_mark_locked(stm_fs *fs)
+{
+    fs->admit_any = true;
+    if (fs->dirty_since != 0u) return;
+    fs->dirty_since = stm_mono_ns() | 1u;       /* 0 says none */
+    pthread_cond_signal(&fs->dirty_cv);
+}
+
 /* Caller holds admit_mu. */
 static fs_admit_ino *fs_admit_ino_find(stm_fs *fs, uint64_t ds, uint64_t ino)
 {
@@ -1364,7 +1385,7 @@ static stm_status fs_admit_claims_locked(stm_fs *fs, const fs_claim_ent *src,
     }
     fs->admit_engines = t;
     fs->admit_growth  = g;
-    fs->admit_any     = true;
+    fs_admit_mark_locked(fs);
     if (growing)
         atomic_store_explicit(&fs->meta_growing, true, memory_order_release);
     return STM_OK;
@@ -1383,7 +1404,7 @@ static stm_status fs_admit_split_locked(stm_fs *fs)
         fs_admit_recap_locked(fs);
         return STM_ENOSPC;
     }
-    fs->admit_any = true;
+    fs_admit_mark_locked(fs);
     atomic_store_explicit(&fs->meta_growing, true, memory_order_release);
     return STM_OK;
 }
@@ -2636,9 +2657,10 @@ static void fs_sync_wedged(void *user)
                           memory_order_release);
 }
 
-/* fs_new's unwind of the three mutexes it initialises first. */
+/* fs_new's unwind of the locks it initialises first. */
 static void fs_new_mutexes_destroy(stm_fs *fs)
 {
+    pthread_cond_destroy(&fs->dirty_cv);
     pthread_mutex_destroy(&fs->admit_mu);
     pthread_mutex_destroy(&fs->promote_cur_mu);
     pthread_mutex_destroy(&fs->werr_mu);
@@ -2668,6 +2690,14 @@ static stm_fs *fs_new(stm_bdev *d, stm_pool *pool,
         return NULL;
     }
     if (pthread_mutex_init(&fs->admit_mu, NULL) != 0) {
+        pthread_mutex_destroy(&fs->promote_cur_mu);
+        pthread_mutex_destroy(&fs->werr_mu);
+        pthread_mutex_destroy(&fs->dir_move_mu);
+        free(fs);
+        return NULL;
+    }
+    if (stm_mono_cv_init(&fs->dirty_cv) != 0) {
+        pthread_mutex_destroy(&fs->admit_mu);
         pthread_mutex_destroy(&fs->promote_cur_mu);
         pthread_mutex_destroy(&fs->werr_mu);
         pthread_mutex_destroy(&fs->dir_move_mu);
@@ -3287,6 +3317,7 @@ static void fs_admit_reset(stm_fs *fs)
     fs->admit_iou_n = 0;
     fs->admit_err = s;
     fs->admit_any = false;
+    fs->dirty_since = 0;        /* no commit leaves bytes buffered */
     fs->admit_epoch++;
     atomic_store_explicit(&fs->meta_growing, false, memory_order_release);
 #ifdef STRATUM_BUILD_TESTING_HOOKS
@@ -3583,6 +3614,10 @@ static stm_status fs_sync_commit_only(stm_fs *fs)
         atomic_fetch_add_explicit(&fs->floored_commits, 1u,
                                   memory_order_relaxed);
     fs_admit_check(fs, false);
+    if (stm_dirty_buffer_total_bytes(fs->dirty_buffer) != 0u) {
+        fprintf(stderr, "STRATUM-FS TESTING: a commit with bytes still buffered\n");
+        abort();
+    }
 #endif
     stm_status s = stm_sync_commit_floored(fs->sync, floor);
     if (s == STM_OK) {
@@ -3985,7 +4020,7 @@ static stm_status fs_admit_enter_new(stm_fs *fs, uint64_t ds)
                 fs->admit_engines = keep;
                 s = STM_ENOSPC;
             } else {
-                fs->admit_any = true;
+                fs_admit_mark_locked(fs);
                 atomic_store_explicit(&fs->meta_growing, true,
                                       memory_order_release);
             }
@@ -4489,7 +4524,7 @@ static bool fs_read_hit_gate(void *arg, uint64_t ds, bool enter)
         fs_admit_trees_move(&t, &keep, e);
         if (fs_admit_fits(fs, &fs->admit_growth, &t, true)) {
             fs->admit_engines = t;
-            fs->admit_any     = true;
+            fs->admit_any     = true;   /* and no mark: a read starts no commit */
             atomic_store_explicit(&fs->meta_growing, true,
                                   memory_order_release);
             ok = true;
@@ -4524,10 +4559,14 @@ static void fs_mark_if_shared(stm_fs *fs, uint64_t dataset_id)
     fs_mark_growing(fs);
 }
 
+static void fs_commit_timer_stop(stm_fs *fs);
+
 stm_status stm_fs_unmount(stm_fs *fs)
 {
     if (!fs) return STM_EINVAL;
 
+    /* First: it takes fs->global itself. */
+    fs_commit_timer_stop(fs);
     stm_rwlock_wrlock(&fs->global);
 
     stm_status commit_status = STM_OK;
@@ -4601,6 +4640,7 @@ stm_status stm_fs_unmount(stm_fs *fs)
     pthread_mutex_destroy(&fs->dir_move_mu);
     pthread_mutex_destroy(&fs->werr_mu);
     pthread_mutex_destroy(&fs->promote_cur_mu);
+    pthread_cond_destroy(&fs->dirty_cv);
     pthread_mutex_destroy(&fs->admit_mu);
     free(fs->admit_eng);
     free(fs->admit_iou);
@@ -4870,6 +4910,114 @@ static stm_status stm_fs_commit_inner(stm_fs *fs,
     else if (all && fs_take_save_errors(fs)) s = STM_EIO;
     stm_rwlock_unlock(&fs->global);
     return s;
+}
+
+/* The periodic commit (docs/ARCHITECTURE.md 3.7.1). A change is on the
+ * device one interval after it was admitted, and what that commit takes,
+ * whether or not somebody asks for one. The interval counts from the
+ * oldest change no commit holds, so a pool that nobody writes to is not
+ * written to, and one that somebody writes to all the time is not put off.
+ *
+ * To the ops beside it, it is the commit a refused op runs for room: under
+ * fs->global SH and fs->txn exclusive, between their spans. Reads go on. */
+
+/* How long the timer waits after a commit that failed, in intervals: twice
+ * as long each time, up to this. Each try drains, and may commit, again. */
+#define FS_TIMER_WAITS_MAX 16u
+
+static uint64_t fs_dirty_since(stm_fs *fs)
+{
+    pthread_mutex_lock(&fs->admit_mu);
+    const uint64_t since = fs->dirty_since;
+    pthread_mutex_unlock(&fs->admit_mu);
+    return since;
+}
+
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+bool stm_fs_is_dirty_for_test(stm_fs *fs)
+{
+    return fs_dirty_since(fs) != 0u;
+}
+#endif
+
+/* Commit the change of `since`, unless a commit has come since it was seen. */
+static stm_status fs_commit_dirty(stm_fs *fs, uint64_t since)
+{
+    stm_status s = STM_OK;
+    stm_rwlock_rdlock(&fs->global);
+    FS_GUARD_WRITE_NOGROW(fs);
+    fs_press_lock(fs);
+    if (fs_dirty_since(fs) == since) s = fs_press_commit(fs);
+    stm_rwlock_unlock(&fs->txn);
+    stm_rwlock_unlock(&fs->global);
+    /* The drain fell short: the ordinary commit makes room and tries again. */
+    return s == STM_ENOSPC ? stm_fs_commit_inner(fs, NULL, false) : s;
+}
+
+static void *fs_commit_timer_main(void *arg)
+{
+    stm_fs *fs = arg;
+    uint64_t not_before = 0, waits = 1u;
+    pthread_mutex_lock(&fs->admit_mu);
+    while (!fs->timer_stop) {
+        const uint64_t since = fs->dirty_since;
+        if (since == 0u) {
+            pthread_cond_wait(&fs->dirty_cv, &fs->admit_mu);
+            continue;
+        }
+        uint64_t due = since + fs->timer_ns;
+        if (due < not_before) due = not_before;
+        if (stm_mono_cv_wait(&fs->dirty_cv, &fs->admit_mu, due)) continue;
+        pthread_mutex_unlock(&fs->admit_mu);
+        const stm_status s = fs_commit_dirty(fs, since);
+        if (s == STM_EWEDGED ||
+            atomic_load_explicit(&fs->wedged, memory_order_acquire)) {
+            pthread_mutex_lock(&fs->werr_mu);
+            fs_werr_event_locked(fs, "periodic-commit: ends, the pool is wedged: "
+                                 "what was written since the last commit is not "
+                                 "on the device", true);
+            pthread_mutex_unlock(&fs->werr_mu);
+            return NULL;
+        }
+        pthread_mutex_lock(&fs->admit_mu);
+        if (s == STM_OK) {
+            not_before = 0;
+            waits = 1u;
+        } else {
+            not_before = stm_mono_ns() + waits * fs->timer_ns;
+            if (waits < FS_TIMER_WAITS_MAX) waits *= 2u;
+        }
+    }
+    pthread_mutex_unlock(&fs->admit_mu);
+    return NULL;
+}
+
+static void fs_commit_timer_stop(stm_fs *fs)
+{
+    if (!fs->timer_on) return;
+    pthread_mutex_lock(&fs->admit_mu);
+    fs->timer_stop = true;
+    pthread_cond_signal(&fs->dirty_cv);
+    pthread_mutex_unlock(&fs->admit_mu);
+    (void)pthread_join(fs->timer_tid, NULL);
+    fs->timer_on = fs->timer_stop = false;
+}
+
+stm_status stm_fs_set_commit_interval(stm_fs *fs, uint32_t ms)
+{
+    if (!fs) return STM_EINVAL;
+    fs_commit_timer_stop(fs);
+    if (ms == 0u || atomic_load_explicit(&fs->read_only, memory_order_acquire))
+        return STM_OK;
+    fs->timer_ns = (uint64_t)ms * 1000000ull;
+    /* The process's signals are for the thread that waits for them. */
+    sigset_t all, was;
+    sigfillset(&all);
+    (void)pthread_sigmask(SIG_SETMASK, &all, &was);
+    const int rc = pthread_create(&fs->timer_tid, NULL, fs_commit_timer_main, fs);
+    (void)pthread_sigmask(SIG_SETMASK, &was, NULL);
+    fs->timer_on = rc == 0;
+    return rc == 0 ? STM_OK : STM_ENOMEM;
 }
 
 /* P7-4: POSIX-shape extent write/read. Thin wrappers over the sync

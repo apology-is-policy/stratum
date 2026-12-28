@@ -21,6 +21,10 @@
  *      fid table is freed (verified indirectly by a fresh dial
  *      succeeding without hitting fid-exhaustion).
  *
+ * And what a kill leaves on the device: what nobody synced is there once
+ * the daemon's periodic commit (--commit-interval) has come, and not
+ * without it.
+ *
  * Fixture: real subprocess fork+exec because kill -9 semantics
  * require independent processes, not pthreads. Uses the `stratumd`
  * binary path passed via `STM_STRATUMD_BIN` env from CMake.
@@ -31,6 +35,7 @@
 #include "test_fs_common.h"
 
 #include <stratum/9p.h>
+#include <stratum/9p_client.h>
 #include <stratum/fs.h>
 #include <stratum/types.h>
 
@@ -296,6 +301,7 @@ typedef struct {
     pid_t   client_pid[MAX_CLIENTS];
     size_t  n_clients;
     char    policy_arg[64];
+    const char *commit_s;     /* --commit-interval, NULL for the default */
 } crash_fixture;
 
 static void crash_fixture_paths(crash_fixture *f, const char *tag)
@@ -329,6 +335,8 @@ static bool spawn_coord(crash_fixture *f)
         "--keyfile", f->key_path,
         "--user-policy", f->policy_arg,
         f->fs_path,
+        (char *)(uintptr_t)(f->commit_s ? "--commit-interval" : NULL),
+        (char *)(uintptr_t)f->commit_s,
         NULL
     };
     f->coord_pid = spawn_stratumd(argv);
@@ -358,10 +366,11 @@ static bool spawn_clients(crash_fixture *f, size_t n)
     return true;
 }
 
-static void crash_fixture_init(crash_fixture *f, const char *tag,
-                                  size_t n_clients)
+static void crash_fixture_init_every(crash_fixture *f, const char *tag,
+                                     size_t n_clients, const char *commit_s)
 {
     memset(f, 0, sizeof *f);
+    f->commit_s = commit_s;
     f->coord_pid = -1;
     for (size_t i = 0; i < MAX_CLIENTS; i++) f->client_pid[i] = -1;
 
@@ -373,6 +382,12 @@ static void crash_fixture_init(crash_fixture *f, const char *tag,
 
     STM_ASSERT(spawn_coord(f));
     STM_ASSERT(spawn_clients(f, n_clients));
+}
+
+static void crash_fixture_init(crash_fixture *f, const char *tag,
+                                  size_t n_clients)
+{
+    crash_fixture_init_every(f, tag, n_clients, NULL);
 }
 
 static void crash_fixture_teardown(crash_fixture *f)
@@ -514,6 +529,132 @@ STM_TEST(multi_stratumd_crash_repeated_abrupt_disconnect_survives)
     close(fd);
 
     crash_fixture_teardown(&f);
+}
+
+/* ────────────────────────────────────────────────────────────────────── */
+/* What a kill leaves of a write that nobody synced.                       */
+/* ────────────────────────────────────────────────────────────────────── */
+
+static uint8_t g_said[20 * 1024];
+
+/* Writes the file "kept" through the daemon and syncs nothing. */
+static void write_unsynced(const crash_fixture *f)
+{
+    stm_9p_client *c = NULL;
+    const stm_9p_dial_opts o = { .uname = "probe", .aname = "/",
+                                 .msize = 65536u, .n_uname = (uint32_t)-1, .root_fid = 1u };
+    uint32_t done = 0;
+    for (size_t i = 0; i < sizeof g_said; i++) g_said[i] = (uint8_t)(i * 13u + i / 255u);
+    STM_ASSERT_OK(stm_9p_dial_unix(f->coord_sock, &o, &c));
+    STM_ASSERT_OK(stm_9p_walk(c, 1u, 2u, 0, NULL, NULL, NULL));
+    STM_ASSERT_OK(stm_9p_lcreate(c, 2u, "kept", O_WRONLY, 0644u, 0, NULL, NULL));
+    STM_ASSERT_OK(stm_9p_write(c, 2u, 0, g_said, (uint32_t)sizeof g_said, &done));
+    STM_ASSERT_EQ(done, (uint32_t)sizeof g_said);
+    stm_9p_close(c);
+}
+
+/* Whether the pool in `path` mounts and holds that file whole. */
+static bool holds_it(const char *path)
+{
+    static uint8_t back[sizeof g_said + 1u];
+    stm_fs_mount_opts mopts = rw_mount_opts();
+    stm_fs *fs = NULL;
+    uint64_t ino = 0;
+    size_t got = 0;
+    if (stm_fs_mount(path, &mopts, &fs) != STM_OK) return false;
+    bool ok = stm_fs_lookup(fs, 1, 1, (const uint8_t *)"kept", 4, &ino) == STM_OK &&
+              stm_fs_read(fs, 1, ino, 0, back, sizeof back, &got) == STM_OK &&
+              got == sizeof g_said && memcmp(back, g_said, sizeof g_said) == 0;
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    return ok;
+}
+
+/* The same of a copy of the pool a daemon serves. One taken while a commit writes may not
+ * mount, and says no. */
+static bool a_copy_holds_it(const char *path)
+{
+    static uint8_t block[1u << 20];
+    char copy[300];
+    snprintf(copy, sizeof copy, "%s.copy", path);
+    int in = open(path, O_RDONLY), out = open(copy, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    STM_ASSERT(in >= 0 && out >= 0);
+    ssize_t n;
+    while ((n = read(in, block, sizeof block)) > 0) STM_ASSERT_EQ(write(out, block, (size_t)n), n);
+    STM_ASSERT_EQ(n, (ssize_t)0);
+    close(in);
+    close(out);
+    const bool ok = holds_it(copy);
+    unlink(copy);
+    return ok;
+}
+
+static void kept_after_a_kill(const char *tag, const char *commit_s)
+{
+    resolve_stratumd_bin();
+    STM_ASSERT(g_stratumd_bin != NULL);
+    crash_fixture f;
+    crash_fixture_init_every(&f, tag, 0, commit_s);
+    write_unsynced(&f);
+    const double end = monotonic_seconds() + 30.0;
+    while (!a_copy_holds_it(f.fs_path) && monotonic_seconds() < end) usleep(100 * 1000);
+    STM_ASSERT(sigkill_and_reap(f.coord_pid));
+    f.coord_pid = -1;
+    STM_ASSERT(holds_it(f.fs_path));
+    crash_fixture_teardown(&f);
+}
+
+STM_TEST(stratumd_killed_keeps_what_its_periodic_commit_took)
+{
+    kept_after_a_kill("kept", "1");
+}
+
+STM_TEST(stratumd_commits_by_the_clock_unless_told_otherwise)
+{
+    kept_after_a_kill("kept5", NULL);
+}
+
+STM_TEST(stratumd_killed_without_it_loses_what_nobody_synced)
+{
+    resolve_stratumd_bin();
+    STM_ASSERT(g_stratumd_bin != NULL);
+    crash_fixture f;
+    crash_fixture_init_every(&f, "lost", 0, "0");
+    write_unsynced(&f);
+    usleep(3000 * 1000);
+    STM_ASSERT(sigkill_and_reap(f.coord_pid));
+    f.coord_pid = -1;
+    STM_ASSERT(!holds_it(f.fs_path));
+    crash_fixture_teardown(&f);
+}
+
+/* Refused before anything is opened: the pool it names is not there, which is another
+ * answer than the option's (2 against 1). */
+STM_TEST(stratumd_refuses_a_commit_interval_that_is_none)
+{
+    resolve_stratumd_bin();
+    STM_ASSERT(g_stratumd_bin != NULL);
+    static const struct { const char *s; bool client; int code; } T[] = {
+        { "x", false, 1 }, { "", false, 1 }, { "-1", false, 1 }, { "5s", false, 1 },
+        { "86401", false, 1 }, { "99999999999999999999", false, 1 }, { "5", true, 1 },
+        { "5", false, 2 }, { "86400", false, 2 }, { "0", false, 2 },
+    };
+    make_tmp("interval");
+    for (size_t i = 0; i < sizeof T / sizeof T[0]; i++) {
+        char *const plain[] = { (char *)(uintptr_t)g_stratumd_bin, "--keyfile", g_key_path,
+                                "--commit-interval", (char *)(uintptr_t)T[i].s, "/nowhere/pool", NULL };
+        char *const client[] = { (char *)(uintptr_t)g_stratumd_bin, "--role", "client",
+                                 "--allow-empty-datasets-allowed", "--coordinator-socket", "/nowhere/s",
+                                 "--commit-interval", (char *)(uintptr_t)T[i].s, NULL };
+        const pid_t pid = spawn_stratumd(T[i].client ? client : plain);
+        int status = 0;
+        STM_ASSERT(pid > 0);
+        STM_ASSERT_EQ(waitpid(pid, &status, 0), pid);
+        STM_ASSERT(WIFEXITED(status));
+        if (WEXITSTATUS(status) != T[i].code)
+            fprintf(stderr, "  \"%s\" ended with %d\n", T[i].s, WEXITSTATUS(status));
+        STM_ASSERT_EQ(WEXITSTATUS(status), T[i].code);
+    }
+    unlink(g_key_path);
 }
 
 STM_TEST_MAIN("multi_stratumd_crash")

@@ -120,6 +120,7 @@ extern "C" {
 
 #define STM_STRATUMD_DEFAULT_SOCKET   "/var/run/stratum.sock"
 #define STM_STRATUMD_DEFAULT_BACKLOG  16
+#define STM_STRATUMD_DEFAULT_COMMIT_S 5u       /* docs/ARCHITECTURE.md 3.7.1 */
 
 /* Default mode for the listen socket file. 0600 mirrors janus's
  * R11 P1-1 fix — root + the operator who started the daemon are
@@ -206,6 +207,11 @@ typedef struct stm_stratumd_opts {
                                    * behavior -- the bisect lever);
                                    * 2..16 = pool with that many workers.
                                    * CLI: --fs-workers N. */
+    uint32_t    commit_interval_ms; /* commit what nobody asks to commit
+                                   * this long after it was written
+                                   * (stm_fs_set_commit_interval);
+                                   * 0 = never. CLI: --commit-interval S,
+                                   * STM_STRATUMD_DEFAULT_COMMIT_S. */
 
     /* TLY-A2 (impl-1): coordinator mode — per-uid Tattach pattern
      * enforcement. `user_policy` is a borrowed pointer; caller owns

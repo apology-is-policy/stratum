@@ -27,6 +27,7 @@
 #include <stratum/fs.h>
 #include <stratum/keyfile.h>
 #include <stratum/listen.h>
+#include <stratum/monoclock.h>
 #include <stratum/lp9.h>
 #include <stratum/scrub.h>
 #include <stratum/super.h>
@@ -598,19 +599,9 @@ static stratumd_inflight g_fs_inflight  = { .mu = PTHREAD_MUTEX_INITIALIZER };
 static stratumd_inflight g_ctl_inflight = { .mu = PTHREAD_MUTEX_INITIALIZER };
 static pthread_cond_t    g_conns_cv;    /* a count fell during a stop; g_conns_mu */
 
-/* A stop's waits run on CLOCK_MONOTONIC, so that a step of the wall clock neither cuts
- * the grace nor stretches it. macOS has no condattr clock and takes a relative time
- * instead (stop_wait). */
 static void stop_cv_init(pthread_cond_t *cv)
 {
-#if defined(__APPLE__)
-    int rc = pthread_cond_init(cv, NULL);
-#else
-    pthread_condattr_t a;
-    int rc = pthread_condattr_init(&a);
-    if (rc == 0) rc = pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
-    if (rc == 0) rc = pthread_cond_init(cv, &a);
-#endif
+    const int rc = stm_mono_cv_init(cv);
     if (rc == 0) return;
     fprintf(stderr, "stratumd: no condition variable for a stop: %s\n", strerror(rc));
     abort();
@@ -662,43 +653,16 @@ static void pause_for_descriptors(void)
     (void)nanosleep(&ts, NULL);
 }
 
-static uint64_t monotonic_ns(void)
-{
-    struct timespec ts = { 0 };
-    (void)clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
-}
-
 static uint64_t deadline_in(unsigned ms)
 {
-    return monotonic_ns() + (uint64_t)ms * 1000000ull;
-}
-
-/* Waits for a wake of `cv`, until `until` at the longest. False once that is past. */
-static bool stop_wait(pthread_cond_t *cv, pthread_mutex_t *mu, uint64_t until)
-{
-    const uint64_t now = monotonic_ns();
-    if (now >= until) return false;
-#if defined(__APPLE__)
-    const uint64_t t = until - now;
-#else
-    const uint64_t t = until;
-#endif
-    const struct timespec ts = { .tv_sec  = (time_t)(t / 1000000000ull),
-                                 .tv_nsec = (long)(t % 1000000000ull) };
-#if defined(__APPLE__)
-    (void)pthread_cond_timedwait_relative_np(cv, mu, &ts);
-#else
-    (void)pthread_cond_timedwait(cv, mu, &ts);
-#endif
-    return true;
+    return stm_mono_ns() + (uint64_t)ms * 1000000ull;
 }
 
 static bool inflight_drain_within(stratumd_inflight *f, unsigned ms)
 {
     const uint64_t until = deadline_in(ms);
     pthread_mutex_lock(&f->mu);
-    while (f->n > 0u && stop_wait(&f->cv, &f->mu, until)) { }
+    while (f->n > 0u && stm_mono_cv_wait(&f->cv, &f->mu, until)) { }
     bool drained = f->n == 0u;
     pthread_mutex_unlock(&f->mu);
     return drained;
@@ -907,7 +871,7 @@ static void stratumd_conns_take(stratumd_inflight *group)
     pthread_mutex_lock(&g_conns_mu);
     conns_mark_locked(group, CONN_STOPPING);
     while (conns_find_locked(group, CONN_REQ_MASK) &&
-           stop_wait(&g_conns_cv, &g_conns_mu, until)) { }
+           stm_mono_cv_wait(&g_conns_cv, &g_conns_mu, until)) { }
     conns_mark_locked(group, CONN_CUT);
     while (conns_find_locked(group, CONN_WORK_MASK))
         pthread_cond_wait(&g_conns_cv, &g_conns_mu);
@@ -2631,6 +2595,21 @@ static stm_status stratumd_run_locked(const stm_stratumd_opts *opts, const int *
             (void)stm_fs_unmount(fs);
             return crc;
         }
+    }
+
+    if (stm_fs_set_commit_interval(fs, opts->commit_interval_ms) != STM_OK) {
+        /* Served without it, what is written and not synced would wait for the stop. */
+        fprintf(stderr, "stratumd: no thread for the periodic commit\n");
+        if (cnc) (void)stm_corvus_notify_stop(cnc);
+        if (ctl_fd >= 0) stm_unix_listen_retire(ctl_fd, opts->ctl_socket_path);
+        if (ctl_started) stratumd_stop_ctl(ctl_fd, ctl_tid, &wctx.own_stop);
+        close(listen_fd);
+        (void)unlink(fs_staged);
+        if (ctl_fd >= 0) close(ctl_fd);
+        if (ctl) stm_ctl_destroy(ctl);
+        if (scrub) stm_scrub_close(scrub);
+        (void)stm_fs_unmount(fs);
+        return STM_ENOMEM;
     }
 
     /* Every other step that can fail is behind: the FS socket takes its path,

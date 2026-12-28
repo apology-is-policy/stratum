@@ -457,6 +457,10 @@ void stm_fs_set_filled_hook_for_test(stm_fs *fs, stm_fs_pressed_hook fn,
 STM_MUST_USE
 stm_status stm_fs_drain_for_test(stm_fs *fs);
 
+/* Whether a change was admitted that no commit holds yet: what the periodic
+ * commit (stm_fs_set_commit_interval) counts its time from. */
+bool stm_fs_is_dirty_for_test(stm_fs *fs);
+
 /* Admit, in the current epoch, what a test then writes behind the fs:
  * `puts` small records and `dels` deletes on dataset `ds`'s engine (ds 0:
  * none), and `stores` (NULL: none) in the stores. */

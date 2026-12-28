@@ -104,6 +104,7 @@ stm_add_test(test_fs_damage test_fs_damage.c test_fs_common.c)
 stm_add_test(test_fs_destroy test_fs_destroy.c test_fs_common.c)
 stm_add_test(test_fs_bw test_fs_bw.c test_fs_common.c)
 stm_add_test(test_fs_open test_fs_open.c test_fs_common.c)
+stm_add_test(test_fs_commit_timer test_fs_commit_timer.c test_fs_common.c)
 stm_add_test(test_fs_snapshot_capacity test_fs_snapshot_capacity.c test_fs_common.c)
 stm_add_test(test_fs_snapshot_lists test_fs_snapshot_lists.c test_fs_common.c)
 stm_add_test(test_fs_snapshot_steps test_fs_snapshot_steps.c test_fs_common.c)
@@ -265,9 +266,10 @@ target_link_libraries(test_ctl_halt PRIVATE stm_stratumd)
 stm_add_test(test_corvus_provision test_corvus_provision.c test_fs_common.c)
 target_link_libraries(test_corvus_provision PRIVATE stm_stratumd)
 stm_add_test(test_multi_stratumd_crash test_multi_stratumd_crash.c test_fs_common.c)
+target_link_libraries(test_multi_stratumd_crash PRIVATE stm_9p_client)
 set_tests_properties(test_multi_stratumd_crash PROPERTIES
     ENVIRONMENT "STM_STRATUMD_BIN=$<TARGET_FILE:stratumd>"
-    TIMEOUT 60)
+    TIMEOUT 120)
 stm_add_test(test_device_fd test_device_fd.c test_fs_common.c)
 set_tests_properties(test_device_fd PROPERTIES
     ENVIRONMENT "STM_STRATUMD_BIN=$<TARGET_FILE:stratumd>"
