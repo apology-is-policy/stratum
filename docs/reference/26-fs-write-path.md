@@ -169,6 +169,14 @@ in `tests/test_dirty_buffer_nomem.c` looks at every allocation that the buffer
 frees, whole, with drains and allocations that fail in between
 (`dbuf_nothing_it_frees_has_a_files_bytes_in_it`).
 
+**The rest of the way is held to the same** by `tests/test_freed.c`: `fs.c`, `sync.c`
+and `dirty_buffer.c` are compiled into it with a `free` that looks through the
+whole allocation for a run of the one byte that all its files hold
+(`tests/freed.h`, `stm_watch_frees` in `tests/CMakeLists.txt`), and names the
+line that frees one. A random walk writes, reads, cuts, clones and moves files
+between the tiers, with reads of the device that fail. A new buffer for a file's
+bytes in one of these sources is freed with `stm_ct_free`, or this test is red.
+
 Insert **split-salvages** a partial overlap (the **Thylacine #342 fix**): the new
 write supersedes exactly
 the bytes it covers; an overlapped range's sticking-out head/tail bytes are

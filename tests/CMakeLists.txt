@@ -165,11 +165,26 @@ stm_add_test(test_dirty_buffer test_dirty_buffer.c)
 target_link_libraries(test_dirty_buffer PRIVATE stm_dirty_buffer)
 # Includes dirty_buffer.c, with allocators that fail when told to.
 stm_add_test(test_dirty_buffer_nomem test_dirty_buffer_nomem.c)
+
+# Sources compiled into a test of their own, with a free that looks into what it
+# is given (freed.h). They stand before the libraries, whose copies of them then
+# stay out.
+function(stm_watch_frees name)
+    list(TRANSFORM ARGN PREPEND ${CMAKE_SOURCE_DIR}/src/ OUTPUT_VARIABLE watched)
+    target_sources(${name} PRIVATE freed.c ${watched})
+    set_source_files_properties(${watched} PROPERTIES
+        COMPILE_DEFINITIONS STM_WATCH_FREES
+        COMPILE_OPTIONS "-include;${CMAKE_CURRENT_LIST_DIR}/freed.h")
+endfunction()
+stm_add_test(test_freed      test_freed.c    test_fs_common.c)
+stm_watch_frees(test_freed fs/fs.c sync/sync.c dirty_buffer/dirty_buffer.c)
+set_tests_properties(test_freed PROPERTIES TIMEOUT 180)
 stm_add_test(test_9p         test_9p.c       test_fs_common.c)
 stm_add_test(test_9p_socket  test_9p_socket.c test_fs_common.c)
 target_link_libraries(test_9p_socket PRIVATE stm_stratumd)
 stm_add_test(test_9p_pool    test_9p_pool.c  test_fs_common.c)
 target_link_libraries(test_9p_pool PRIVATE stm_stratumd)
+stm_watch_frees(test_9p_pool 9p/server.c cmd/stratumd/fs_pool.c cmd/stratumd/serve.c)
 stm_add_test(test_9p_client  test_9p_client.c test_fs_common.c)
 target_link_libraries(test_9p_client PRIVATE stm_stratumd stm_9p_client)
 stm_add_test(test_ctl        test_ctl.c      test_fs_common.c)
@@ -249,6 +264,7 @@ target_link_libraries(test_proxy_9p PRIVATE stm_stratumd)
 stm_add_test(test_corvus_client test_corvus_client.c)
 target_link_libraries(test_corvus_client PRIVATE stm_corvus_client)
 stm_add_test(test_corvus_mount test_corvus_mount.c)
+stm_watch_frees(test_corvus_mount sync/sync.c corvus_client/corvus_client.c)
 # test_corvus_mount formats and mounts a pool per test, many of them moving
 # 24 MiB files to the cold tier and back: under the gate's ctest -j4
 # (RelWithDebInfo) its first 85 of 97 tests took 58.2 s (2026-11-20), so
@@ -330,7 +346,9 @@ set_tests_properties(test_fs_admission_wall test_fs_reserve PROPERTIES TIMEOUT 9
 # CPU on a Mac): 126-201 s under ctest -j4 on a Mac before the
 # emptied-datasets test, 510 s alone on a Pi's SD card with it.
 set_tests_properties(test_fs_bw PROPERTIES TIMEOUT 600)
-set_tests_properties(test_fs_open PROPERTIES TIMEOUT 180)
+# Two of its tests drain at a device that refuses, again and again: with clang's
+# address sanitizer and the software cipher the suite took 152 s and 181 s in CI.
+set_tests_properties(test_fs_open PROPERTIES TIMEOUT 600)
 set_tests_properties(test_fs_identity   PROPERTIES TIMEOUT 180)
 # One of its tests waits out real commit windows. Under a thread sanitizer in CI
 # the suite has taken 133 s to 172 s and been cut off at 180 s, and a test that is
