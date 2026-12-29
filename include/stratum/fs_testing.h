@@ -358,6 +358,9 @@ uint64_t stm_fs_rollback_credit_for_test(stm_fs *fs);
  */
 void stm_fs_fail_next_destroy_commit_for_test(stm_fs *fs, stm_status fail);
 
+/* The same of the drop of its records, just behind the purge of its keys. */
+void stm_fs_fail_next_destroy_drop_for_test(stm_fs *fs, stm_status fail);
+
 /* Called by stm_fs_destroy_dataset after its node walks and before its
  * record scan, holding fs->global EX. NULL clears it. */
 void stm_fs_set_destroy_between_walks_hook_for_test(stm_fs *fs,

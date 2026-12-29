@@ -561,7 +561,7 @@ struct stm_fs {
     uint64_t   rollback_gain, rollback_settled;
     bool       rollback_credit_off;
     bool       retire_off;
-    _Atomic(stm_status) destroy_commit_fail_next;
+    _Atomic(stm_status) destroy_commit_fail_next, destroy_drop_fail_next;
     void (*destroy_between_walks_hook)(void *arg);
     void *destroy_between_walks_hook_arg;
     void (*destroy_retire_hook)(void *arg);
@@ -8056,6 +8056,11 @@ uint64_t stm_fs_rollback_credit_for_test(stm_fs *fs)
 void stm_fs_fail_next_destroy_commit_for_test(stm_fs *fs, stm_status fail)
 {
     atomic_store_explicit(&fs->destroy_commit_fail_next, fail, memory_order_relaxed);
+}
+
+void stm_fs_fail_next_destroy_drop_for_test(stm_fs *fs, stm_status fail)
+{
+    atomic_store_explicit(&fs->destroy_drop_fail_next, fail, memory_order_relaxed);
 }
 
 void stm_fs_set_destroy_between_walks_hook_for_test(stm_fs *fs,
@@ -17803,6 +17808,9 @@ stm_status stm_fs_destroy_dataset(stm_fs *fs, uint64_t dataset_id,
     stm_sync_drop_report dr;
     s = stm_sync_drop_dataset_records(fs->sync, dataset_id, recs.hot, recs.n_hot,
                                       recs.cold, recs.n_cold, &dr);
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (s == STM_OK) s = fs_take_fail_next(&fs->destroy_drop_fail_next);
+#endif
     free(recs.hot);
     free(recs.cold);
     if (s != STM_OK) {

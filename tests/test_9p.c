@@ -19,14 +19,18 @@
 #include "../src/9p/server_internal.h"
 
 #include <stratum/9p.h>
+#include <stratum/block_inject.h>
 #include <stratum/fs.h>
 #include <stratum/fs_testing.h>
 #include <stratum/dataset.h>
 #include <stratum/dirent_testing.h>
+#include <stratum/extent.h>
 #include <stratum/inode.h>
 #include <stratum/inode_testing.h>
 #include <stratum/snapshot.h>
+#include <stratum/super.h>
 #include <stratum/sync.h>
+#include <stratum/sync_testing.h>
 #include <stratum/types.h>
 
 #include <errno.h>
@@ -1190,6 +1194,76 @@ STM_TEST(p9_write_then_read_back) {
     STM_ASSERT_MEM_EQ(resp + 11, msg, mlen);
 
     free(req); free(resp);
+    stm_9p_server_destroy(s);
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
+/* A read that fails part of the way: the error covers a few bytes of the frame,
+ * and nothing of what had been read before it stays behind them. One that meets
+ * bytes which are only in the buffer answers its whole span or fails, and it goes
+ * in pieces of a recordsize: the biggest there is, begun off a block, takes two,
+ * and the second one's extent cannot be read. */
+STM_TEST(p9_a_read_that_fails_leaves_nothing_in_the_frame) {
+    const uint32_t REC = 8u * 1024u * 1024u, FROM = 4095u;
+    make_tmp("9p_rfail");
+    stm_fs_format_opts fopts = default_format_opts();
+    fopts.device_size_bytes = 64u * 1024u * 1024u;
+    STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
+    stm_fs_mount_opts mopts = rw_mount_opts();
+    stm_fs *fs = NULL;
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+    if (!fs) return;
+    uint64_t root = 0;
+    p9_alloc_root_dir(fs, &root);
+    const uint64_t f = mk_file(fs, root, "f");
+    uint8_t *in = malloc(REC + 8192u), *resp = malloc(REC), req[512];
+    STM_ASSERT(in != NULL && resp != NULL);
+    if (!in || !resp) { free(in); free(resp); return; }
+    memset(in, 0xAB, REC + 8192u);
+    STM_ASSERT_OK(stm_fs_write(fs, 1, f, 0, in, REC));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_write(fs, 1, f, REC, in, 8192));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_write(fs, 1, f, 65536, in, 4096));
+
+    stm_9p_server *s = NULL;
+    STM_ASSERT_OK(stm_9p_server_create(fs, /*root_ds=*/1u, /*uid=*/0, /*gid=*/0, REC, &s));
+    uint32_t rlen = 0;
+    uint32_t sz = build_tversion(req, REC, "9P2000.L");
+    STM_ASSERT_OK(stm_9p_server_handle(s, req, sz, resp, REC, &rlen));
+    STM_ASSERT_EQ(resp[4], STM_9P_RVERSION);
+    sz = build_tattach(req, 1, 100);
+    STM_ASSERT_OK(stm_9p_server_handle(s, req, sz, resp, REC, &rlen));
+    STM_ASSERT_EQ(resp[4], STM_9P_RATTACH);
+    walk_to(s, 100, 101, "f");
+    sz = build_tlopen(req, 2, 101, STM_9P_O_RDONLY);
+    STM_ASSERT_OK(stm_9p_server_handle(s, req, sz, resp, REC, &rlen));
+    STM_ASSERT_EQ(resp[4], STM_9P_RLOPEN);
+
+    struct stm_bdev *d = stm_fs_bdev_for_test(fs);
+    stm_extent_record r;
+    STM_ASSERT_OK(stm_extent_lookup_at(stm_sync_extent_index(stm_fs_sync(fs)), 1, f, REC, &r));
+    STM_ASSERT_EQ(r.off, (uint64_t)REC);
+    const uint64_t at = stm_paddr_offset(r.paddrs[0]) * STM_UB_SIZE;
+    sz = build_tread(req, 3, 101, FROM, REC);          /* as much as goes into one frame */
+    for (unsigned bad = 2u; bad-- > 0u; ) {
+        stm_sync_dcache_drain_for_test(stm_fs_sync(fs));
+        if (bad) stm_bdev_inject_read_range(d, at, at + STM_UB_SIZE, -1, STM_EIO);
+        else     stm_bdev_inject_read_range_clear(d);
+        memset(resp, 0, REC);
+        STM_ASSERT_OK(stm_9p_server_handle(s, req, sz, resp, REC, &rlen));
+        size_t left = 0;
+        for (size_t b = rlen; b < REC; b++) left += resp[b] != 0u;
+        STM_ASSERT_EQ(left, (size_t)0);
+        STM_ASSERT_EQ(resp[4], bad ? STM_9P_RLERROR : STM_9P_RREAD);
+    }
+    const uint32_t got = load_u32(resp + 7);
+    STM_ASSERT(FROM + got > REC);                      /* it did reach the second */
+    STM_ASSERT_MEM_EQ(resp + 11, in, got);
+
+    free(in); free(resp);
     stm_9p_server_destroy(s);
     STM_ASSERT_OK(stm_fs_unmount(fs));
     unlink(g_tmp_path);
