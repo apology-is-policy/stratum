@@ -32,6 +32,7 @@
 #include <stratum/btree_engine.h>
 #include <stratum/btree_store.h>
 #include <stratum/cas.h>
+#include <stratum/cas_testing.h>
 #include <stratum/crypto.h>
 #include <stratum/extent.h>
 #include <stratum/extent_testing.h>
@@ -14400,6 +14401,66 @@ STM_TEST(sync_multi_the_same_blocks_on_a_degraded_device_refuse_the_pool) {
     evacuated_blocks_leg("evac_deg", false, false, STM_DEV_STATE_DEGRADED);
     evacuated_blocks_leg("evac_off", true, false, STM_DEV_STATE_OFFLINE);
     evacuated_blocks_leg("evac_unset", false, false, STM_DEV_STATE_UNSET);
+}
+
+/* No write makes two chunks with one first block, on a device that is being emptied neither,
+ * where the check of all records asks for nothing else: a pool that takes writes is refused for
+ * them there too, one that is only read names their files, and each reads by its other
+ * replica. */
+STM_TEST(sync_multi_two_chunks_on_one_first_block_refuse_a_pool_that_is_written) {
+    enum { K = 4096 };
+    static uint8_t was[2][K], back[K];
+    stm_bdev *bds[NDEV] = {0};
+    stm_alloc *as[NDEV] = {0};
+    stm_pool *pool = NULL; stm_sync *s = NULL;
+    setup_mirror_pool(2, "two_chunks", bds, as, &pool, &s);
+    stm_cas_record chunk[2];
+    for (uint64_t i = 0; i < 2; i++) {
+        stm_extent_record r;
+        memset(was[i], 'A' + (int)i, K);
+        STM_ASSERT_OK(stm_sync_write_extent(s, 1, i + 1u, 0, was[i], K));
+        STM_ASSERT_OK(stm_sync_commit(s));
+        STM_ASSERT_OK(stm_sync_migrate_to_cold(s, 1, i + 1u));
+        STM_ASSERT_OK(stm_extent_lookup_at(stm_sync_extent_index(s), 1, i + 1u, 0, &r));
+        STM_ASSERT_EQ(r.kind, STM_EXTENT_KIND_COLD);
+        STM_ASSERT_OK(stm_cas_lookup(stm_sync_cas_index(s), r.content_hash, &chunk[i]));
+        STM_ASSERT_EQ(stm_paddr_device(chunk[i].paddrs[1]), 1u);
+    }
+    STM_ASSERT_OK(stm_pool_begin_evacuation(pool, 1, 2));
+    STM_ASSERT_OK(stm_cas_move_for_test(stm_sync_cas_index(s), chunk[1].content_hash, 1u,
+                                        chunk[0].paddrs[1]));
+    STM_ASSERT_OK(stm_sync_commit(s));
+    for (int read_only = 0; read_only < 2; read_only++) {
+        stm_pool_open_opts po;
+        uint64_t auth = 0;
+        teardown_mirror_pool_keep(bds, as, pool, s);
+        s = NULL;
+        for (size_t i = 0; i < NDEV; i++) {
+            stm_bdev_open_opts bo = stm_bdev_open_opts_default();
+            bo.read_only = read_only;
+            STM_ASSERT_OK(stm_bdev_open(g_paths[i], &bo, &bds[i]));
+        }
+        STM_ASSERT_OK(stm_sync_scan_roster(bds, NDEV, NULL, &po, &auth));
+        STM_ASSERT_OK(stm_pool_open(&po, &pool));
+        STM_ASSERT_EQ(stm_pool_device_info(pool, 1)->state, STM_DEV_STATE_EVACUATING);
+        for (size_t i = 0; i < NDEV; i++) {
+            STM_ASSERT_OK(stm_alloc_open_blank(bds[i], &as[i]));
+            STM_ASSERT_OK(stm_alloc_set_device_id(as[i], (uint16_t)i));
+        }
+        STM_ASSERT_EQ(stm_sync_open(pool, as[0], make_wk(), NULL, NULL, &s),
+                      read_only ? STM_OK : STM_ECORRUPT);
+    }
+    if (s) {
+        const stm_extent_conflicts *c = stm_sync_conflicts(s);
+        STM_ASSERT_TRUE(c->places == 1u && c->files == 2u && c->n == 2u);
+        for (uint64_t i = 0; i < 2; i++) {
+            size_t got = 0;
+            STM_ASSERT_TRUE(c->named[i].dataset_id == 1u && c->named[i].ino == i + 1u);
+            STM_ASSERT_OK(stm_sync_read_extent(s, 1, i + 1u, 0, back, sizeof back, &got));
+            STM_ASSERT(got == K && memcmp(back, was[i], K) == 0);
+        }
+    }
+    teardown_mirror_pool(bds, as, pool, s);
 }
 
 /* A pool's roots name the one copy of a device's allocator tree. A commit that

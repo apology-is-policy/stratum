@@ -354,8 +354,10 @@ stm_status stm_cas_index_set_crypt_ctx(stm_cas_index *idx,
  * Fill the index from the tree at `root`, in place of everything it held. Where
  * it fails the index keeps what it held, and nothing of it counts as written.
  *
- * STM_ECORRUPT for a node with another checksum, an entry that is malformed
- * (zero hash, zero length, zero refcount) or a block in two replica sets;
+ * STM_ECORRUPT for a node with another checksum or an entry that is malformed
+ * (zero hash, zero length, zero refcount, a block twice in its replica set). A
+ * block in the sets of two entries is for the mount's check of all records
+ * (stm_extent_index_mount_validate);
  * STM_EBADTAG for a node that does not decrypt; STM_EINVAL without storage or
  * crypt context, or with no root.
  */

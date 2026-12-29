@@ -378,7 +378,8 @@ does not read, authenticate or check: `STM_ECORRUPT`, `STM_EBADTAG`,
 `stm_dataset_index_mark_damaged`, drops what it had collected from that
 dataset out of the cross-record checks, and goes on. Any other failure,
 and a cross-record contradiction between trees that walked whole,
-still refuses the pool.
+still refuses the pool; a read-only open goes on over the contradiction
+and names the files that it concerns (14-extent).
 
 The index keeps the damaged ids, each with the status its walk met, in
 a set written only while sync open owns the index; sync open seals it

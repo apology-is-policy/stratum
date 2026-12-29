@@ -3017,6 +3017,7 @@ stm_status stm_fs_mount(const char *path,
     memset(&popts, 0, sizeof popts);
     popts.pool_uuid[0] = stm_load_le64(peek_ub.ub_pool_uuid[0]);
     popts.pool_uuid[1] = stm_load_le64(peek_ub.ub_pool_uuid[1]);
+    popts.read_only    = opts->read_only;
     popts.device_count = peek_device_count;
     for (size_t i = 0; i < peek_device_count; i++) {
         popts.devices[i] = peek_devs[i];
@@ -16443,6 +16444,11 @@ stm_status stm_fs_dataset_damaged_why(stm_fs *fs, uint64_t dataset_id)
 size_t stm_fs_damaged_count(stm_fs *fs)
 {
     return fs ? stm_sync_damaged_count(fs->sync) : 0u;
+}
+
+const stm_extent_conflicts *stm_fs_conflicts(const stm_fs *fs)
+{
+    return fs ? stm_sync_conflicts(fs->sync) : NULL;
 }
 
 stm_status stm_fs_reconcile_status(stm_fs *fs)

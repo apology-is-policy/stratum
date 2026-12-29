@@ -35,6 +35,7 @@
  *                                   for _gc.
  */
 #include <stratum/cas.h>
+#include <stratum/cas_testing.h>
 
 #include <stratum/block.h>
 #include <stratum/bootstrap.h>
@@ -316,6 +317,22 @@ stm_status stm_cas_insert(stm_cas_index *idx,
     must_unlock(&idx->lock);
     return STM_OK;
 }
+
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+stm_status stm_cas_move_for_test(stm_cas_index *idx, const uint8_t content_hash[STM_CAS_HASH_LEN],
+                                 uint8_t replica, uint64_t paddr) {
+    if (!idx || !content_hash) return STM_EINVAL;
+    must_lock(&idx->lock);
+    const ptrdiff_t i = find_by_hash_locked(idx, content_hash);
+    const bool has = i >= 0 && replica < idx->records[i].n_replicas;
+    if (has) {
+        idx->records[i].paddrs[replica] = paddr;
+        stm_tree_image_touch(&idx->image, content_hash);
+    }
+    must_unlock(&idx->lock);
+    return has ? STM_OK : STM_ENOENT;
+}
+#endif
 
 stm_status stm_cas_ref(stm_cas_index *idx,
                         const uint8_t content_hash[STM_CAS_HASH_LEN]) {
@@ -696,29 +713,9 @@ static int cas_load_iter(const void *k, size_t klen,
     return 0;
 }
 
-static int cas_paddr_cmp(const void *a, const void *b) {
-    const uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
-    return (x > y) - (x < y);
-}
-
-/* No block is the first of two replicas (CASReplicasDisjoint). Whole runs of blocks, hot
- * ones among them, the mount compares after this (stm_extent_index_mount_validate). */
-static stm_status cas_validate_shadow(const cas_load_ctx *lc) {
-    if (lc->shadow_len == 0) return STM_OK;
-    uint64_t *v = malloc(lc->shadow_len * STM_CAS_MAX_REPLICAS * sizeof *v);
-    if (!v) return STM_ENOMEM;
-    size_t n = 0;
-    for (size_t i = 0; i < lc->shadow_len; i++)
-        for (uint8_t k = 0; k < lc->shadow[i].n_replicas; k++)
-            v[n++] = lc->shadow[i].paddrs[k];
-    qsort(v, n, sizeof *v, cas_paddr_cmp);
-    stm_status s = STM_OK;
-    for (size_t i = 1; s == STM_OK && i < n; i++)
-        if (v[i - 1u] == v[i]) s = STM_ECORRUPT;
-    free(v);
-    return s;
-}
-
+/* That no two chunks have a block in common (CASReplicasDisjoint) is asked behind this, by the
+ * mount's one check of all runs of blocks (stm_extent_index_mount_validate), and of their first
+ * blocks on every device. */
 stm_status stm_cas_index_load(stm_cas_index *idx,
                                  const stm_tree_image_root *root) {
     if (!idx || !root || root->paddr == 0) return STM_EINVAL;
@@ -731,7 +728,6 @@ stm_status stm_cas_index_load(stm_cas_index *idx,
     cas_load_ctx lc = {0};
     stm_status s = stm_tree_image_load(&idx->image, root, cas_load_iter, &lc);
     if (lc.err != STM_OK) s = lc.err;
-    if (s == STM_OK) s = cas_validate_shadow(&lc);
     if (s != STM_OK) {
         /* A tree refused is not the image of these records. */
         stm_tree_image_close(&idx->image);

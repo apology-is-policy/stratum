@@ -17,6 +17,8 @@
  *   - dcache_slot_lru_evict: filling past the entry cap evicts strictly
  *     least-recently-used (the oldest keys miss, one that was read since
  *     and the newest hit). LRU_CAP is STM_DCACHE_ENTRIES (sync.c).
+ *   - dcache_a_write_is_read_from_it: a read behind a write is a hit, under
+ *     every record that names the write.
  *   - dcache_small_ones_leave_a_long_one: some thousand small entries do
  *     not push a long one out while there is room for its bytes.
  *   - dcache_what_goes_is_freed: what an insert or a drain unlinks is wiped
@@ -38,6 +40,8 @@
 
 #include "tharness.h"
 
+#include <stratum/extent.h>
+#include <stratum/extent_testing.h>
 #include <stratum/alloc.h>
 #include <stratum/block.h>
 #include <stratum/crypto.h>
@@ -258,6 +262,39 @@ STM_TEST(dcache_semantics) {
 /* ========================================================================= */
 /* Slot-bound LRU eviction.                                                   */
 /* ========================================================================= */
+
+/* What a write put there a read finds, under the file's own record and under another file's
+ * that names the same write. */
+STM_TEST(dcache_a_write_is_read_from_it) {
+    struct dc_fixture f;
+    dc_fixture_open(&f, "wrote");
+    enum { LEN = 8192 };
+    static uint8_t src[LEN], got[LEN];
+    dc_fill(src, 3, LEN);
+    STM_ASSERT_OK(stm_sync_write_extent(f.sync, 1, 7u, 4096u, src, LEN));
+    stm_extent_index *idx = stm_sync_extent_index(f.sync);
+    stm_extent_record r;
+    STM_ASSERT_OK(stm_extent_lookup_at(idx, 1, 7u, 4096u, &r));
+    r.ino = 8u;
+    r.off = 65536u;
+    STM_ASSERT_OK(stm_extent_put_for_test(idx, &r));
+    uint64_t hits = 0, misses = 0;
+    size_t bytes = 0;
+    stm_sync_dcache_stats(f.sync, &hits, &misses, &bytes);
+    STM_ASSERT_EQ(bytes, (size_t)LEN);
+    for (uint64_t k = 0; k < 2u; k++) {
+        uint64_t h = 0, m = 0;
+        size_t n = 0;
+        memset(got, 0, LEN);
+        STM_ASSERT_OK(stm_sync_read_extent(f.sync, 1, 7u + k, k ? 65536u : 4096u, got, LEN, &n));
+        STM_ASSERT_EQ(n, (size_t)LEN);
+        STM_ASSERT_EQ(dc_verify(got, 3, 0, LEN), (size_t)0);
+        stm_sync_dcache_stats(f.sync, &h, &m, &bytes);
+        STM_ASSERT_EQ(h, hits + k + 1u);
+        STM_ASSERT_EQ(m, misses);
+    }
+    dc_fixture_close(&f);
+}
 
 STM_TEST(dcache_slot_lru_evict) {
     struct dc_fixture f;

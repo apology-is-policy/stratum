@@ -345,10 +345,10 @@ each replica of each chunk, `length` bytes and their tag from its first
 block on, to `stm_extent_index_mount_validate`, and a block that a chunk
 has in common with a hot extent or with another chunk refuses the pool
 with STM_ECORRUPT, unless its device is being emptied, has left or is
-FAULTED (14-extent.md). The
-load's own check asks for equal first blocks among the chunks only, and
-on every device: `stm_cas_insert` refuses a chunk with the first block of
-another there too.
+FAULTED (14-extent.md). On such a device it asks only that no two chunks
+have one first block: `stm_cas_insert` refuses that on every device. A
+read-only open is not refused: it names the files, those of a chunk by
+the chunk's hash. The load itself compares no blocks of two entries.
 
 ## Auto-rehydrate on write
 

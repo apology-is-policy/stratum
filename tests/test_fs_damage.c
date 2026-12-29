@@ -13,6 +13,7 @@
 #include <stratum/bootstrap.h>
 #include <stratum/btree_engine.h>
 #include <stratum/cas.h>
+#include <stratum/cas_testing.h>
 #include <stratum/dataset.h>
 #include <stratum/extent.h>
 #include <stratum/extent_testing.h>
@@ -905,8 +906,47 @@ STM_TEST(fs_damage_after_the_mount_spares_the_other_datasets_writes)
 
 /* The record of a file of two blocks is moved on to a block of another file's two: to the
  * first, or to the second, where the two runs begin apart. Which of the two files is right
- * nobody can say, so no mount takes the volume, a read-only one neither. */
-enum { DMG_NOT_MOVED, DMG_ON_THE_FIRST, DMG_ON_THE_SECOND };
+ * nobody can say, so no mount that writes takes the volume; a read-only one names the two. */
+enum { DMG_NOT_MOVED, DMG_ON_THE_FIRST, DMG_ON_THE_SECOND, DMG_WITH_ITS_NONCE };
+
+/* The mounts of a volume whose records contradict each other, or do not: to write, to read,
+ * and to write again. Of the files, `whole` reads and `lost` does not, where the volume is
+ * not sound; `n` of the two are named, `lost` the first of them where it is one. */
+static void dmg_mounts_of(bool sound, uint64_t ds, uint64_t whole, const uint8_t *whole_has,
+                          uint64_t lost, const uint8_t *lost_had, uint64_t other,
+                          const uint64_t *named, uint32_t n)
+{
+    for (int leg = 0; leg < 3; leg++) {
+        const bool read_only = leg == 1;
+        stm_status ms = STM_OK;
+        stm_fs *fs = dmg_mount(read_only, &ms);
+        STM_ASSERT_EQ(ms, sound || read_only ? STM_OK : STM_ECORRUPT);
+        STM_ASSERT((fs != NULL) == (sound || read_only));
+        if (!fs) continue;
+        /* The pool of a read-only mount takes no change of its devices either. */
+        if (read_only)
+            STM_ASSERT_ERR(stm_pool_begin_evacuation(stm_fs_pool(fs), 0, 0), STM_EROFS);
+        STM_ASSERT_EQ(stm_fs_damaged_count(fs), 0u);
+        const stm_extent_conflicts *c = stm_fs_conflicts(fs);
+        STM_ASSERT_EQ(c->places, sound ? 0u : 1u);
+        STM_ASSERT_EQ(c->files, sound ? 0u : (uint64_t)n);
+        STM_ASSERT_EQ(c->n, sound ? 0u : n);
+        for (uint32_t i = 0; !sound && i < n; i++) {
+            STM_ASSERT_EQ(c->named[i].dataset_id, ds);
+            STM_ASSERT_EQ(c->named[i].ino, named[i]);
+        }
+        STM_ASSERT(dmg_reads(fs, ds, whole, whole_has, 64));
+        STM_ASSERT(dmg_reads(fs, ds, other, k_bytes_b, sizeof k_bytes_b));
+        if (lost != 0) {
+            uint8_t buf[64];
+            size_t got = 0;
+            const stm_status rs = stm_fs_read(fs, ds, lost, 0, buf, sizeof buf, &got);
+            STM_ASSERT_EQ(rs, sound ? STM_OK : STM_EBADTAG);
+            if (sound) STM_ASSERT_MEM_EQ(buf, lost_had, sizeof buf);
+        }
+        STM_ASSERT_OK(stm_fs_unmount(fs));
+    }
+}
 
 static void dmg_one_block_in_two_files(int moved)
 {
@@ -929,20 +969,22 @@ static void dmg_one_block_in_two_files(int moved)
     STM_ASSERT_OK(stm_extent_lookup_at(idx, id.b, id.fd, 0, &d));
     STM_ASSERT_EQ(c.len, (uint64_t)sizeof data);
     if (moved != DMG_NOT_MOVED) d.paddrs[0] = c.paddrs[0] + (moved == DMG_ON_THE_SECOND);
+    if (moved == DMG_WITH_ITS_NONCE) {          /* only whose it was tells them apart */
+        d.gen = c.gen;
+        d.link_gen = c.link_gen;
+        d.serial = c.serial;
+        STM_ASSERT_EQ(d.len, c.len);
+        STM_ASSERT_TRUE(d.origin_ino != c.origin_ino);
+    }
     raw_claim(fs, id.b, 4u, 4u);
     STM_ASSERT_OK(stm_extent_put_for_test(idx, &d));
     STM_ASSERT_OK(stm_fs_commit(fs));
     STM_ASSERT_OK(stm_fs_unmount(fs));
 
-    for (int read_only = 0; read_only < 2; read_only++) {
-        fs = dmg_mount(read_only != 0, &ms);
-        STM_ASSERT_EQ(ms, moved == DMG_NOT_MOVED ? STM_OK : STM_ECORRUPT);
-        STM_ASSERT((fs != NULL) == (moved == DMG_NOT_MOVED));
-        if (!fs) continue;
-        STM_ASSERT_EQ(stm_fs_damaged_count(fs), 0u);
-        STM_ASSERT(dmg_reads(fs, id.b, id.fd, data, 64));
-        STM_ASSERT_OK(stm_fs_unmount(fs));
-    }
+    static uint8_t first[8192];
+    memset(first, 'C', sizeof first);
+    const uint64_t named[2] = { id.fc < id.fd ? id.fc : id.fd, id.fc < id.fd ? id.fd : id.fc };
+    dmg_mounts_of(moved == DMG_NOT_MOVED, id.b, id.fc, first, id.fd, data, id.fb, named, 2u);
     unlink(g_tmp_path);
     unlink(g_key_path);
 }
@@ -950,10 +992,69 @@ static void dmg_one_block_in_two_files(int moved)
 STM_TEST(fs_two_files_on_blocks_of_their_own_mount) { dmg_one_block_in_two_files(DMG_NOT_MOVED); }
 STM_TEST(fs_two_files_on_one_first_block_do_not_mount) { dmg_one_block_in_two_files(DMG_ON_THE_FIRST); }
 STM_TEST(fs_two_files_whose_runs_overlap_do_not_mount) { dmg_one_block_in_two_files(DMG_ON_THE_SECOND); }
+/* The first one's plaintext is in the cache when the second one is read. */
+STM_TEST(fs_two_files_with_one_nonce_do_not_read_each_other) { dmg_one_block_in_two_files(DMG_WITH_ITS_NONCE); }
+
+/* A file has an extent within another of its own, one long before it. A mount that is only read
+ * gives the long one's bytes, in reads of any size, and no zeros behind the short one. */
+STM_TEST(fs_a_file_whose_extents_overlap_reads_whole) {
+    enum { LONG = 1024 * 1024 };
+    static uint8_t data[LONG], back[LONG];
+    dmg_pool_ids id;
+    dmg_build("fs_overlap", 0, &id);
+    stm_status ms = STM_OK;
+    stm_fs *fs = dmg_mount(false, &ms);
+    STM_ASSERT_OK(ms);
+    if (!fs) return;
+    for (size_t i = 0; i < sizeof data; i++) data[i] = (uint8_t)(1u + (i / 4096u * 7u + i) % 255u);
+    STM_ASSERT_OK(stm_fs_write(fs, id.b, id.fc, 0, data, sizeof data));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_write(fs, id.b, id.fd, 0, data + 4096, 4096u));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    stm_extent_index *idx = stm_sync_extent_index(stm_fs_sync_for_test(fs));
+    stm_extent_record c, d;
+    STM_ASSERT_OK(stm_extent_lookup_at(idx, id.b, id.fc, 0, &c));
+    STM_ASSERT_OK(stm_extent_lookup_at(idx, id.b, id.fd, 0, &d));
+    STM_ASSERT_EQ(c.len, (uint64_t)LONG);
+    STM_ASSERT_EQ(d.len, 4096u);
+    d.ino = id.fc;                              /* the same write, as a reflink names it */
+    d.off = LONG / 2;
+    raw_claim(fs, id.b, 4u, 4u);
+    STM_ASSERT_OK(stm_extent_put_for_test(idx, &d));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+
+    STM_ASSERT(dmg_mount(false, &ms) == NULL);
+    STM_ASSERT_ERR(ms, STM_ECORRUPT);
+    fs = dmg_mount(true, &ms);
+    STM_ASSERT_OK(ms);
+    if (!fs) return;
+    const stm_extent_conflicts *f = stm_fs_conflicts(fs);
+    STM_ASSERT_TRUE(f->places == 0u && f->files == 1u && f->n == 1u);
+    STM_ASSERT_TRUE(f->named[0].dataset_id == id.b && f->named[0].ino == id.fc);
+    static const size_t STEP[] = { 4096u, 65536u, 100000u, LONG };
+    for (size_t k = 0; k < sizeof STEP / sizeof STEP[0]; k++) {
+        memset(back, 0, sizeof back);
+        for (size_t at = 0; at < sizeof back;) {
+            const size_t want = sizeof back - at < STEP[k] ? sizeof back - at : STEP[k];
+            size_t got = 0;
+            STM_ASSERT_OK(stm_fs_read(fs, id.b, id.fc, at, back + at, want, &got));
+            STM_ASSERT_TRUE(got != 0u && got <= want);
+            if (got == 0u) break;
+            at += got;
+        }
+        STM_ASSERT_MEM_EQ(back, data, sizeof back);
+    }
+    STM_ASSERT(dmg_reads(fs, id.b, id.fd, data + 4096, 64));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
 
 /* A chunk of cold data has blocks as a file has them. A file's record is moved on to one of
  * a chunk's, or a second chunk has one of them in its second replica. */
-enum { DMG_CHUNKS_APART, DMG_FILE_ON_ITS_FIRST, DMG_FILE_ON_ITS_SECOND, DMG_CHUNK_ON_ITS_SECOND };
+enum { DMG_CHUNKS_APART, DMG_FILE_ON_ITS_FIRST, DMG_FILE_ON_ITS_SECOND, DMG_CHUNK_ON_ITS_FIRST,
+       DMG_CHUNK_ON_ITS_SECOND };
 
 static void dmg_one_block_in_a_chunk_too(int how)
 {
@@ -999,20 +1100,16 @@ static void dmg_one_block_in_a_chunk_too(int how)
     memset(hash, 0x5A, sizeof hash);
     raw_claim_stores(fs, 4u, 0u, 0u);
     STM_ASSERT_OK(stm_cas_insert(cas, hash, second, 2u, 4096u, chunk.gen));
+    if (how == DMG_CHUNK_ON_ITS_FIRST)              /* which no insert takes */
+        STM_ASSERT_OK(stm_cas_move_for_test(cas, hash, 1u, chunk.paddrs[0]));
     STM_ASSERT_OK(stm_fs_commit(fs));
     STM_ASSERT_OK(stm_fs_unmount(fs));
 
-    for (int read_only = 0; read_only < 2; read_only++) {
-        fs = dmg_mount(read_only != 0, &ms);
-        STM_ASSERT_EQ(ms, how == DMG_CHUNKS_APART ? STM_OK : STM_ECORRUPT);
-        STM_ASSERT((fs != NULL) == (how == DMG_CHUNKS_APART));
-        if (!fs) continue;
-        STM_ASSERT_EQ(stm_fs_damaged_count(fs), 0u);
-        STM_ASSERT(dmg_reads(fs, id.b, id.fc, cold, 64));
-        STM_ASSERT(dmg_reads(fs, id.b, id.fd, hot, 64));
-        STM_ASSERT_OK(stm_cas_lookup(stm_sync_cas_index(stm_fs_sync_for_test(fs)), hash, &chunk));
-        STM_ASSERT_OK(stm_fs_unmount(fs));
-    }
+    /* The second chunk is of no file, so where the two chunks meet only the first's is named. */
+    const bool file = how == DMG_FILE_ON_ITS_FIRST || how == DMG_FILE_ON_ITS_SECOND;
+    const uint64_t both[2] = { id.fc < id.fd ? id.fc : id.fd, id.fc < id.fd ? id.fd : id.fc };
+    dmg_mounts_of(how == DMG_CHUNKS_APART, id.b, id.fc, cold, file || how == DMG_CHUNKS_APART ? id.fd : 0,
+                  hot, id.fb, file ? both : &id.fc, file ? 2u : 1u);
     unlink(g_tmp_path);
     unlink(g_key_path);
 }
@@ -1020,6 +1117,7 @@ static void dmg_one_block_in_a_chunk_too(int how)
 STM_TEST(fs_a_file_and_chunks_on_blocks_of_their_own_mount) { dmg_one_block_in_a_chunk_too(DMG_CHUNKS_APART); }
 STM_TEST(fs_a_file_on_a_chunks_first_block_does_not_mount) { dmg_one_block_in_a_chunk_too(DMG_FILE_ON_ITS_FIRST); }
 STM_TEST(fs_a_file_on_a_chunks_second_block_does_not_mount) { dmg_one_block_in_a_chunk_too(DMG_FILE_ON_ITS_SECOND); }
+STM_TEST(fs_two_chunks_on_one_first_block_do_not_mount) { dmg_one_block_in_a_chunk_too(DMG_CHUNK_ON_ITS_FIRST); }
 STM_TEST(fs_two_chunks_whose_runs_overlap_do_not_mount) { dmg_one_block_in_a_chunk_too(DMG_CHUNK_ON_ITS_SECOND); }
 
 STM_TEST_MAIN("fs_damage")

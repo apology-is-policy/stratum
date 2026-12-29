@@ -978,7 +978,8 @@ static stm_status cd_load_forged(cd_env *e, const cd_entry *v, size_t n)
     return cd_again(e);
 }
 
-/* A load takes sound entries with no block in two of them, and nothing else. */
+/* A load takes sound entries and nothing else. A block in two of them is for the check of
+ * all records to find (stm_extent_index_mount_validate). */
 STM_TEST(cas_disk_load_takes_sound_entries_and_nothing_else) {
     cd_env e;
     cd_open(&e, "forged");
@@ -996,7 +997,7 @@ STM_TEST(cas_disk_load_takes_sound_entries_and_nothing_else) {
         case 5:  cd_put64(&v[1], 16, 999); break;           /* past its replicas */
         case 6:  cd_put64(&v[2], 16, 0); break;
         case 7:  cd_put64(&v[3], 24, 400); break;           /* twice in one set */
-        case 8:  cd_put64(&v[3], 24, 102); break;           /* in the first's too */
+        case 8:  cd_put64(&v[3], 24, 102); want = STM_OK; break;    /* in the first's too */
         case 9:  cd_put64(&v[1], 40, 0); break;             /* no reference */
         case 10: cd_put64(&v[1], 40, UINT64_C(1) << 32); break;
         case 11: cd_put64(&v[1], 40, UINT32_MAX); want = STM_OK; break;

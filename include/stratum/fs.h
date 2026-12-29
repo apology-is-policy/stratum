@@ -2390,6 +2390,18 @@ size_t     stm_fs_damaged_count(stm_fs *fs);
 stm_status stm_fs_reconcile_status(stm_fs *fs);
 
 /*
+ * A pool in which two records claim one block, or two extents of a file one
+ * place, is not mounted read-write (STM_ECORRUPT): the next free of one would
+ * give away what the other names. Mounted read-only it is served, and this
+ * names the files that the contradictions concern; every other file is whole.
+ * In a named file a block that another write took does not read (STM_EBADTAG),
+ * and where two of its extents overlap the one that begins first is read, so what
+ * it gives may be old. Never the bytes of another file. Every count is 0 in a
+ * sound pool and in a mount that writes. NULL for a NULL `fs`.
+ */
+const stm_extent_conflicts *stm_fs_conflicts(const stm_fs *fs);
+
+/*
  * TLY-A5-impl-2 / 9.7-impl-4: roll the dataset back to a snapshot.
  *
  * Mechanism (9.7-impl-4, validate-then-swap): VALIDATE the snapshot's

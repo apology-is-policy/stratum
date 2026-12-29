@@ -44,7 +44,7 @@ never looked up again.
 #define STM_DCACHE_BYTES_MAX    (128u * 1024u * 1024u)  /* 128 MiB ceiling */
 
 struct sync_dcache_entry {
-    uint8_t  key[STM_CAS_HASH_LEN];   /* COLD: content_hash; HOT: paddr0||gen||serial||0 */
+    uint8_t  key[STM_CAS_HASH_LEN];   /* COLD: content_hash; HOT: dcache_key_hot */
     uint8_t  kind_tag;                /* STM_EXTENT_KIND_* — disambiguates key space */
     size_t   len;
     _Atomic uint64_t lru_tick;        /* advisory LRU; relaxed */
@@ -152,7 +152,7 @@ lookup + AEAD decrypt; on a miss, decrypt as before, then
 `dcache_insert(...content_hash, COLD, cpbuf, rec.len)` caches the whole
 plaintext before the scratch is zeroed + freed.
 
-**HOT branch:** identical shape with the `(paddrs[0], gen, serial)` key. The probe
+**HOT branch:** identical shape with the key of `dcache_key_hot`. The probe
 sits before the DEK resolution + AEAD decrypt; the insert sits after, before
 `pbuf` is zeroed + freed.
 
@@ -221,7 +221,11 @@ not the reinstalled one.
 - HOT: `(paddrs[0], gen, serial)` is the AEAD-nonce identity
   (`01-crypto.md`): the serial names the write, so an overwrite has a key of its
   own wherever its blocks lie. Two distinct plaintexts therefore never share a
-  key (a shared key would also be a reused AEAD nonce). A CoW leaves the old
+  key (a shared key would also be a reused AEAD nonce). A volume that
+  contradicts itself, mounted to be read only, may hold two records with one
+  nonce, and a hit checks no tag: so the key's last 8 bytes are a digest of what
+  else the tag answers for (origin, key id, length), and the second record goes
+  to the disk and fails there. A CoW leaves the old
   entry resident-but-**unreferenced** — its key is never looked up again, so it
   is never served; it ages out via LRU or is freed at drain.
 - COLD: the key is `content_hash`, content-addressed — identical content has
