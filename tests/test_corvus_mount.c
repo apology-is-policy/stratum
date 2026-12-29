@@ -42,6 +42,8 @@
 #include <stratum/inode.h>
 #include <stratum/inode_testing.h>
 #include <stratum/locks.h>
+#include "freed.h"
+
 #include <stratum/block.h>
 #include <stratum/block_inject.h>
 #include <stratum/corvus_client.h>
@@ -433,6 +435,45 @@ STM_TEST(corvus_mount_soft_skips_locked_user_dataset) {
     stm_sync_close(s2);
     stm_alloc_close(a2);
     stm_pool_close(pool2);
+    stm_bdev_close(d);
+    unlink(g_tmp_path);
+}
+
+/* A home's key leaves no copy in what is freed: not of the table that a login
+ * replaces, not of the one that a logout does, nor on its way from corvus. */
+STM_TEST(corvus_a_key_is_wiped_wherever_it_is_freed) {
+    make_tmp("keyfreed");
+    build_pool_with_corvus_slot();
+    uint8_t key[32], got[32];
+    memset(key, 0x5a, sizeof key);
+    fake_corvus fc;
+    fake_corvus_start(&fc, "keyfreed", STM_CORVUS_STATUS_OK, key);
+    stm_bdev *d = open_fresh_device();
+    stm_alloc *a = NULL;
+    STM_ASSERT_OK(stm_alloc_open_blank(d, &a));
+    stm_pool *pool = make_test_pool(d);
+    stm_sync *s = NULL;
+    STM_ASSERT_OK(stm_sync_open(pool, a, make_wk(), NULL, NULL, &s));
+    const stm_corvus_mount_cfg cc = {.socket_path = fc.sock_path,
+                                     .session_token = TEST_TOKEN};
+    stm_freed_look_for(0x5a);
+    for (unsigned n = 0; n < 2u; n++) {
+        STM_ASSERT_OK(stm_sync_install_dek(s, CORVUS_DATASET_ID, &cc));
+        STM_ASSERT_OK(stm_sync_get_dek(s, CORVUS_DATASET_ID, CORVUS_KEY_ID, got));
+        STM_ASSERT_MEM_EQ(got, key, sizeof key);
+        STM_ASSERT_OK(stm_sync_install_dek(s, CORVUS_DATASET_ID, &cc));
+        STM_ASSERT_OK(stm_sync_evict_dek(s, CORVUS_DATASET_ID));
+        STM_ASSERT(stm_ebr_settle(stm_ebr_current_epoch(), 30000000000ull));
+        STM_ASSERT_EQ(stm_ebr_pending_retires(), (uint64_t)0);
+    }
+    STM_ASSERT_OK(stm_sync_install_dek(s, CORVUS_DATASET_ID, &cc));
+    fake_corvus_stop(&fc);
+    stm_sync_close(s);                             /* with the key still there */
+    STM_ASSERT(stm_freed_looked_into() > 4u);
+    STM_ASSERT_EQ(stm_freed_dirty(), 0u);
+    stm_freed_look_for(0u);
+    stm_alloc_close(a);
+    stm_pool_close(pool);
     stm_bdev_close(d);
     unlink(g_tmp_path);
 }
@@ -7675,7 +7716,17 @@ STM_TEST(corvus_promote_re_reads_its_record_only_while_it_is_there) {
 typedef struct {
     _Atomic bool pinned, leave;
     unsigned     linger_us;
+    seal_pool   *waits_for;     /* a read of the sibling's, by somebody else */
 } logout_pin;
+
+static void *logout_sib_read(void *arg)
+{
+    seal_pool *sp = arg;
+    uint8_t b[4096];
+    memset(b, 0x5a, sizeof b);
+    seal_read_eq(sp->fs, sp->sib.ds, sp->sib.big, 0, b, sizeof b);
+    return NULL;
+}
 
 static void *logout_pin_thread(void *arg)
 {
@@ -7685,6 +7736,9 @@ static void *logout_pin_thread(void *arg)
     stm_ebr_enter(t);
     atomic_store(&p->pinned, true);
     while (!atomic_load(&p->leave)) usleep(500);
+    pthread_t t2;
+    if (p->waits_for && pthread_create(&t2, NULL, logout_sib_read, p->waits_for) == 0)
+        (void)pthread_join(t2, NULL);
     usleep(p->linger_us);
     stm_ebr_exit(t);
     return NULL;
@@ -7730,6 +7784,25 @@ STM_TEST(corvus_logout_waits_for_a_reader_and_wipes)
     STM_ASSERT_EQ(stm_ebr_pending_retires(), (uint64_t)0);
     stm_sync_set_evict_published_hook_for_test(sync, NULL, NULL);
     STM_ASSERT(stm_fs_dataset_locked(sp.fs, sp.home.ds));
+    STM_ASSERT_EQ(pthread_join(t, NULL), 0);
+    seal_pool_close(&sp);
+}
+
+/* The logout waits with the pool open to everybody else: one whom the reader
+ * waits for in its turn is served, and nobody stands still. */
+STM_TEST(corvus_logout_keeps_nobody_out_while_it_waits)
+{
+    seal_pool sp;
+    if (!seal_pool_open(&sp, "outopen")) return;
+    logout_pin p = { .waits_for = &sp };
+    pthread_t t;
+    if (!logout_pin_start(&p, &t)) return;
+    stm_sync *sync = stm_fs_sync(sp.fs);
+    stm_fs_set_wipe_wait_for_test(sp.fs, LOGOUT_WAITS);
+    stm_sync_set_evict_published_hook_for_test(sync, logout_pin_leaves, &p);
+    STM_ASSERT_OK(stm_fs_evict_dek(sp.fs, sp.home.ds));
+    STM_ASSERT_EQ(stm_ebr_pending_retires(), (uint64_t)0);
+    stm_sync_set_evict_published_hook_for_test(sync, NULL, NULL);
     STM_ASSERT_EQ(pthread_join(t, NULL), 0);
     seal_pool_close(&sp);
 }
@@ -7878,10 +7951,13 @@ STM_TEST(corvus_logout_without_memory_wipes_the_cleartext_and_keeps_the_key)
 }
 
 /* A home destroyed beside a reader: the keys on the disk are gone, and those in
- * RAM and the cleartext are waited for as at a logout, also where its last
- * commit fails. */
-static void destroy_beside_a_reader(const char *tag, bool commit_fails, bool outlasts)
+ * RAM and the cleartext are waited for as at a logout, also where the drop of
+ * its records or its last commit fails. */
+typedef enum { DESTROY_DONE, DESTROY_DROP_FAILS, DESTROY_COMMIT_FAILS } destroy_end;
+
+static void destroy_beside_a_reader(const char *tag, destroy_end end, bool outlasts)
 {
+    const bool fails = end != DESTROY_DONE;
     seal_pool sp;
     if (!seal_pool_open(&sp, tag)) return;
     STM_ASSERT_OK(stm_fs_commit(sp.fs));
@@ -7890,12 +7966,17 @@ static void destroy_beside_a_reader(const char *tag, bool commit_fails, bool out
     pthread_t t;
     if (!logout_pin_start(&p, &t)) return;
     stm_fs_set_wipe_wait_for_test(sp.fs, outlasts ? LOGOUT_WAITS_LITTLE : LOGOUT_WAITS);
-    if (!outlasts) stm_fs_set_destroy_retire_hook_for_test(sp.fs, logout_pin_leaves, &p);
-    if (commit_fails) stm_fs_fail_next_destroy_commit_for_test(sp.fs, STM_EIO);
+    /* A drop that fails ends it before the hook behind the drop. */
+    if (end == DESTROY_DROP_FAILS)
+        stm_fs_set_destroy_between_walks_hook_for_test(sp.fs, logout_pin_leaves, &p);
+    else if (!outlasts)
+        stm_fs_set_destroy_retire_hook_for_test(sp.fs, logout_pin_leaves, &p);
+    if (end == DESTROY_DROP_FAILS)   stm_fs_fail_next_destroy_drop_for_test(sp.fs, STM_EIO);
+    if (end == DESTROY_COMMIT_FAILS) stm_fs_fail_next_destroy_commit_for_test(sp.fs, STM_EIO);
     stm_fs_destroy_report rep;
     const stm_status s = stm_fs_destroy_dataset(sp.fs, sp.home.ds, &rep);
-    if (commit_fails) STM_ASSERT_ERR(s, STM_EIO);
-    else              STM_ASSERT_OK(s);
+    if (fails) STM_ASSERT_ERR(s, STM_EIO);
+    else       STM_ASSERT_OK(s);
     if (outlasts) {
         STM_ASSERT(stm_ebr_pending_retires() > 0u);
         atomic_store(&p.leave, true);
@@ -7905,13 +7986,15 @@ static void destroy_beside_a_reader(const char *tag, bool commit_fails, bool out
     STM_ASSERT_EQ(pthread_join(t, NULL), 0);
     STM_ASSERT_EQ(logout_waits_for(30000), (uint64_t)0);
     stm_fs_set_destroy_retire_hook_for_test(sp.fs, NULL, NULL);
-    if (commit_fails) (void)stm_fs_unmount(sp.fs), sp.fs = NULL;
+    stm_fs_set_destroy_between_walks_hook_for_test(sp.fs, NULL, NULL);
+    if (fails) (void)stm_fs_unmount(sp.fs), sp.fs = NULL;
     seal_pool_close(&sp);
 }
 
-STM_TEST(corvus_destroy_waits_for_a_reader_and_wipes) { destroy_beside_a_reader("gonepin", false, false); }
-STM_TEST(corvus_destroy_that_wedges_wipes_too) { destroy_beside_a_reader("gonewedge", true, false); }
-STM_TEST(corvus_destroy_a_long_reader_outlasts_is_finished_by_the_timer) { destroy_beside_a_reader("gonelong", false, true); }
+STM_TEST(corvus_destroy_waits_for_a_reader_and_wipes) { destroy_beside_a_reader("gonepin", DESTROY_DONE, false); }
+STM_TEST(corvus_destroy_that_wedges_wipes_too) { destroy_beside_a_reader("gonewedge", DESTROY_COMMIT_FAILS, false); }
+STM_TEST(corvus_destroy_that_wedges_early_wipes_too) { destroy_beside_a_reader("goneearly", DESTROY_DROP_FAILS, false); }
+STM_TEST(corvus_destroy_a_long_reader_outlasts_is_finished_by_the_timer) { destroy_beside_a_reader("gonelong", DESTROY_DONE, true); }
 
 typedef struct { unsigned calls; size_t bytes, dirty; } logout_gone;
 

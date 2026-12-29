@@ -20,6 +20,7 @@
  */
 #include "tharness.h"
 #include "test_fs_common.h"
+#include "freed.h"
 
 #include "../src/9p/server_internal.h"
 #include "../src/cmd/stratumd/fs_pool.h"
@@ -1153,10 +1154,10 @@ static int fix_open_file(pool_fix *fx, uint32_t fid, const char *name,
 extern _Atomic int stm_stratumd_test_rest_ms;
 extern void (*_Atomic stm_stratumd_test_wiped)(const uint8_t *b, uint32_t len);
 
-enum { REST_BIG = 40000, REST_ANSWER = REST_BIG + 11 };
+enum { REST_BIG = 40000, REST_ANSWER = REST_BIG + 11, REST_REQUEST = 23, REST_BYTE = 0xa7 };
 
 static struct {
-    atomic_uint wipes, answers, dirty;
+    atomic_uint wipes, answers, requests, dirty;
     _Atomic uint32_t longest;
 } g_wiped;
 
@@ -1168,6 +1169,7 @@ static void sees_wiped(const uint8_t *b, uint32_t len)
     uint32_t was = atomic_load(&g_wiped.longest);
     while (len > was && !atomic_compare_exchange_weak(&g_wiped.longest, &was, len)) { }
     atomic_fetch_add(&g_wiped.answers, len == (uint32_t)REST_ANSWER);
+    atomic_fetch_add(&g_wiped.requests, len == (uint32_t)REST_REQUEST);
     atomic_fetch_add(&g_wiped.wipes, 1u);
 }
 
@@ -1187,8 +1189,9 @@ static void rest_case(const char *tag, uint32_t workers, bool dispatched, rest_k
     const bool long_rest = kind == REST_LONG;
     static uint8_t in[REST_BIG], frame[65536];
     static stm_fs_pool_test_hooks h = { .force_dispatch = stall_force_dispatch };
-    memset(in, 0xa7, sizeof in);
+    memset(in, REST_BYTE, sizeof in);
     memset(&g_wiped, 0, sizeof g_wiped);
+    stm_freed_look_for(REST_BYTE);
     stm_stratumd_test_rest_ms = long_rest ? 600000 : kind == REST_SHORT ? 1 : 200;
     stm_stratumd_test_wiped   = sees_wiped;
     pool_fix fx;
@@ -1218,10 +1221,17 @@ static void rest_case(const char *tag, uint32_t workers, bool dispatched, rest_k
             usleep(1000);
         }
         STM_ASSERT_TRUE(atomic_load(&g_wiped.answers) > 0u);
-        STM_ASSERT_TRUE(rest_reads_back(&fx, in, frame, 3));       /* and it goes on */
+        /* It goes on. The request came before its answer, so what it left has
+         * been wiped too, and the next one, a Tread, is alone in its frame. */
+        atomic_store(&g_wiped.requests, 0u);
+        STM_ASSERT_TRUE(rest_reads_back(&fx, in, frame, 3));
     }
     fix_down(&fx);
     STM_ASSERT_EQ(fx.sc.rc, STM_OK);
+    if (!long_rest) STM_ASSERT_TRUE(atomic_load(&g_wiped.requests) > 0u);
+    STM_ASSERT_TRUE(stm_freed_looked_into() > 0u);
+    STM_ASSERT_EQ(stm_freed_dirty(), 0u);
+    stm_freed_look_for(0u);
     STM_ASSERT_TRUE(atomic_load(&g_wiped.answers) >= 1u);          /* the end takes the rest */
     STM_ASSERT_EQ(atomic_load(&g_wiped.dirty), 0u);
     STM_ASSERT_TRUE(atomic_load(&g_wiped.longest) <= 65536u);
@@ -1238,6 +1248,29 @@ STM_TEST(p9_pool_worker_small_ones_keep_no_big_one) { rest_case("tick_w", 4, tru
 STM_TEST(p9_serial_busy_pays_for_no_wipe)      { rest_case("busy_s", 1, false, REST_LONG); }
 STM_TEST(p9_pool_reader_busy_pays_for_no_wipe) { rest_case("busy_r", 4, false, REST_LONG); }
 STM_TEST(p9_pool_worker_busy_pays_for_no_wipe) { rest_case("busy_w", 4, true, REST_LONG); }
+
+/* A client that goes in the middle of a Twrite: what had come of it is wiped
+ * with everything else. */
+static void cut_short_case(const char *tag, uint32_t workers)
+{
+    static uint8_t in[REST_BIG], frame[65536];
+    memset(in, REST_BYTE, sizeof in);
+    stm_freed_look_for(REST_BYTE);
+    pool_fix fx;
+    STM_ASSERT_TRUE(fix_up(&fx, tag, workers));
+    STM_ASSERT_EQ(fix_handshake(&fx, 0), 0);
+    STM_ASSERT_EQ(fix_open_file(&fx, 5, "f", NULL, 0), 0);
+    (void)build_twrite(frame, 1, 5, 0, in, REST_BIG);
+    STM_ASSERT_EQ(send_all(fx.client_fd, frame, REST_BIG - 9000u), 0);
+    fix_down(&fx);
+    STM_ASSERT_ERR(fx.sc.rc, STM_EIO);
+    STM_ASSERT_TRUE(stm_freed_looked_into() > 0u);
+    STM_ASSERT_EQ(stm_freed_dirty(), 0u);
+    stm_freed_look_for(0u);
+}
+
+STM_TEST(p9_serial_a_request_cut_short_leaves_nothing) { cut_short_case("cut_s", 1); }
+STM_TEST(p9_pool_a_request_cut_short_leaves_nothing)   { cut_short_case("cut_p", 4); }
 
 /* Tclunk must WAIT for a pinned fid: park a Tread mid-(b) (pin held),
  * send Tclunk on the same fid, prove the clunk does NOT complete while

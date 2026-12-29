@@ -19,6 +19,7 @@
 #include "../src/9p/server_internal.h"
 
 #include <stratum/9p.h>
+#include <stratum/block_inject.h>
 #include <stratum/fs.h>
 #include <stratum/fs_testing.h>
 #include <stratum/dataset.h>
@@ -27,6 +28,7 @@
 #include <stratum/inode_testing.h>
 #include <stratum/snapshot.h>
 #include <stratum/sync.h>
+#include <stratum/sync_testing.h>
 #include <stratum/types.h>
 
 #include <errno.h>
@@ -1188,6 +1190,64 @@ STM_TEST(p9_write_then_read_back) {
     STM_ASSERT_EQ(resp[4], STM_9P_RREAD);
     STM_ASSERT_EQ(load_u32(resp + 7), mlen);
     STM_ASSERT_MEM_EQ(resp + 11, msg, mlen);
+
+    free(req); free(resp);
+    stm_9p_server_destroy(s);
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
+/* A read that fails part of the way: the error covers a few bytes of the frame,
+ * and nothing of what had been read before it stays behind them. */
+STM_TEST(p9_a_read_that_fails_leaves_nothing_in_the_frame) {
+    enum { HALF = 32768 };
+    make_tmp("9p_rfail");
+    stm_fs_format_opts fopts = default_format_opts();
+    STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
+    stm_fs_mount_opts mopts = rw_mount_opts();
+    stm_fs *fs = NULL;
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+    if (!fs) return;
+    uint64_t root = 0;
+    p9_alloc_root_dir(fs, &root);
+    const uint64_t f = mk_file(fs, root, "f");
+    static uint8_t in[2 * HALF];
+    memset(in, 0xAB, sizeof in);
+    for (uint32_t i = 0; i < 2u; i++) {            /* two extents */
+        STM_ASSERT_OK(stm_fs_write(fs, 1, f, i * (uint64_t)HALF, in, HALF));
+        STM_ASSERT_OK(stm_fs_commit(fs));
+    }
+    stm_9p_server *s = make_server(fs);
+    do_version_attach(s, 100);
+    walk_to(s, 100, 101, "f");
+    uint8_t *req = malloc(RBUF), *resp = malloc(RBUF);
+    uint32_t rlen = 0;
+    uint32_t sz = build_tlopen(req, 2, 101, STM_9P_O_RDONLY);
+    STM_ASSERT_OK(stm_9p_server_handle(s, req, sz, resp, RBUF, &rlen));
+    STM_ASSERT_EQ(resp[4], STM_9P_RLOPEN);
+
+    /* The n-th read of the device fails, until none is left that does. */
+    struct stm_bdev *d = stm_fs_bdev_for_test(fs);
+    unsigned failed = 0;
+    for (int64_t n = 1; n < 100; n++) {
+        stm_sync_dcache_drain_for_test(stm_fs_sync(fs));
+        memset(resp, 0, RBUF);
+        stm_bdev_inject_read_fail_after(d, n);
+        sz = build_tread(req, 3, 101, 0, 2u * HALF);
+        STM_ASSERT_OK(stm_9p_server_handle(s, req, sz, resp, RBUF, &rlen));
+        if (resp[4] == STM_9P_RREAD) break;
+        STM_ASSERT_EQ(resp[4], STM_9P_RLERROR);
+        size_t left = 0;
+        for (size_t i = rlen; i < RBUF; i++) left += resp[i] != 0u;
+        STM_ASSERT_EQ(left, (size_t)0);
+        failed++;
+    }
+    stm_bdev_inject_read_fail_after(d, 0);
+    STM_ASSERT(failed >= 2u);
+    STM_ASSERT_EQ(resp[4], STM_9P_RREAD);
+    STM_ASSERT_EQ(load_u32(resp + 7), 2u * HALF);
+    STM_ASSERT_MEM_EQ(resp + 11, in, 2u * HALF);
 
     free(req); free(resp);
     stm_9p_server_destroy(s);
