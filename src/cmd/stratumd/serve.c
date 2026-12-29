@@ -520,8 +520,8 @@ static stm_status serve_client_on(int fd, stratumd_conn *conn, stm_fs *fs,
         if (rc != STM_OK) break;
     }
 
-    free(req);
-    free(resp);
+    stm_ct_free(req, msize_max);
+    stm_ct_free(resp, msize_max);
     conn_give_up(conn, served);
     close(fd);
     return rc;
@@ -1372,8 +1372,8 @@ static stm_status serve_ctl_client_on(int fd, stratumd_conn *conn, stm_ctl *ctl,
         if (rc != STM_OK) break;
     }
 
-    free(req);
-    free(resp);
+    stm_ct_free(req, msize_max);
+    stm_ct_free(resp, msize_max);
     /* Its stm_ctl_conn's end decrements stm_ctl::worker_count and broadcasts
      * worker_cv, so a shutdown-blocked stm_ctl_destroy can unblock. */
     conn_give_up(conn, served);

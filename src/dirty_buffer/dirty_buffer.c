@@ -42,6 +42,10 @@
  *   the number of ranges nor that of the covers is walked by an insert, a
  *   read or a drain.
  *
+ *   What it holds is a file's cleartext, of a sealed dataset's too. A buffer
+ *   it lets go of, to the shelf or to the heap, is wiped first (let_go), so a
+ *   logout that has drained a home leaves none of its bytes in here.
+ *
  * Concurrency: every public call locks buf->mu before touching state.
  * Drain callbacks run UNDER buf->mu — caller MUST NOT re-enter the
  * buffer from the callback (would deadlock).
@@ -49,6 +53,7 @@
 
 #include <stratum/dirty_buffer.h>
 #include <stratum/dirty_buffer_testing.h>
+#include <stratum/crypto.h>
 #include <stratum/super.h>     /* STM_UB_SIZE — extent block granularity */
 
 #include <pthread.h>
@@ -88,7 +93,8 @@ typedef struct stm_dbuf_range {
                                        * shrinks the shelf's metadata) */
     bool                    grown;    /* a small write was put behind it,
                                        * or refused after room was made */
-    uint8_t                *data;     /* owned */
+    uint8_t                *data;     /* owned; nothing of a file's behind
+                                       * the first len bytes */
 } stm_dbuf_range;
 
 /* Pointers in order, v[begin .. begin + n), with room at both ends: a drain
@@ -326,6 +332,28 @@ static void cover_unlink(stm_dbuf_inode *e, const stm_dbuf_cover *c)
     if (e->covers.n == 0u) e->cover_span = 0u;
 }
 
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+static void (*let_go_hook)(void *arg, const uint8_t *data, size_t len);
+static void *let_go_arg;
+
+void stm_dirty_buffer_set_let_go_hook_for_test(
+    void (*hook)(void *arg, const uint8_t *data, size_t len), void *arg)
+{
+    let_go_hook = hook;
+    let_go_arg  = arg;
+}
+#endif
+
+/* Wipe a buffer whose first `len` bytes were a file's: every one that is let
+ * go of, whoever has it next. */
+static void let_go(uint8_t *data, uint64_t len)
+{
+    stm_ct_memzero(data, (size_t)len);
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (let_go_hook) let_go_hook(let_go_arg, data, (size_t)len);
+#endif
+}
+
 /* Free a range, shelving its data buffer for reuse when it is big
  * enough to matter and the shelf has room (caller holds buf->mu). Not the
  * room of small writes: nothing takes a buffer off the shelf but a write
@@ -333,6 +361,7 @@ static void cover_unlink(stm_dbuf_inode *e, const stm_dbuf_cover *c)
 static void free_range(stm_dirty_buffer *buf, stm_dbuf_range *r)
 {
     if (!r) return;
+    if (r->data) let_go(r->data, r->len);
     if (r->data && !r->grown && r->cap >= DBUF_SHELF_MIN
         && buf->shelf_n < DBUF_SHELF_SLOTS) {
         buf->shelf[buf->shelf_n].p   = r->data;
@@ -547,8 +576,11 @@ static stm_dbuf_range *range_to_grow(const stm_dirty_buffer *buf,
     if (r->cap < need) {
         uint64_t cap = 2u * need;
         if (cap > DBUF_JOIN_MAX) cap = DBUF_JOIN_MAX;
-        uint8_t *data = realloc(r->data, (size_t)cap);
+        uint8_t *data = malloc((size_t)cap);     /* a realloc wipes nothing */
         if (!data) return NULL;
+        memcpy(data, r->data, (size_t)r->len);
+        let_go(r->data, r->len);
+        free(r->data);
         r->data = data;
         r->cap  = cap;
     }
@@ -817,8 +849,8 @@ charge:
 
 oom:
     free(newc);
-    if (newr)  { free(newr->data);  free(newr);  }
-    if (headr) { free(headr->data); free(headr); }
+    free_range(buf, newr);
+    free_range(buf, headr);
     if (e && made) destroy_inode_locked(buf, e);
     if (taken > 0u && buf->release) buf->release(buf->res_user, taken);
     pthread_mutex_unlock(&buf->mu);
@@ -1028,6 +1060,7 @@ static void trim_range_head(stm_dirty_buffer *buf, stm_dbuf_inode *e,
                             stm_dbuf_range *r, uint64_t cut)
 {
     memmove(r->data, r->data + cut, (size_t)(r->len - cut));
+    stm_ct_memzero(r->data + (r->len - cut), (size_t)cut);
     r->off += cut;
     r->len -= cut;
     e->bytes         -= cut;
@@ -1095,6 +1128,7 @@ static stm_status drain_inode_coalesced_locked(stm_dirty_buffer *buf,
         }
 
         uint64_t    run_len   = run_end - run_start;
+        const uint64_t coal_len = run_len;
         const void *emit_data = first->data;   /* single-range fast path */
         uint8_t    *coal      = NULL;
         if (stop > 1u) {
@@ -1119,6 +1153,7 @@ static stm_status drain_inode_coalesced_locked(stm_dirty_buffer *buf,
         e->writes++;
         stm_status crc = cb(user, ds, ino, run_start, run_len, emit_data,
                             &view, &upto);
+        if (coal) let_go(coal, coal_len);
         free(coal);
         if (crc != STM_OK) {
             if (buf->release) buf->release(buf->res_user, 0u);
@@ -1225,6 +1260,21 @@ void stm_dirty_buffer_drop_ino(stm_dirty_buffer *buf,
     buf_lock(buf);
     stm_dbuf_inode *e = find_inode_locked(buf, dataset_id, ino);
     if (e) destroy_inode_locked(buf, e);
+    pthread_mutex_unlock(&buf->mu);
+}
+
+void stm_dirty_buffer_drop_dataset(stm_dirty_buffer *buf, uint64_t dataset_id)
+{
+    if (!buf) return;
+    buf_lock(buf);
+    for (uint32_t b = 0; b < STM_DBUF_BUCKETS; b++) {
+        stm_dbuf_inode *e = buf->buckets[b];
+        while (e) {
+            stm_dbuf_inode *next = e->bucket_next;
+            if (e->dataset_id == dataset_id) destroy_inode_locked(buf, e);
+            e = next;
+        }
+    }
     pthread_mutex_unlock(&buf->mu);
 }
 

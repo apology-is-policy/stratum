@@ -311,7 +311,10 @@ refuses the option.
   nothing to do.
 - A failed drain is tried again after 1, 2, 4, 8 and 16 intervals, and every 16
   from there. A failed commit wedges the pool. Nobody asked for that one, so an
-  event says it (`periodic-commit: ends, ...`), and the thread ends.
+  event says it (`periodic-commit: ends, ...`), and the thread commits no more.
+- The thread also finishes what a logout could not see wiped, because a reader
+  was pinned for longer than it waits (`32-decrypted-extent-cache.md`,
+  I-dcache-3). That goes on when it has ended committing.
 - With `--read-only` and in the provisioning mode the option is taken and does
   nothing: neither has a change that waits.
 

@@ -47,6 +47,7 @@
 #include <stratum/corvus_client.h>
 #include <stratum/crypto.h>
 #include <stratum/dataset.h>
+#include <stratum/dirty_buffer_testing.h>
 #include <stratum/ebr.h>
 #include <stratum/keyfile.h>
 #include <stratum/keyschema.h>
@@ -7663,4 +7664,147 @@ STM_TEST(corvus_cover_promote_re_reads_the_record_there_after_its_read_failed) {
 
 STM_TEST(corvus_promote_re_reads_its_record_only_while_it_is_there) {
     o1b3_refind_case(false);
+}
+
+/* ===================================================================== */
+/* A logout beside a reader that is pinned                                */
+/* ===================================================================== */
+/* A stat, a lookup, an open pins the epoch without fs->global, of any    */
+/* dataset, so one may hold back what the logout retires at any time.     */
+
+typedef struct {
+    _Atomic bool pinned, leave;
+    unsigned     linger_us;
+} logout_pin;
+
+static void *logout_pin_thread(void *arg)
+{
+    logout_pin *p = arg;
+    stm_ebr_thread *t = stm_ebr_thread_current();
+    if (!t) return (void *)1;
+    stm_ebr_enter(t);
+    atomic_store(&p->pinned, true);
+    while (!atomic_load(&p->leave)) usleep(500);
+    usleep(p->linger_us);
+    stm_ebr_exit(t);
+    return NULL;
+}
+
+static void logout_pin_leaves(void *ctx) { atomic_store(&((logout_pin *)ctx)->leave, true); }
+
+static bool logout_pin_start(logout_pin *p, pthread_t *t)
+{
+    const int rc = pthread_create(t, NULL, logout_pin_thread, p);
+    STM_ASSERT_EQ(rc, 0);
+    if (rc != 0) return false;
+    while (!atomic_load(&p->pinned)) usleep(500);
+    return true;
+}
+
+static uint64_t logout_waits_for(uint64_t most_ms)
+{
+    uint64_t left = stm_ebr_pending_retires();
+    for (uint64_t ms = 0; left != 0u && ms < most_ms; ms++) {
+        usleep(1000);
+        left = stm_ebr_pending_retires();
+    }
+    return left;
+}
+
+STM_TEST(corvus_logout_waits_for_a_reader_and_wipes)
+{
+    seal_pool sp;
+    if (!seal_pool_open(&sp, "outpin")) return;
+    logout_pin p = { .linger_us = 50000 };        /* from when the key is out of reach */
+    pthread_t t;
+    if (!logout_pin_start(&p, &t)) return;
+    stm_sync *sync = stm_fs_sync(sp.fs);
+    stm_sync_set_evict_published_hook_for_test(sync, logout_pin_leaves, &p);
+    STM_ASSERT_OK(stm_fs_evict_dek(sp.fs, sp.home.ds));
+    STM_ASSERT_EQ(stm_ebr_pending_retires(), (uint64_t)0);
+    stm_sync_set_evict_published_hook_for_test(sync, NULL, NULL);
+    STM_ASSERT(stm_fs_dataset_locked(sp.fs, sp.home.ds));
+    STM_ASSERT_EQ(pthread_join(t, NULL), 0);
+    seal_pool_close(&sp);
+}
+
+/* A reader that stays longer than a logout waits: the thread of the periodic
+ * commit does the rest, of a wedged pool too, where it has ended committing. */
+static void logout_outlasted(bool wedged)
+{
+    seal_pool sp;
+    if (!seal_pool_open(&sp, wedged ? "outlongw" : "outlong")) return;
+    STM_ASSERT_OK(stm_fs_commit(sp.fs));
+    if (wedged) {
+        STM_ASSERT_OK(stm_fs_write(sp.fs, sp.home.ds, sp.home.big, 0, "x", 1));
+        stm_fs_mark_wedged(sp.fs);
+    }
+    STM_ASSERT_OK(stm_fs_set_commit_interval(sp.fs, wedged ? 20u : 3600000u));
+    if (wedged) {
+        /* A change waits that the pool takes no more: the timer tries once,
+         * and ends committing. */
+        for (unsigned ms = 0; ms < 30000u && stm_fs_timer_counts_for_test(sp.fs).tries == 0u; ms++)
+            usleep(1000);
+        STM_ASSERT(stm_fs_timer_counts_for_test(sp.fs).tries >= 1u);
+        usleep(50000);
+        STM_ASSERT_EQ(stm_fs_timer_counts_for_test(sp.fs).tries, 1u);
+    }
+    logout_pin p = { .linger_us = 0 };
+    pthread_t t;
+    if (!logout_pin_start(&p, &t)) return;
+    STM_ASSERT_OK(stm_fs_evict_dek(sp.fs, sp.home.ds));
+    STM_ASSERT(stm_fs_dataset_locked(sp.fs, sp.home.ds));
+    STM_ASSERT(stm_ebr_pending_retires() > 0u);
+    usleep(50000);                                 /* looks that find it pinned */
+    STM_ASSERT(stm_ebr_pending_retires() > 0u);
+    atomic_store(&p.leave, true);
+    STM_ASSERT_EQ(pthread_join(t, NULL), 0);
+    STM_ASSERT_EQ(logout_waits_for(30000), (uint64_t)0);
+    if (wedged) (void)stm_fs_unmount(sp.fs), sp.fs = NULL;
+    seal_pool_close(&sp);
+}
+
+STM_TEST(corvus_logout_a_long_reader_outlasts_is_finished_by_the_timer) { logout_outlasted(false); }
+STM_TEST(corvus_logout_of_a_wedged_pool_is_finished_by_the_timer) { logout_outlasted(true); }
+
+typedef struct { unsigned calls; size_t bytes, dirty; } logout_gone;
+
+static void logout_sees_go(void *arg, const uint8_t *data, size_t len)
+{
+    logout_gone *g = arg;
+    g->calls++;
+    g->bytes += len;
+    for (size_t i = 0; i < len; i++) g->dirty += data[i] != 0u;
+}
+
+/* A wedged pool takes no write, so a logout cannot drain there. The key goes
+ * all the same, and what is buffered of the home with it; the sibling's
+ * stays. */
+STM_TEST(corvus_logout_of_a_wedged_pool_lets_the_key_go)
+{
+    seal_pool sp;
+    if (!seal_pool_open(&sp, "outwedge")) return;
+    STM_ASSERT_OK(stm_fs_commit(sp.fs));           /* nothing is buffered */
+    uint8_t b[5000];
+    memset(b, 0x6b, sizeof b);
+    STM_ASSERT_OK(stm_fs_write(sp.fs, sp.home.ds, sp.home.big, 0, b, 4096));
+    STM_ASSERT_OK(stm_fs_write(sp.fs, sp.sib.ds, sp.sib.big, 0, b, sizeof b));
+    stm_fs_mark_wedged(sp.fs);
+    logout_gone g = {0};
+    stm_dirty_buffer_set_let_go_hook_for_test(logout_sees_go, &g);
+    STM_ASSERT_ERR(stm_fs_evict_dek(sp.fs, sp.sib.ds), STM_EINVAL);    /* the pool's key */
+    STM_ASSERT_EQ(g.calls, 0u);
+    STM_ASSERT_OK(stm_fs_evict_dek(sp.fs, sp.home.ds));
+    STM_ASSERT_EQ(g.bytes, (size_t)4096);
+    STM_ASSERT_EQ(g.dirty, (size_t)0);
+    STM_ASSERT(stm_fs_dataset_locked(sp.fs, sp.home.ds));
+    STM_ASSERT_EQ(stm_ebr_pending_retires(), (uint64_t)0);
+    STM_ASSERT_OK(stm_fs_evict_dek(sp.fs, sp.home.ds));    /* again */
+    STM_ASSERT_EQ(g.bytes, (size_t)4096);
+    (void)stm_fs_unmount(sp.fs);
+    sp.fs = NULL;
+    stm_dirty_buffer_set_let_go_hook_for_test(NULL, NULL);
+    STM_ASSERT_EQ(g.bytes, (size_t)4096 + sizeof b);
+    STM_ASSERT_EQ(g.dirty, (size_t)0);
+    seal_pool_close(&sp);
 }

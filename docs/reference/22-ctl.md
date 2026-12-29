@@ -265,7 +265,10 @@ installed each dataset's runtime DEK:
 - Evict releases only the caller's lease; foreign leases return `STM_EACCES`.
   The last lease first drains buffered writes under `fs->global` EX while
   their keys are available, then evicts the DEK and drains plaintext caches.
-  Flush failure preserves the key for retry. This prevents logout from
+  Flush failure preserves the key for retry, but on a wedged pool, which takes
+  no write any more: there the key goes, and the home's buffered writes with
+  it. The answer waits until key and cleartext are wiped, for a pinned reader
+  up to a second. This prevents logout from
   stranding dirty home data and breaking a later unrelated whole-pool fsync. Earlier releases
   leave the key available for surviving sessions. Explicit failed final eviction
   retains the lease for retry; connection teardown clears its identity before

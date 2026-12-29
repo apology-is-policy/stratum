@@ -32,6 +32,7 @@
  */
 
 #include <stratum/9p.h>
+#include <stratum/crypto.h>
 #include <stratum/dirent.h>     /* STM_DT_* */
 #include <stratum/fs.h>
 #include <stratum/inode.h>
@@ -639,7 +640,7 @@ static fid_open fid_release_locked(stm_9p_server *s, p9_fid *f)
     free(f->ns_path);
     if (f->kind == P9_FID_AUX_XATTR) {
         free(f->xattr_name);
-        free(f->xattr_buf);
+        stm_ct_free(f->xattr_buf, f->xattr_buf_cap);
     }
     memset(f, 0, sizeof *f);
     f->kind = P9_FID_FREE;
@@ -1601,7 +1602,7 @@ static stm_status h_clunk(stm_9p_server *s,
     }
     if (commit) {
         free(was.xattr_name);
-        free(was.xattr_buf);
+        stm_ct_free(was.xattr_buf, was.xattr_buf_cap);
     }
 
     if (commit_rc != STM_OK)
@@ -4258,6 +4259,7 @@ static stm_status h_xattrwalk(stm_9p_server *s,
                 return reply_rlerror(resp, resp_cap, resp_len, tag,
                                       STM_9P_ECODE_ENOMEM);
             }
+            nf->xattr_buf_cap = total;
             size_t got = 0;
             xattrwalk_fetch_hook(f->dataset_id, f->ino);
             rc = stm_fs_listxattr_if_gen(s->fs, f->dataset_id, f->ino,
@@ -4267,7 +4269,6 @@ static stm_status h_xattrwalk(stm_9p_server *s,
                 fid_discard_locked(s, nf);
                 return reply_rlerror_status(resp, resp_cap, resp_len, tag, rc);
             }
-            nf->xattr_buf_cap = total;
             nf->xattr_buf_len = got;
         }
         size = (uint64_t)nf->xattr_buf_len;
@@ -4295,6 +4296,7 @@ static stm_status h_xattrwalk(stm_9p_server *s,
                 return reply_rlerror(resp, resp_cap, resp_len, tag,
                                       STM_9P_ECODE_ENOMEM);
             }
+            nf->xattr_buf_cap = want;
             uint32_t got = 0;
             xattrwalk_fetch_hook(f->dataset_id, f->ino);
             rc = stm_fs_getxattr_if_gen(s->fs, f->dataset_id, f->ino,
@@ -4305,7 +4307,6 @@ static stm_status h_xattrwalk(stm_9p_server *s,
                 fid_discard_locked(s, nf);
                 return reply_rlerror_status(resp, resp_cap, resp_len, tag, rc);
             }
-            nf->xattr_buf_cap = want;
             nf->xattr_buf_len = got;
         }
         nf->xattr_name = malloc(nlen + 1u);

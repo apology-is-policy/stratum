@@ -42,6 +42,7 @@
  */
 
 #include "fs_pool.h"
+#include <stratum/crypto.h>
 
 #include <errno.h>
 #include <poll.h>
@@ -158,11 +159,18 @@ static void pool_latch_dead_locked(fs_pool *p, stm_status rc)
     pthread_cond_broadcast(&p->slot_cv);
 }
 
+/* A request holds what is written, a reply what is read: both are wiped when
+ * they are freed. */
+static void pool_req_free(pool_slot *sl)
+{
+    stm_ct_free(sl->req, sl->req_len);
+    sl->req = NULL;
+}
+
 /* A slot's request is answered, flushed or given up. Caller holds mu. */
 static void pool_slot_done_locked(fs_pool *p, pool_slot *sl)
 {
-    free(sl->req);
-    sl->req       = NULL;
+    pool_req_free(sl);
     sl->state     = SLOT_FREE;
     sl->cancelled = false;
     p->n_inflight--;
@@ -275,8 +283,10 @@ static void *pool_worker_main(void *arg)
         pool_unlock(p);
 
         if (resp_cap < need) {
-            uint8_t *nr = realloc(resp, need);
-            if (!nr) {
+            stm_ct_free(resp, resp_cap);
+            resp     = malloc(need);
+            resp_cap = resp ? need : 0u;
+            if (!resp) {
                 /* Abandon the op unexecuted and latch the connection
                  * dead — the client would otherwise hang on the tag. */
                 pool_lock(p);
@@ -284,8 +294,6 @@ static void *pool_worker_main(void *arg)
                 pool_slot_done_locked(p, sl);
                 continue;   /* holding mu */
             }
-            resp     = nr;
-            resp_cap = need;
         }
 
         if (!stratumd_work_begin(p->conn)) {
@@ -302,6 +310,7 @@ static void *pool_worker_main(void *arg)
             stm_status hrc  = pool_handle(p, sl, behind, resp, resp_cap,
                                           &rlen);
             stratumd_work_end(p->conn);
+            pool_req_free(sl);           /* outside the lock: up to an msize */
             pool_lock(p);
             bool send = false;
             if (hrc != STM_OK || rlen == 0u) {
@@ -344,7 +353,7 @@ static void *pool_worker_main(void *arg)
     }
     pool_unlock(p);
 
-    free(resp);
+    stm_ct_free(resp, resp_cap);
     return NULL;
 }
 
@@ -778,7 +787,7 @@ stm_status stm_fs_pool_serve(int fd, stm_9p_server *srv,
                     : 0;
         }
         if (r != 0) {
-            free(frame);
+            stm_ct_free(frame, size);
             pool_lock(p);
             pool_latch_dead_locked(p, STM_EIO);
             pool_unlock(p);
@@ -792,13 +801,13 @@ stm_status stm_fs_pool_serve(int fd, stm_9p_server *srv,
         /* Inline ops — reader-executed, never queued. */
         if (type == STM_9P_TVERSION) {
             int vrc = pool_handle_version(p, frame, size);
-            free(frame);
+            stm_ct_free(frame, size);
             if (vrc != 0) break;
             continue;
         }
         if (type == STM_9P_TFLUSH) {
             int frc = pool_handle_flush(p, frame, size);
-            free(frame);
+            stm_ct_free(frame, size);
             if (frc != 0) break;
             continue;
         }
@@ -809,7 +818,7 @@ stm_status stm_fs_pool_serve(int fd, stm_9p_server *srv,
         if (type == STM_9P_TATTACH) {
             uint32_t rlen = 0;
             if (!stratumd_work_begin(conn)) {
-                free(frame);
+                stm_ct_free(frame, size);
                 pool_lock(p);
                 pool_latch_dead_locked(p, STM_EIO);
                 pool_unlock(p);
@@ -822,7 +831,7 @@ stm_status stm_fs_pool_serve(int fd, stm_9p_server *srv,
                                                     &rlen);
             stratumd_work_end(conn);
             if (refused) {
-                free(frame);
+                stm_ct_free(frame, size);
                 if (pool_write_inline(p, inline_resp, rlen) != 0) {
                     pool_lock(p);
                     pool_latch_dead_locked(p, STM_EIO);
@@ -850,7 +859,7 @@ stm_status stm_fs_pool_serve(int fd, stm_9p_server *srv,
         if (pool_find_live_tag_locked(p, tag)) {
             pool_latch_dead_locked(p, STM_EPROTOCOL);
             pool_unlock(p);
-            free(frame);
+            stm_ct_free(frame, size);
             break;
         }
 
@@ -890,12 +899,13 @@ stm_status stm_fs_pool_serve(int fd, stm_9p_server *srv,
             pool_unlock(p);
 
             if (ilr_cap < need) {
-                uint8_t *nr = realloc(ilr, need);
-                if (nr) { ilr = nr; ilr_cap = need; }
+                stm_ct_free(ilr, ilr_cap);
+                ilr     = malloc(need);
+                ilr_cap = ilr ? need : 0u;
             }
             if (ilr_cap >= need) {
                 if (!stratumd_work_begin(conn)) {
-                    free(frame);
+                    stm_ct_free(frame, size);
                     pool_lock(p);
                     pool_latch_dead_locked(p, STM_EIO);
                     pool_unlock(p);
@@ -908,7 +918,7 @@ stm_status stm_fs_pool_serve(int fd, stm_9p_server *srv,
                                                          ilr, ilr_cap,
                                                          &rlen);
                 stratumd_work_end(conn);
-                free(frame);
+                stm_ct_free(frame, size);
                 if (hrc != STM_OK || rlen == 0u) {
                     /* Fatal per the handler contract — identical to the
                      * worker path's latch. */
@@ -937,7 +947,7 @@ stm_status stm_fs_pool_serve(int fd, stm_9p_server *srv,
                                      * defensive symmetry with the
                                      * admission loop below. */
                 pool_unlock(p);
-                free(frame);
+                stm_ct_free(frame, size);
                 break;
             }
         }
@@ -956,7 +966,7 @@ stm_status stm_fs_pool_serve(int fd, stm_9p_server *srv,
         }
         if (p->dead) {
             pool_unlock(p);
-            free(frame);
+            stm_ct_free(frame, size);
             break;
         }
 
@@ -996,16 +1006,15 @@ stm_status stm_fs_pool_serve(int fd, stm_9p_server *srv,
     /* Workers exit only on an empty ring; any frame still owned by a
      * slot would be a bookkeeping bug — sweep defensively anyway. */
     for (uint32_t i = 0; i < STM_FS_POOL_SLOTS; i++) {
-        free(p->slots[i].req);
-        p->slots[i].req = NULL;
+        pool_req_free(&p->slots[i]);
     }
 
     stm_status rc = STM_OK;
     if (p->dead) rc = p->fatal_rc;
     else if (!clean_eof && !stopped) rc = STM_EIO;
 
-    free(rb.b);
-    free(ilr);
+    stm_ct_free(rb.b, POOL_RDBUF_CAP);
+    stm_ct_free(ilr, ilr_cap);
     free(wh);
     pthread_mutex_destroy(&p->write_mu);
     pthread_cond_destroy(&p->slot_cv);

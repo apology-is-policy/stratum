@@ -2298,7 +2298,13 @@ stm_status stm_fs_unmark_snapshot_compromised(stm_fs *fs, uint64_t dataset_id,
  * buffered writes play no part, except that a drain refused for space
  * (STM_ENOSPC) reclaims by draining every dataset once before its retry:
  * where that fails, its error is the answer. This operation is not a
- * commit barrier.
+ * commit barrier. On a wedged pool, which takes no write any more, the key
+ * goes all the same and the dataset's buffered writes are dropped.
+ * STM_OK: the key, the cached cleartext and the buffered one are wiped. A
+ * reader of any dataset can hold the first two back while it is in the
+ * trees; the call waits up to a second for it, and then the thread of the
+ * periodic commit goes on (with none, the next changes to the pool do).
+ * The caller is inside no EBR pin.
  * The /ctl/ install-dek / evict-dek verbs (src/ctl/synfs.c) are the
  * production drivers.
  *

@@ -68,7 +68,9 @@ different key's bytes (the slot-reuse ABA is designed out structurally). The
 - `dcache_slots[16384]`, the first `dcache_count` of them — the **writer's**
   index of what is linked, a heap with the smallest `slot_tick` at its top;
   readers never touch it. A hit stores a new `lru_tick` and nothing else, so a
-  `slot_tick` is the entry's `lru_tick` or an earlier one. The top is the entry
+  `slot_tick` is as a rule the entry's `lru_tick` or an earlier one (two hits
+  at once may store theirs in the other order, and it is then a little ahead,
+  which only makes the entry that much younger). The top is the entry
   used longest ago where its two agree; where they do not, it takes the later
   one and goes down to where that belongs, and the next top is looked at
   (`dcache_oldest_locked`);
@@ -167,9 +169,9 @@ store of the bucket head — the publish). `dcache_drain` (close, evict-dek,
 the test hook) clears every bucket head first, then retires every entry —
 same unlink-before-retire discipline; a reader arriving after the drain's
 stores finds empty buckets (the evict-dek fail-closed contract, CF-5a F1).
-Whoever unlinks also drives the epoch past the grace, behind the writer lock
+Whoever unlinks also drives the epoch past the grace, behind its locks
 (`dcache_reclaim`: what is retired in one epoch goes with the third advance
-from there). Before 2026-12-29 each such path drove one advance, and the last
+from there); a logout waits for it (`stm_ebr_settle`, I-dcache-3). Before 2026-12-29 each such path drove one advance, and the last
 entries to go, a whole cache's plaintext behind a logout, waited for whatever
 the server did next. A server at rest does nothing.
 
@@ -245,9 +247,15 @@ path — evict, drain, close (where `stm_sync_close` additionally runs
 `stm_ebr_drain()` so a final close reclaims rather than stranding retires
 until process exit). A retire-record OOM leaks the entry rather than freeing
 under a possibly-pinned reader (the engine's posture); it is already
-unlinked, so it can never be observed again. `stm_sync_evict_dek` returns with
-the plaintext and the key's old map wiped, not only out of reach:
-`stm_fs_evict_dek` holds `fs->global` exclusive across it, so no op is pinned.
+unlinked, so it can never be observed again. A logout is answered with the
+plaintext and the key's old map wiped, not only out of reach:
+`stm_sync_evict_dek` retires both, and `stm_fs_evict_dek` waits behind its
+locks until they are freed (`stm_ebr_settle`). Holding `fs->global` exclusive
+would not do: a stat, a lookup, a readdir, an open and the check that opens
+every op pin without it. A reader that stays longer than a second leaves the
+rest to the thread of the periodic commit, which looks again after 10 ms and
+ever less often, up to a second, also on a wedged pool; with no such thread
+(`--commit-interval 0`) the next changes to the pool free it.
 
 **I-dcache-4 — concurrency discipline (RC-1; replaces the retired
 "every accessor under `s->lock`" contract).** Readers are lock-free: pin →
@@ -271,8 +279,8 @@ guaranteed by the entry guard), and finding each victim takes at most as many
 steps as there are entries, however many hits go on meanwhile. `dcache_bytes`
 is the exact sum of **linked** `len`s and cannot underflow (eviction subtracts
 a summand); what is retired sits outside the budget and is freed before the
-insert returns, except what a pinned reader holds back, which goes with a later
-insert, drain or tree write. The linked plaintext is bounded by
+insert returns, except what a pinned reader or another thread's advance at
+that moment holds back, which goes with a later insert, drain or tree write. The linked plaintext is bounded by
 `min(16384 entries, 128 MiB)`; an entry's own hundred bytes are not counted. A provisional entry
 (RC-6) occupies its slot + budget bytes while invisible — bounded by the
 same caps, evictable by the same LRU (the publish tolerates the entry
@@ -357,6 +365,8 @@ cache eliminates `(N−1)/N` of the decrypt work.
 | `tests/test_dcache_concurrent.c::dcache_small_ones_leave_a_long_one` | 5000 entries of 2 bytes do not push a long one out while there is room for its bytes. |
 | `tests/test_dcache_concurrent.c::dcache_what_goes_is_freed` | What an insert or a drain unlinks is wiped and freed before it returns; behind a pinned reader, by the next insert. |
 | `tests/test_corvus_mount.c::corvus_logout_flushes_dirty_home_before_key_eviction` | Nothing waits to be wiped once a logout is answered (beside what its name says). |
+| `tests/test_corvus_mount.c::corvus_logout_waits_for_a_reader_and_wipes` | The same with another thread pinned from before the logout until 50 ms after the key is out of reach. |
+| `tests/test_corvus_mount.c::corvus_logout_a_long_reader_outlasts_is_finished_by_the_timer`, `corvus_logout_of_a_wedged_pool_is_finished_by_the_timer` | A reader pinned for longer than a logout waits: the timer's thread wipes once it has gone, with no change to the pool. |
 | `tests/test_dcache_concurrent.c::dcache_concurrent_hammer` | THE RC-1 concurrency witness: 4 pinned reader threads slice-verify key-derived patterns (byte-for-byte, zero tolerance) while a writer insert/evict/drain-churns the cache past its byte budget; ~2.3M verified hits per run. A torn entry, wrong-key copy, or freed-buffer read fails the content check. (The Linux TSan run of this hammer is owed to the GCP sanitizer pass — macOS TSan is broken at runtime-init on this host.) |
 | `tests/bench_crypto.c` | The throughput measurement reference (a bench, not a ctest). |
 
@@ -379,7 +389,9 @@ cache eliminates `(N−1)/N` of the decrypt work.
   AEGIS-256 is about 18 times slower than it (a Raspberry Pi 400: 7 against 130
   MiB/s for a node). The data path there is bound by the AEAD.
 - **The dcache is per-`stm_sync` (per-pool), 16384 entries / 128 MiB linked.**
-  Every write takes an entry, however short, so with 2048 of them (CF-5a) a few
+  Every write of an extent takes an entry, however short (in a user-sealed
+  dataset every file is made of extents; elsewhere one of up to 100 bytes lies
+  in its inode and takes none), so with 2048 of them (CF-5a) a few
   thousand small files pushed out 120 MB of long ones (measured on Thylacine,
   2026-12-29). There is no cross-mount sharing (each pool's plaintext stays
   in its own sync). Retired-but-unreclaimed buffers transiently exceed the

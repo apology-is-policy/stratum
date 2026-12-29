@@ -101,7 +101,7 @@ user-voted 2026-07-10); the code column names the RC-1 targets in
 | Inv `NoUseAfterReclaim`| RC-I1 (rc-design §4): no plaintext freed under a copy  | Buggy cfg `evict_frees_pinned`. |
 | Inv `NoTornEntry` / `LinkedImpliesInit` | publish ordering: init-then-link      | Buggy cfg `link_before_init`. |
 | Inv `LinkedNeverReclaimed` | unlink-before-retire                               | Buggy cfg `retire_still_linked`. |
-| Prop `EventuallyReclaimed` | no permanent entry/buffer leak once unpinned       | Liveness witness (rc-design §6). |
+| Prop `EventuallyReclaimed` | no permanent entry/buffer leak once unpinned       | Liveness witness (rc-design §6). It holds by the fairness of `AdvanceEpoch`, which the code has only where something goes on calling `stm_ebr_try_advance`: the next retire, or, for what a logout retires, `stm_ebr_settle` and then the periodic commit's thread (`fs_commit_timer_main`). |
 
 ## `dek_guard.tla` ↔ v2 code (RC arc, spec-first — impl LANDED at RC-2)
 

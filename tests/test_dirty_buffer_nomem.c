@@ -34,15 +34,12 @@ static bool denied(void)
 
 static void *some_malloc(size_t n)           { return denied() ? NULL : malloc(n); }
 static void *some_calloc(size_t n, size_t s) { return denied() ? NULL : calloc(n, s); }
-static void *some_realloc(void *p, size_t n) { return denied() ? NULL : realloc(p, n); }
 
 #define malloc  some_malloc
 #define calloc  some_calloc
-#define realloc some_realloc
 #include "../src/dirty_buffer/dirty_buffer.c"
 #undef malloc
 #undef calloc
-#undef realloc
 
 #define SPACE (256u * 1024u)
 #define STEPS 2500

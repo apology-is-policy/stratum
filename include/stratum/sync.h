@@ -1749,9 +1749,11 @@ size_t stm_sync_dek_count(const stm_sync *s);
  * if the dataset has no CURRENT keyslot; the typed corvus errors
  * (STM_ECORVUSAUTH / STM_ECORVUSPERM / ...) on an UNWRAP rejection.
  *
- * stm_sync_evict_dek takes the dataset's DEK out of RAM, returning it to
+ * stm_sync_evict_dek takes the dataset's DEK out of reach, returning it to
  * the LOCKED posture (a subsequent read/write yields STM_ELOCKED, and
- * stm_sync_dataset_locked answers true). STM_ENOMEM leaves the key
+ * stm_sync_dataset_locked answers true). Its bytes and the cached cleartext
+ * are retired, and wiped when the caller has seen to that behind its locks
+ * (stm_ebr_settle), as stm_fs_evict_dek does. STM_ENOMEM leaves the key
  * installed. Idempotent (already-evicted -> STM_OK); CORVUS-only
  * (evicting a local dataset's DEK would leave it permanently unreadable
  * -- no runtime re-install path exists for the keyfile/janus sources).

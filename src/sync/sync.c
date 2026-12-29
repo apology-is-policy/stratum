@@ -211,9 +211,10 @@ _Static_assert(STM_SYNC_WRAPPED_KEY_LEN <= STM_KEYSCHEMA_WRAPPED_MAX,
  * charge. At 2048 the old linear-scan lookup would cost ~30us/read, so the
  * lookup goes through a chained hash (buckets + per-entry next).
  *
- * Re-sized 2026-12-29 (measured on-device): every write takes an entry, a
- * file of two bytes too, so a few thousand small files pushed 120 MB of long
- * ones out of 2048. The one to let go is found in a heap, not by a walk, so
+ * Re-sized 2026-12-29 (measured on-device): every write of an extent takes an
+ * entry, one of two bytes too (in a user-sealed dataset every file is made of
+ * extents), so a few thousand small files pushed 120 MB of long ones out of
+ * 2048. The one to let go is found in a heap, not by a walk, so
  * the count costs little; pieces of 8 KiB on average fill the bytes first. */
 #define STM_DCACHE_ENTRIES     16384u
 #define STM_DCACHE_HASH_BUCKETS 32768u                 /* 2x entries; power of 2 */
@@ -272,6 +273,7 @@ _Static_assert(STM_EXTENT_HASH_LEN == STM_CAS_HASH_LEN,
 /* Forward decls: stm_sync_close (above the decrypt path) drains the cache;
  * the extent write path (above the cache impl) write-populates it. */
 static void dcache_drain(stm_sync *s);
+static void dcache_reclaim(void);
 static void dcache_key_hot(uint8_t out[STM_CAS_HASH_LEN],
                            uint64_t paddr0, uint64_t gen, uint64_t serial);
 static void dcache_insert(stm_sync *s, const uint8_t key[STM_CAS_HASH_LEN],
@@ -308,8 +310,9 @@ struct stm_sync {
      * linked, a heap with the smallest slot_tick at its top; readers
      * never touch it. dcache_bytes counts LINKED bytes -- an evicted
      * entry's bytes leave the budget at unlink, before its EBR grace
-     * expires. Whoever unlinks drives the epoch past that grace
-     * (dcache_reclaim): on a server at rest nobody else would. */
+     * expires. Whoever unlinks drives the epoch past that grace behind its
+     * locks (dcache_reclaim; stm_ebr_settle for a logout): on a server at
+     * rest nobody else would. */
     struct sync_dcache_entry *_Atomic dcache_hash[STM_DCACHE_HASH_BUCKETS];
     struct sync_dcache_entry *dcache_slots[STM_DCACHE_ENTRIES];
     size_t           dcache_count;
@@ -8608,6 +8611,7 @@ stm_status stm_sync_purge_dataset_keys(stm_sync *s, uint64_t dataset_id,
      * key names no dataset (stm_sync_evict_dek). */
     dcache_drain(s);
     pthread_mutex_unlock(&s->lock);
+    dcache_reclaim();
     if (out_purged) *out_purged = n;
     return STM_OK;
 }
@@ -8789,11 +8793,12 @@ stm_status stm_sync_evict_dek(stm_sync *s, uint64_t dataset_id)
     /* RC-2: publishes a copy whose slot holds no key; the removed key's
      * bytes are scrubbed when the retired map is EBR-reclaimed
      * (dek_map_destroy). The dcache_drain below covers the PLAINTEXT the
-     * DEK protected, and drives the epoch until both are wiped: nothing
-     * else may happen on this server for hours. stm_fs_evict_dek holds
-     * fs->global exclusive, so no op is pinned and holds them back; for a
-     * caller without that, a pinned reader does until a later reclaim. A
-     * failed copy (STM_ENOMEM) leaves the key installed. */
+     * DEK protected. Both are out of reach here and wiped by the caller,
+     * once it holds no lock (stm_ebr_settle): most readers pin without
+     * fs->global or s->lock (a stat, a lookup, an open), so one may be
+     * holding them back at any time, and nothing else may happen on this
+     * server for hours. A failed copy (STM_ENOMEM) leaves the key
+     * installed. */
     sync_dek_slot *slot = sync_dek_find_any(s, dataset_id, key_id);
     if (!slot || !slot->locked) {
         size_t at = slot ? (size_t)(slot - dek_map_load(s)->slots) : 0;
@@ -9128,6 +9133,7 @@ void stm_sync_dcache_drain_for_test(stm_sync *s)
 {
     if (!s) return;
     dcache_drain(s);
+    dcache_reclaim();
 }
 
 void stm_sync_set_write_phase2_hook_for_test(stm_sync *s,
@@ -10712,8 +10718,9 @@ static void dcache_entry_destroy(void *p) {
 }
 
 /* Free what was unlinked before this call: what is retired in one epoch goes
- * with the third advance from there. A reader that is pinned meanwhile holds
- * some back, for a later call to free. Not under dcache_wlock. */
+ * with the third advance from there. A reader that is pinned meanwhile, or
+ * another thread that is freeing, holds some back, for a later call to free.
+ * Not under dcache_wlock. */
 static void dcache_reclaim(void) {
     for (int i = 0; i < 3; i++) (void)stm_ebr_try_advance();
 }
@@ -10740,10 +10747,11 @@ static void dcache_slot_put(stm_sync *s, size_t i, struct sync_dcache_entry *e) 
 }
 
 /* The entry used longest ago; dcache_wlock held, one entry at least. A hit
- * only moves an entry's lru_tick, so a slot_tick is that or an earlier one:
- * the top is the oldest of all where the two agree, and else goes down to
- * where it belongs now. Hits that go on meanwhile do not keep us here: there
- * are no more steps than entries. */
+ * moves an entry's lru_tick and not its place, so the top is the oldest of
+ * all where its two ticks agree, and else goes down to where it belongs now.
+ * (Two hits at once may store their ticks in the other order, and slot_tick
+ * is then ahead by that much: as good an age as the other.) Hits that go on
+ * meanwhile do not keep us here: there are no more steps than entries. */
 static struct sync_dcache_entry *dcache_oldest_locked(stm_sync *s) {
     for (size_t left = s->dcache_count; left > 0; left--) {
         struct sync_dcache_entry *e = s->dcache_slots[0];
@@ -10979,6 +10987,8 @@ static void dcache_publish_hot_gated(stm_sync *s, stm_ebr_thread *ebr,
     if (!alive) dcache_reclaim();
 }
 
+/* Unlink and retire every entry. The caller sees to the freeing, behind its
+ * locks: it can be 128 MiB to wipe. */
 static void dcache_drain(stm_sync *s) {
     pthread_mutex_lock(&s->dcache_wlock);
     /* Unlink EVERYTHING first (clear the bucket heads), then retire --
@@ -10997,7 +11007,6 @@ static void dcache_drain(stm_sync *s) {
     }
     atomic_store_explicit(&s->dcache_bytes, 0, memory_order_relaxed);
     pthread_mutex_unlock(&s->dcache_wlock);
-    dcache_reclaim();
 }
 
 static void dcache_account(stm_sync *s, bool hit) {

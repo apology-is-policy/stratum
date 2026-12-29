@@ -8,5 +8,5 @@ if(STRATUM_BUILD_TESTING_HOOKS)
 endif()
 
 target_link_libraries(stm_dirty_buffer
-    PRIVATE stm_warnings stm_sanitize stm_coverage
+    PRIVATE stm_warnings stm_sanitize stm_coverage stm_crypto
     PUBLIC  Threads::Threads)

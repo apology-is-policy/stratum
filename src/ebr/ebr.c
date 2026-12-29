@@ -30,17 +30,25 @@
  *   (C) Every retired object is freed at most once (Treiber stack is
  *       drained atomically into a thread-local list, then processed).
  *
+ *   (D) One thread at a time advances the epoch and frees what that lets go
+ *       (`advancing`), as AdvanceEpoch is one step in the models. So the
+ *       epoch stands while a stolen list is being freed, and three advances
+ *       from a retire, the last one over, have freed it (stm_ebr_settle).
+ *
  * Memory model: we use seq_cst atomics throughout this initial
  * implementation. Phase 9 tuning will relax to acquire/release where
  * safe per ARCHITECTURE §3.6's memory-barrier remarks.
  */
 #include <stratum/ebr.h>
+#include <stratum/ebr_testing.h>
+#include <stratum/monoclock.h>
 
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define INACTIVE          0u
 #define VACANT            (~(uint64_t)0)       /* above every epoch */
@@ -50,6 +58,13 @@
  * retired at or before drain entry; the extra headroom absorbs the +2 reclaim
  * distance with margin. Cheap short thread-list walks. */
 #define STM_EBR_DRAIN_ROUNDS 16
+
+/* What is retired at epoch r is freed on the advance from r + 2 to r + 3. */
+#define STM_EBR_GRACE 3u
+
+/* stm_ebr_settle's naps between its looks at a pinned reader. */
+#define STM_EBR_NAP_MIN_NS   10000ull
+#define STM_EBR_NAP_MAX_NS 1000000ull
 
 /* Each thread's record owns 128 bytes, so no two threads' records share a
  * line: an Apple M line is 128 bytes, and x86's adjacent-line prefetcher
@@ -85,6 +100,7 @@ struct ebr_global {
     _Atomic uint32_t               thread_count;
     _Atomic uint64_t               pending_retires;  /* those in the buckets, and those on
                                                         * their way in or out */
+    _Atomic bool                   advancing;        /* a thread is in try_advance */
     _Atomic bool                   initialized;
 };
 
@@ -102,6 +118,7 @@ static void init_once_impl(void)
     for (int i = 0; i < 3; i++) atomic_store(&g.retired[i], NULL);
     atomic_store(&g.thread_count, 0);
     atomic_store(&g.pending_retires, 0);
+    atomic_store(&g.advancing, false);
     atomic_store(&g.initialized, true);
 }
 
@@ -247,6 +264,20 @@ uint64_t stm_ebr_pin_epoch(const stm_ebr_thread *t)
 /* Retire + advance.                                                          */
 /* ========================================================================= */
 
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+static void (*retire_hook)(void);
+static void (*advance_hook)(void);
+
+void stm_ebr_set_retire_hook_for_test(void (*hook)(void)) { retire_hook = hook; }
+void stm_ebr_set_advance_hook_for_test(void (*hook)(void)) { advance_hook = hook; }
+
+#define EBR_RETIRE_SEAM() do { if (retire_hook) retire_hook(); } while (0)
+#define EBR_ADVANCE_SEAM() do { if (advance_hook) advance_hook(); } while (0)
+#else
+#define EBR_RETIRE_SEAM() (void)0
+#define EBR_ADVANCE_SEAM() (void)0
+#endif
+
 stm_status stm_ebr_retire(void *ptr, stm_ebr_destructor destructor)
 {
     if (!ptr || !destructor) return STM_EINVAL;
@@ -269,6 +300,7 @@ stm_status stm_ebr_retire(void *ptr, stm_ebr_destructor destructor)
     /* Counted first: once it is in the bucket another thread may free it and
      * take it off the count. */
     atomic_fetch_add(&g.pending_retires, 1);
+    EBR_RETIRE_SEAM();
 
     /* CAS prepend. */
     retired_obj *old_head = atomic_load(&g.retired[bucket]);
@@ -309,9 +341,9 @@ static retired_obj *steal_bucket(int b)
 
 /*
  * Drain stolen list `head`, freeing only records whose retire_epoch is
- * safe (< safe_before). Records not yet safe — stragglers from a racing
- * retire after the epoch advanced — are pushed back onto the bucket's
- * stack for a future drain.
+ * safe (< safe_before). Records not yet safe — retired in the epoch that
+ * has just begun, whose bucket this is too — are pushed back onto the
+ * bucket's stack for a future drain.
  */
 static int drain_list_filtered(retired_obj *head, int bucket, uint64_t safe_before)
 {
@@ -323,9 +355,8 @@ static int drain_list_filtered(retired_obj *head, int bucket, uint64_t safe_befo
             free(head);
             freed++;
         } else {
-            /* Push back onto the bucket. Rare — only under heavy races
-             * where a retire observed the pre-advance epoch and landed in
-             * the now-being-drained bucket. */
+            /* Push back onto the bucket. Rare: it was retired between the
+             * advance and the steal. */
             retired_obj *h = atomic_load(&g.retired[bucket]);
             do {
                 head->next = h;
@@ -350,18 +381,14 @@ static int drain_list_all(retired_obj *head)
     return n;
 }
 
-int stm_ebr_try_advance(void)
+/* One advance, if no reader lags. The caller has g.advancing. */
+static int advance_once(void)
 {
     uint64_t e = atomic_load(&g.current_epoch);
 
     if (!can_advance(e)) return 0;
-
-    /* CAS the epoch forward. Another thread might race; if it wins, we
-     * bail — it will do the reclamation for this epoch. */
-    uint64_t expected = e;
-    if (!atomic_compare_exchange_strong(&g.current_epoch, &expected, e + 1)) {
-        return 0;
-    }
+    atomic_store(&g.current_epoch, e + 1);
+    EBR_ADVANCE_SEAM();
 
     /* We advanced from e to e+1. Reclaim bucket (e - 2) mod 3 — two
      * epochs behind. When e < 2 there's nothing retired yet at that depth.
@@ -372,14 +399,53 @@ int stm_ebr_try_advance(void)
     /* Only free records whose retire_epoch < e - 1 (i.e. records retired at
      * epoch e-2 or earlier). After the advance the current_epoch is e+1,
      * so objects retired at e-2 have satisfied the "2 epochs behind" rule.
-     * A racy retire from the pre-advance window lands in this same bucket
-     * with retire_epoch == e and gets put back. */
+     * One retired since then lands in this same bucket with retire_epoch
+     * == e+1 and gets put back. */
     uint64_t safe_before = e - 1;
     retired_obj *to_free = steal_bucket(bucket);
     int freed = drain_list_filtered(to_free, bucket, safe_before);
 
     if (freed > 0) atomic_fetch_sub(&g.pending_retires, (uint64_t)freed);
     return freed;
+}
+
+int stm_ebr_try_advance(void)
+{
+    /* Another thread at it does what there is to do. */
+    bool idle = false;
+    if (atomic_load(&g.advancing) ||
+        !atomic_compare_exchange_strong(&g.advancing, &idle, true))
+        return 0;
+    int freed = advance_once();
+    atomic_store(&g.advancing, false);
+    return freed;
+}
+
+/* Whether what was retired up to the epoch `until` - STM_EBR_GRACE is freed.
+ * The advance to `until` frees the last of it behind its store of the epoch,
+ * so at `until` itself nobody may be at that still; the next advance begins
+ * only once it is done. */
+static bool settled(uint64_t until)
+{
+    uint64_t e = atomic_load(&g.current_epoch);
+    return e > until || (e == until && !atomic_load(&g.advancing));
+}
+
+bool stm_ebr_settle(uint64_t epoch, uint64_t wait_ns)
+{
+    if (!atomic_load(&g.initialized)) return true;
+    const uint64_t until = epoch + STM_EBR_GRACE;
+    const uint64_t begun = stm_mono_ns();
+    for (uint64_t nap = STM_EBR_NAP_MIN_NS;;) {
+        for (unsigned i = 0; i < STM_EBR_GRACE; i++) (void)stm_ebr_try_advance();
+        if (settled(until)) return true;
+        const uint64_t gone = stm_mono_ns() - begun;
+        if (gone >= wait_ns) return false;
+        const uint64_t left = wait_ns - gone;
+        struct timespec ts = { .tv_sec = 0, .tv_nsec = (long)(nap < left ? nap : left) };
+        (void)nanosleep(&ts, NULL);
+        nap = 2u * nap < STM_EBR_NAP_MAX_NS ? 2u * nap : STM_EBR_NAP_MAX_NS;
+    }
 }
 
 /*
@@ -414,10 +480,9 @@ uint64_t stm_ebr_current_epoch(void)
     return atomic_load(&g.current_epoch);
 }
 
-/* try_advance frees a record retired at r on the advance from r+2 to r+3. */
 bool stm_ebr_epoch_reclaimable(uint64_t retire_epoch)
 {
-    return atomic_load(&g.current_epoch) >= retire_epoch + 3u;
+    return atomic_load(&g.current_epoch) >= retire_epoch + STM_EBR_GRACE;
 }
 
 uint64_t stm_ebr_pending_retires(void)
@@ -457,6 +522,7 @@ void stm_ebr_shutdown(void)
     atomic_store(&g.thread_count, 0);
     atomic_store(&g.pending_retires, 0);
     atomic_store(&g.current_epoch, 1);
+    atomic_store(&g.advancing, false);
     atomic_store(&g.initialized, false);
     /* Reset the pthread_once barrier so the next init actually runs. */
     static const pthread_once_t fresh_once = PTHREAD_ONCE_INIT;

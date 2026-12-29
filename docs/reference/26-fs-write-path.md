@@ -157,6 +157,14 @@ three pool blocks per block, `dbuf_agrees_with_a_flat_file_on_a_large_pool` and
 `_on_a_small_pool`; every allocation of an insert refused in turn,
 `tests/test_dirty_buffer_nomem.c`).
 
+**What it lets go of is wiped** (`let_go`): a range's bytes when they are
+written, superseded or dropped, before the buffer goes to the shelf or to the
+heap; the copy that joined a run; the old room of a range that grew; what a
+trimmed head leaves behind. A logout drains the home, so none of it stays in
+here; until 2026-12-29 the shelf kept up to 24 of its buffers as they were
+(`dbuf_what_it_lets_go_of_is_wiped`). The write and read paths' own scratch
+buffers and the 9P server's frames are wiped the same way (`stm_ct_free`).
+
 Insert **split-salvages** a partial overlap (the **Thylacine #342 fix**): the new
 write supersedes exactly
 the bytes it covers; an overlapped range's sticking-out head/tail bytes are
@@ -855,12 +863,16 @@ regime-purity + chain-aware-read regression (a partial port fails it).
 
 ## Runtime key eviction and buffered writes (D7)
 
-`stm_fs_evict_dek` holds `fs->global` EX and calls `fs_flush_all_locked` before
-`stm_sync_evict_dek`. This encrypts outstanding buffered data while its keys
+`stm_fs_evict_dek` holds `fs->global` EX and calls `fs_flush_dataset_locked`
+before `stm_sync_evict_dek`. This encrypts outstanding buffered data while its keys
 are installed, with writers excluded through removal. Evicting first stranded
 dirty ranges: a later whole-pool commit returned ELOCKED, even when requested
 for unrelated account metadata. A failed drain returns its error and preserves
-the key. This is a buffer drain, not a durability commit; ordinary commit
+the key. A wedged pool takes no write any more: there the key goes without the
+drain and the home's buffered writes are dropped
+(`corvus_logout_of_a_wedged_pool_lets_the_key_go`). Behind the lock it waits
+until the key and the cached cleartext are wiped (`32-decrypted-extent-cache.md`,
+I-dcache-3). This is a buffer drain, not a durability commit; ordinary commit
 ordering is unchanged. The final-lease and disconnect-failure policy is in
 [the ctl reference](22-ctl.md#system-principal--dek-lifecycle-tly-a5b).
 

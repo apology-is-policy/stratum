@@ -460,8 +460,11 @@ struct stm_fs {
     /* The periodic commit (stm_fs_set_commit_interval), under admit_mu.
      * dirty_since: when the oldest change no commit holds was admitted
      * (stm_mono_ns), 0 with none; dirty_cv: it has just come, or the timer
-     * is to stop. */
+     * is to stop, or wipe_epoch is set. wipe_epoch: a logout was answered
+     * while a reader kept what had been retired up to that EBR epoch from
+     * being wiped, which the timer goes on with; 0 with none. */
     uint64_t               dirty_since;
+    uint64_t               wipe_epoch;
     pthread_cond_t         dirty_cv;
     uint64_t               timer_ns;
     atomic_uint            nameless;      /* creates that wait outside their
@@ -4998,6 +5001,13 @@ static stm_status stm_fs_commit_inner(stm_fs *fs,
  * where that is less. */
 #define FS_TIMER_PUT_OFF_NS 1000000000ull
 
+/* How long a logout waits for the readers that keep the key and the cleartext
+ * it took out of reach from being wiped, and how long the timer naps before
+ * it looks again, twice as long each time. */
+#define FS_WIPE_WAIT_NS    1000000000ull
+#define FS_WIPE_NAP_MIN_NS   10000000ull
+#define FS_WIPE_NAP_MAX_NS 1000000000ull
+
 #ifdef STRATUM_BUILD_TESTING_HOOKS
 uint64_t stm_fs_dirty_since_for_test(stm_fs *fs)
 {
@@ -5138,15 +5148,31 @@ static void *fs_commit_timer_main(void *arg)
     /* The change a commit has failed for: one of anybody's that succeeds
      * takes it, and the next change waits one interval again. */
     uint64_t failed = 0, again = 0, waits = 0;
+    uint64_t look = 0, nap = 0;      /* when to look at wipe_epoch again */
+    bool ended = false;              /* no commit can come: a wedged pool */
     pthread_mutex_lock(&fs->admit_mu);
     while (!fs->timer_stop) {
-        const uint64_t since = fs->dirty_since;
-        if (since == 0u) {
+        const uint64_t epoch = fs->wipe_epoch;
+        if (epoch != 0u && stm_mono_ns() >= look) {
+            pthread_mutex_unlock(&fs->admit_mu);
+            const bool wiped = stm_ebr_settle(epoch, 0u);
+            pthread_mutex_lock(&fs->admit_mu);
+            if (wiped && fs->wipe_epoch == epoch) fs->wipe_epoch = 0u;
+            nap = wiped ? 0u : nap == 0u ? FS_WIPE_NAP_MIN_NS
+                : 2u * nap < FS_WIPE_NAP_MAX_NS ? 2u * nap : FS_WIPE_NAP_MAX_NS;
+            look = wiped ? 0u : stm_mono_ns() + nap;
+            continue;
+        }
+        const uint64_t since = ended ? 0u : fs->dirty_since;
+        if (since == 0u && epoch == 0u) {
             pthread_cond_wait(&fs->dirty_cv, &fs->admit_mu);
             continue;
         }
-        const uint64_t due = since == failed ? again : since + fs->timer_ns;
-        if (stm_mono_cv_wait(&fs->dirty_cv, &fs->admit_mu, due)) continue;
+        uint64_t due = since == 0u ? UINT64_MAX
+                     : since == failed ? again : since + fs->timer_ns;
+        const bool looks = epoch != 0u && look < due;
+        if (looks) due = look;
+        if (stm_mono_cv_wait(&fs->dirty_cv, &fs->admit_mu, due) || looks) continue;
         pthread_mutex_unlock(&fs->admit_mu);
         bool soon = false;
         const stm_status s = fs_commit_dirty(fs, since, &soon);
@@ -5157,7 +5183,9 @@ static void *fs_commit_timer_main(void *arg)
                                  "what was written since the last commit is not "
                                  "on the device", true);
             pthread_mutex_unlock(&fs->werr_mu);
-            return NULL;
+            ended = true;
+            pthread_mutex_lock(&fs->admit_mu);
+            continue;
         }
         pthread_mutex_lock(&fs->admit_mu);
         if (s == STM_OK && !soon) continue;
@@ -5590,14 +5618,14 @@ static stm_status fs_write_extent_aligned_locked(stm_fs *fs,
     stm_status rs = fs_rmw_read_span_locked(fs, ds, ino, a_off, a_end, scratch,
                                             true,
                                             fate ? &fate->unwritable : NULL);
-    if (rs != STM_OK) { free(scratch); return rs; }
+    if (rs != STM_OK) { stm_ct_free(scratch, (size_t)a_len); return rs; }
     if (view) stm_dirty_buffer_view_overlay(view, a_off, a_len, scratch);
     memcpy(scratch + (off - a_off), buf, len);
     uint64_t done = a_off;
     stm_status ws = fs_write_covering_split_locked(fs, ds, ino, a_off,
                                                      scratch, a_len, &done,
                                                      fate);
-    free(scratch);
+    stm_ct_free(scratch, (size_t)a_len);
     /* The cover's bytes before off are ones the file already had. */
     if (done > off)
         *out_written = (size_t)((done < end_off ? done : end_off) - off);
@@ -5782,7 +5810,7 @@ static stm_status fs_read_span_filled_locked(stm_fs *fs, uint64_t ds,
         if (rs == STM_OK)
             memcpy(buf + (at - off), scratch + (at - a_off),
                    (size_t)(pe - at));
-        free(scratch);
+        stm_ct_free(scratch, (size_t)(a_end - a_off));
         if (rs != STM_OK) return rs;
         at = pe;
     }
@@ -6201,7 +6229,7 @@ static stm_status fs_write_cutover_locked(stm_fs *fs, stm_inode_index *iidx,
         }
         memcpy(prefix, iv->si_data.inline_data, iv->si_data_len);
         s = stm_sync_write_extent(fs->sync, ds, ino, 0u, prefix, BLK);
-        free(prefix);
+        stm_ct_free(prefix, BLK);
         if (s != STM_OK) {
             fs_txn_rd_end(fs);
             return s;
@@ -6534,7 +6562,7 @@ static stm_status fs_write_regular_locked(stm_fs *fs, stm_inode_index *iidx,
         if (cs == STM_OK) cs = fs_claim_ns(fs, ds, 1u, 0u);
         if (cs == STM_OK) cs = fs_txn_rd_claim(fs);
         if (cs != STM_OK) {
-            free(combined);
+            stm_ct_free(combined, (size_t)aligned_size);
             return cs;
         }
         if (try_buffer) {
@@ -6554,7 +6582,7 @@ static stm_status fs_write_regular_locked(stm_fs *fs, stm_inode_index *iidx,
                                             combined,
                                             (size_t)aligned_size);
         }
-        free(combined);
+        stm_ct_free(combined, (size_t)aligned_size);
         if (fs1 != STM_OK) {
             fs_txn_rd_end(fs);
             return fs1;
@@ -11362,7 +11390,7 @@ static stm_status fs_inline_grow_locked(stm_fs *fs, fs_txn *tx,
             ws = stm_sync_write_extent(fs->sync, ds, ino, at, prefix,
                                        block_size);
         }
-        free(prefix);
+        stm_ct_free(prefix, block_size);
         if (ws != STM_OK) return ws;
         fs_step_gap(fs, ds, ino);
     }
@@ -16391,24 +16419,50 @@ bool stm_fs_dataset_locked(stm_fs *fs, uint64_t dataset_id)
     return fs && stm_sync_dataset_locked(fs->sync, dataset_id);
 }
 
+/* The timer's thread is to wipe what was retired up to `epoch`. Without one
+ * (stm_fs_set_commit_interval) it waits for the next changes to the pool. */
+static void fs_wipe_later(stm_fs *fs, uint64_t epoch)
+{
+    pthread_mutex_lock(&fs->admit_mu);
+    if (epoch > fs->wipe_epoch) fs->wipe_epoch = epoch;
+    pthread_cond_signal(&fs->dirty_cv);
+    pthread_mutex_unlock(&fs->admit_mu);
+}
+
 stm_status stm_fs_evict_dek(stm_fs *fs, uint64_t dataset_id)
 {
     if (!fs) return STM_EINVAL;
     stm_rwlock_wrlock(&fs->global);
-    FS_GUARD_WRITE_NOGROW(fs);
-    /* D7-R4: encrypt this dataset's buffered writes while its key is still
-     * installed. Otherwise logout strands a dirty range and every subsequent
-     * whole-pool fsync fails ELOCKED, including unrelated Corvus persistence.
-     * EX excludes writers through drain + removal, and the buffered insert
-     * refuses a locked dataset, so no range of it can follow. Only its own
-     * ranges: another dataset's unflushable range must not keep this key in
-     * RAM (short of the ENOSPC reclaim, which drains every dataset once). A
-     * drain failure keeps the key and returns the error, for the caller to
-     * retry; no new lock order or commit protocol. */
-    stm_status s = fs_flush_dataset_locked(fs, dataset_id);
-    if (s == STM_OK) s = stm_sync_evict_dek(fs->sync, dataset_id);
+    bool wedged = atomic_load_explicit(&fs->wedged, memory_order_acquire);
+    stm_status s = STM_OK;
+    if (!wedged) {
+        FS_GUARD_WRITE_NOGROW(fs);
+        /* D7-R4: encrypt this dataset's buffered writes while its key is
+         * still installed. Otherwise logout strands a dirty range and every
+         * subsequent whole-pool fsync fails ELOCKED, including unrelated
+         * Corvus persistence. EX excludes writers through drain + removal,
+         * and the buffered insert refuses a locked dataset, so no range of
+         * it can follow. Only its own ranges: another dataset's unflushable
+         * range must not keep this key in RAM (short of the ENOSPC reclaim,
+         * which drains every dataset once). A drain failure keeps the key
+         * and returns the error, for the caller to retry; no new lock order
+         * or commit protocol. */
+        s = fs_flush_dataset_locked(fs, dataset_id);
+        wedged = s != STM_OK &&
+                 atomic_load_explicit(&fs->wedged, memory_order_acquire);
+    }
+    /* A wedged pool takes no write any more, so there the key goes without
+     * the drain, and what is buffered of the dataset with it. */
+    if (s == STM_OK || wedged) s = stm_sync_evict_dek(fs->sync, dataset_id);
+    if (s == STM_OK && wedged)
+        stm_dirty_buffer_drop_dataset(fs->dirty_buffer, dataset_id);
     stm_rwlock_unlock(&fs->global);
-    return s;
+    if (s != STM_OK) return s;
+    /* fs->global kept no reader from pinning, so what was retired is waited
+     * for, with no lock held. */
+    const uint64_t epoch = stm_ebr_current_epoch();
+    if (!stm_ebr_settle(epoch, FS_WIPE_WAIT_NS)) fs_wipe_later(fs, epoch);
+    return STM_OK;
 }
 
 /* ========================================================================= */

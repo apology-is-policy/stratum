@@ -12,6 +12,8 @@
  */
 #include "tharness.h"
 #include <stratum/ebr.h>
+#include <stratum/ebr_testing.h>
+#include <stratum/monoclock.h>
 
 #include <pthread.h>
 #include <sched.h>
@@ -209,9 +211,56 @@ STM_TEST(ebr_drain_reclaims_all) {
     stm_ebr_thread_free(t);
 }
 
-/* Several threads retire and advance at once, so one frees what another has
- * only just put into a bucket. Behind them everything is freed, and the count
- * says so. */
+/* Between a retire's two steps another thread frees all there is to free. An
+ * object is counted by then and not in a bucket yet; were it the other way
+ * round, it would be freed here and counted behind that, one too many for
+ * good. */
+static uint64_t g_count_between;
+
+static void free_all_in_between(void) {
+    stm_ebr_set_retire_hook_for_test(NULL);
+    stm_ebr_drain();
+    g_count_between = stm_ebr_pending_retires();
+}
+
+STM_TEST(ebr_an_object_is_counted_before_it_can_be_freed) {
+    reset_and_init();
+    int *obj = malloc(sizeof *obj);
+    g_count_between = 0;
+    stm_ebr_set_retire_hook_for_test(free_all_in_between);
+    STM_ASSERT_OK(stm_ebr_retire(obj, count_destroy));
+    STM_ASSERT_EQ(g_count_between, 1u);
+    STM_ASSERT_EQ(atomic_load(&g_freed), 0);
+    stm_ebr_drain();
+    STM_ASSERT_EQ(atomic_load(&g_freed), 1);
+    STM_ASSERT_EQ(stm_ebr_pending_retires(), 0u);
+}
+
+/* What is retired once the epoch has moved goes into the bucket that this very
+ * advance is about to free, and is not to go with it: a reader of the new
+ * epoch may hold it. */
+static void retire_behind_the_epoch(void) {
+    stm_ebr_set_advance_hook_for_test(NULL);
+    int *obj = malloc(sizeof *obj);
+    STM_ASSERT(obj != NULL);
+    STM_ASSERT_OK(stm_ebr_retire(obj, count_destroy));
+}
+
+STM_TEST(ebr_an_advance_leaves_what_was_retired_behind_its_epoch) {
+    reset_and_init();
+    stm_ebr_drain();                              /* an epoch with a bucket to free */
+    stm_ebr_set_advance_hook_for_test(retire_behind_the_epoch);
+    STM_ASSERT_EQ(stm_ebr_try_advance(), 0);
+    STM_ASSERT_EQ(atomic_load(&g_freed), 0);
+    STM_ASSERT_EQ(stm_ebr_pending_retires(), 1u);
+    stm_ebr_drain();
+    STM_ASSERT_EQ(atomic_load(&g_freed), 1);
+    STM_ASSERT_EQ(stm_ebr_pending_retires(), 0u);
+}
+
+/* Several threads retire and advance at once. Behind them everything is freed,
+ * and the count says so. Whether two of them ever meet between a retire's two
+ * steps is chance; the test above makes them. */
 enum { COUNT_THREADS = 4, COUNT_EACH = 100000 };
 
 static void *retire_and_advance(void *arg) {
@@ -478,6 +527,115 @@ STM_TEST(ebr_a_record_left_goes_to_one_thread) {
     STM_ASSERT_EQ(atomic_load(&shared), 0);
     /* No round starts before the last one's records are all left. */
     STM_ASSERT_EQ(stm_ebr_thread_count(), (uint32_t)TAKERS);
+}
+
+/* ------------------------------------------------------------------------- */
+/* stm_ebr_settle.                                                            */
+/* ------------------------------------------------------------------------- */
+
+#define A_MINUTE 60000000000ull
+
+/* Another thread's pin, held until it is told to leave and `linger_us` more. */
+typedef struct {
+    _Atomic bool pinned, leave;
+    unsigned     linger_us;
+} pin_holder;
+
+static void *hold_a_pin(void *arg) {
+    pin_holder *p = arg;
+    stm_ebr_thread *t = stm_ebr_register();
+    if (!t) return (void *)1;
+    stm_ebr_enter(t);
+    atomic_store(&p->pinned, true);
+    while (!atomic_load(&p->leave)) usleep(200);
+    usleep(p->linger_us);
+    stm_ebr_exit(t);
+    stm_ebr_thread_free(t);
+    return NULL;
+}
+
+static uint64_t retire_some(int n, stm_ebr_destructor destroy) {
+    for (int i = 0; i < n; i++) {
+        int *obj = malloc(sizeof *obj);
+        STM_ASSERT(obj != NULL);
+        STM_ASSERT_OK(stm_ebr_retire(obj, destroy));
+    }
+    return stm_ebr_current_epoch();
+}
+
+STM_TEST(ebr_settle_waits_for_a_pinned_reader) {
+    reset_and_init();
+    STM_ASSERT(stm_ebr_settle(retire_some(3, count_destroy), 0u));    /* nobody pinned */
+    STM_ASSERT_EQ(atomic_load(&g_freed), 3);
+
+    pin_holder p = { .linger_us = 20000 };
+    pthread_t t;
+    STM_ASSERT_EQ(pthread_create(&t, NULL, hold_a_pin, &p), 0);
+    while (!atomic_load(&p.pinned)) usleep(200);
+    const uint64_t epoch = retire_some(5, count_destroy);
+    STM_ASSERT(!stm_ebr_settle(epoch, 0u));
+    const uint64_t begun = stm_mono_ns();
+    STM_ASSERT(!stm_ebr_settle(epoch, 5000000u));            /* as long as it was told */
+    STM_ASSERT(stm_mono_ns() - begun >= 5000000u);
+    STM_ASSERT_EQ(atomic_load(&g_freed), 3);
+    STM_ASSERT_EQ(stm_ebr_pending_retires(), 5u);
+
+    atomic_store(&p.leave, true);                            /* in a while */
+    STM_ASSERT(stm_ebr_settle(epoch, A_MINUTE));
+    STM_ASSERT_EQ(atomic_load(&g_freed), 8);
+    STM_ASSERT_EQ(stm_ebr_pending_retires(), 0u);
+    STM_ASSERT_EQ(pthread_join(t, NULL), 0);
+}
+
+/* Readers come and go so that there is always one, and each look moves the
+ * epoch by one. The looks add up, for they ask for the same epoch. */
+STM_TEST(ebr_settle_gets_there_among_readers_that_come_and_go) {
+    reset_and_init();
+    stm_ebr_thread *t = stm_ebr_register();
+    stm_ebr_enter(t);
+    const uint64_t epoch = retire_some(1, count_destroy);
+    STM_ASSERT(!stm_ebr_settle(epoch, 0u));
+    stm_ebr_heartbeat(t);
+    STM_ASSERT(!stm_ebr_settle(epoch, 0u));
+    STM_ASSERT_EQ(atomic_load(&g_freed), 0);
+    stm_ebr_heartbeat(t);
+    STM_ASSERT(stm_ebr_settle(epoch, 0u));
+    STM_ASSERT_EQ(atomic_load(&g_freed), 1);
+    stm_ebr_exit(t);
+    stm_ebr_thread_free(t);
+}
+
+static _Atomic bool g_destroying, g_destroy_on;
+
+static void destroy_when_told(void *ptr) {
+    atomic_store(&g_destroying, true);
+    while (!atomic_load(&g_destroy_on)) usleep(200);
+    count_destroy(ptr);
+}
+
+static void *advance_three_times(void *arg) {
+    (void)arg;
+    for (int i = 0; i < 3; i++) (void)stm_ebr_try_advance();
+    return NULL;
+}
+
+/* The epoch is where it has to be before the last destructor has run, on
+ * whichever thread. Settled is once that is over. */
+STM_TEST(ebr_settle_is_true_only_behind_the_last_destructor) {
+    reset_and_init();
+    atomic_store(&g_destroying, false);
+    atomic_store(&g_destroy_on, false);
+    const uint64_t epoch = retire_some(1, destroy_when_told);
+    pthread_t t;
+    STM_ASSERT_EQ(pthread_create(&t, NULL, advance_three_times, NULL), 0);
+    while (!atomic_load(&g_destroying)) usleep(200);
+    STM_ASSERT(stm_ebr_epoch_reclaimable(epoch));
+    STM_ASSERT(!stm_ebr_settle(epoch, 5000000u));
+    STM_ASSERT_EQ(atomic_load(&g_freed), 0);
+    atomic_store(&g_destroy_on, true);
+    STM_ASSERT(stm_ebr_settle(epoch, A_MINUTE));
+    STM_ASSERT_EQ(atomic_load(&g_freed), 1);
+    STM_ASSERT_EQ(pthread_join(t, NULL), 0);
 }
 
 STM_TEST_MAIN("ebr")

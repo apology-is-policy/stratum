@@ -36,6 +36,7 @@ void stm_ebr_heartbeat(stm_ebr_thread *t);    // exit + re-enter; for long ops
 typedef void (*stm_ebr_destructor)(void *ptr);
 stm_status stm_ebr_retire      (void *ptr, stm_ebr_destructor dtor);
 int        stm_ebr_try_advance (void);        // returns # reclaimed, never blocks
+bool       stm_ebr_settle      (uint64_t epoch, uint64_t wait_ns); // waits: all retired by then is freed
 
 // Observability
 uint64_t stm_ebr_current_epoch  (void);
@@ -85,7 +86,8 @@ unfreed; retire initializing first rules that out
 1. Read all threads' local epochs.
 2. If every in-epoch thread is at `current`, it's safe to advance to
    `current + 1`: no pin is older than the epoch left behind.
-3. CAS the global epoch to bump.
+3. Store the bumped epoch. One thread at a time is in here (`advancing`, a flag
+   taken by CAS); another that comes finds it taken and returns 0.
 4. Drain the `(current - 2) mod 3` retire ring — every retire there
    is safe to destruct.
 
@@ -93,7 +95,17 @@ Invariants:
 
 - **No reader-writer blocking**: `enter` / `exit` are single atomic
   stores. `retire` is a CAS onto a Treiber stack. `try_advance`
-  never waits — if a lagging reader blocks advance, it returns 0.
+  never waits — if a lagging reader blocks advance, or another thread is
+  at it, it returns 0.
+- **Retired is not freed.** An object goes with the third advance from its
+  retire, and nobody owes an advance: with a reader pinned at the last one,
+  or nothing more to retire, it stays. Who has promised that something is
+  gone (a logout: the key, the cached cleartext) calls `stm_ebr_settle` with
+  the epoch read behind its last retire. That advances, naps while a reader
+  is pinned (10 us, doubled up to 1 ms), and is true once the third advance
+  is over, its destructors included, whichever thread ran them. False after
+  `wait_ns`: call again with the same epoch, and the advances add up. Holding
+  a lock does not replace it: most readers of the filesystem pin with none.
 - **Nested enter is NOT supported** — `stm_ebr_enter(t)` twice in a
   row without an intervening `exit` is UB. Callers with nested
   logical operations enter once at the outermost.
@@ -136,7 +148,7 @@ or threads are involved.
 
 ## Tests
 
-`tests/test_ebr.c` (12 tests):
+`tests/test_ebr.c`:
 
 - Single-thread register + enter + exit + thread_free roundtrip.
 - A record a thread left: taken over by the next register, by one of
@@ -146,8 +158,11 @@ or threads are involved.
 - Retire + advance + dtor invocation.
 - Advance blocked by a lagging reader; proceeds after its exit.
 - Heartbeat drops the pin so advance can proceed.
-- `pending_retires` / `current_epoch` observability; the count is exact
-  again behind threads that retired and advanced at once.
+- `pending_retires` / `current_epoch` observability; an object is counted
+  before anybody can free it (a seam between a retire's two steps), and the
+  count is exact again behind threads that retired and advanced at once.
+- `settle`: waits for a pinned reader and as long as it was told; gets there
+  among readers that come and go; is not true while a destructor runs.
 - Nested-enter is UB, so tested indirectly by "enter without exit is
   still reaped at thread_free" (not actually supported; behavior is
   caller-beware).

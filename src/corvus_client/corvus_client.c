@@ -598,6 +598,7 @@ stm_status stm_corvus_unwrap_once(const stm_corvus_transport_opts *t_opts,
      * and dial-fail early returns leaked the token frame. */
     int fd = -1;
     size_t req_len = 0;
+    uint8_t resp[3 + STM_CORVUS_DEK_LEN];      /* the key, once it is read */
     stm_status s = stm_corvus_encode_unwrap(token, dataset, dataset_len,
                                                  key_id, wrapped, wrapped_len,
                                                  req, req_cap, &req_len);
@@ -638,7 +639,6 @@ stm_status stm_corvus_unwrap_once(const stm_corvus_transport_opts *t_opts,
             goto out;
         }
 
-        uint8_t resp[3 + STM_CORVUS_DEK_LEN];
         resp[0] = hdr[0];
         resp[1] = hdr[1];
         resp[2] = hdr[2];
@@ -659,6 +659,8 @@ out:
     {
         volatile uint8_t *p = req;
         for (size_t i = 0; i < req_cap; i++) p[i] = 0;
+        p = resp;                       /* and the answer's key */
+        for (size_t i = 0; i < sizeof resp; i++) p[i] = 0;
     }
     free(req);
     if (fd >= 0) close(fd);

@@ -307,6 +307,10 @@ bool stm_ct_equal(const void *a, const void *b, size_t n);
 /* Wipe in a way the compiler cannot optimize away (libsodium `memzero`). */
 void stm_ct_memzero(void *p, size_t n);
 
+/* Wipe the first `n` bytes of an allocation, those that held a key or a
+ * file's bytes, and free it. NULL is nothing to free. */
+void stm_ct_free(void *p, size_t n);
+
 /* ========================================================================= */
 /* Initialization                                                             */
 /* ========================================================================= */

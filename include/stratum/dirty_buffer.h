@@ -415,6 +415,9 @@ stm_status stm_dirty_buffer_drain_dataset(stm_dirty_buffer *buf,
 void stm_dirty_buffer_drop_ino(stm_dirty_buffer *buf,
                                    uint64_t dataset_id, uint64_t ino);
 
+/* The same for every inode of the dataset. */
+void stm_dirty_buffer_drop_dataset(stm_dirty_buffer *buf, uint64_t dataset_id);
+
 /*
  * Inodes that have an entry in part `part` of the buffer, `cap` of them at
  * most, and their number, for a caller that drains them one after the other.

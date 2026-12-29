@@ -1779,4 +1779,96 @@ STM_TEST(dbuf_covers_are_found_whatever_their_number)
     stm_dirty_buffer_destroy(b);
 }
 
+/* What the buffer lets go of, to its shelf or to the heap, was a file's bytes
+ * and is none of them any more. */
+typedef struct {
+    unsigned calls;
+    size_t   bytes, dirty;
+    size_t   whole;                /* look so far in the one of more than 100 bytes */
+} seen_go;
+
+static void see_it_go(void *arg, const uint8_t *data, size_t len)
+{
+    seen_go *s = arg;
+    const size_t look = len > 100u && s->whole > len ? s->whole : len;
+    s->calls++;
+    s->bytes += len;
+    for (size_t i = 0; i < look; i++) s->dirty += data[i] != 0u;
+}
+
+/* The write takes in the first bytes of a later range too. */
+static stm_status take_more(void *user, uint64_t ds, uint64_t ino, uint64_t off, uint64_t len,
+                            const void *data, const stm_dirty_buffer_drain_view *view, uint64_t *upto)
+{
+    (void)ds; (void)ino; (void)off; (void)len; (void)data; (void)view;
+    const uint64_t to = *(const uint64_t *)user;
+    if (to > *upto) *upto = to;
+    return STM_OK;
+}
+
+STM_TEST(dbuf_what_it_lets_go_of_is_wiped)
+{
+    enum { PIECE = 127 * 1024, N = 30, LINES = 2000 };
+    stm_dirty_buffer *b = NULL;
+    STM_ASSERT_OK(stm_dirty_buffer_create(INO_CAP_8MIB, GLOBAL_CAP_64M, &b));
+    uint8_t *in = malloc(PIECE);
+    STM_ASSERT(in != NULL);
+    memset(in, 0x5a, PIECE);
+    uint64_t to = 0;
+
+    /* A home's writes, and the logout's flush: the pieces and the copy that
+     * joined them, some to the shelf and some to the heap. */
+    seen_go s = {0};
+    stm_dirty_buffer_set_let_go_hook_for_test(see_it_go, &s);
+    for (uint64_t i = 0; i < N; i++)
+        STM_ASSERT_OK(stm_dirty_buffer_insert(b, 7, 1, i * PIECE, PIECE, in));
+    STM_ASSERT_EQ(s.calls, 0u);
+    STM_ASSERT_OK(stm_dirty_buffer_drain_dataset(b, 7, take_more, &to));
+    STM_ASSERT_EQ(s.calls, (unsigned)N + 1u);
+    STM_ASSERT_EQ(s.bytes, (size_t)2 * N * PIECE);
+    STM_ASSERT_EQ(s.dirty, (size_t)0);
+
+    /* Lines put behind each other outgrow their buffer again and again. */
+    s = (seen_go){0};
+    for (uint64_t i = 0; i < LINES; i++)
+        STM_ASSERT_OK(stm_dirty_buffer_insert(b, 7, 2, i * 8u, 8, in));
+    STM_ASSERT(s.calls > 0u);
+    STM_ASSERT_EQ(s.dirty, (size_t)0);
+
+    /* A write over the middle of a piece. */
+    s = (seen_go){0};
+    STM_ASSERT_OK(stm_dirty_buffer_insert(b, 7, 3, 0, PIECE, in));
+    STM_ASSERT_OK(stm_dirty_buffer_insert(b, 7, 3, 5000, 100, in));
+    STM_ASSERT_EQ(s.calls, 1u);
+    STM_ASSERT_EQ(s.dirty, (size_t)0);
+
+    /* A piece whose first bytes went with the write before it: what moved up
+     * leaves none behind. */
+    STM_ASSERT_OK(stm_dirty_buffer_insert(b, 8, 4, 0, 100, in));
+    STM_ASSERT_OK(stm_dirty_buffer_insert(b, 8, 4, 200, PIECE, in));
+    s = (seen_go){0};
+    s.whole = PIECE;
+    to = 4096;
+    STM_ASSERT_OK(stm_dirty_buffer_drain_ino(b, 8, 4, take_more, &to));
+    STM_ASSERT_EQ(s.calls, 2u);
+    STM_ASSERT_EQ(s.bytes, (size_t)100 + PIECE - (4096 - 200));
+    STM_ASSERT_EQ(s.dirty, (size_t)0);
+
+    /* And what is dropped with its dataset, which takes no other's along. */
+    STM_ASSERT_OK(stm_dirty_buffer_insert(b, 8, 5, 0, PIECE, in));
+    s = (seen_go){0};
+    stm_dirty_buffer_drop_dataset(b, 7);
+    STM_ASSERT(s.calls >= 4u);
+    STM_ASSERT_EQ(s.bytes, (size_t)LINES * 8u + PIECE);
+    STM_ASSERT_EQ(s.dirty, (size_t)0);
+    STM_ASSERT(!stm_dirty_buffer_has_ino(b, 7, 2));
+    STM_ASSERT(!stm_dirty_buffer_has_ino(b, 7, 3));
+    STM_ASSERT_EQ(stm_dirty_buffer_total_bytes(b), (size_t)PIECE);
+    STM_ASSERT(stm_dirty_buffer_has_ino(b, 8, 5));
+    stm_dirty_buffer_destroy(b);
+    STM_ASSERT_EQ(s.dirty, (size_t)0);
+    stm_dirty_buffer_set_let_go_hook_for_test(NULL, NULL);
+    free(in);
+}
+
 STM_TEST_MAIN("test_dirty_buffer")

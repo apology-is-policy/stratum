@@ -27,14 +27,19 @@
  *
  * Retire is lock-free (CAS prepend to a Treiber stack). Try-advance is
  * non-blocking — it walks the thread list, reads each local epoch, and
- * either advances + reclaims or bails out if any thread is lagging. No
- * thread ever waits on another for correctness; the worst case is
- * reclamation pressure building up.
+ * either advances + reclaims or bails out if any thread is lagging, or if
+ * another is at it: one thread at a time advances and frees. No thread ever
+ * waits on another for correctness; the worst case is reclamation pressure
+ * building up. Only stm_ebr_settle waits, for a caller that has promised
+ * that something is gone.
  */
 #ifndef STRATUM_V2_EBR_H
 #define STRATUM_V2_EBR_H
 
 #include <stratum/types.h>
+
+#include <stdbool.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -145,7 +150,8 @@ stm_status stm_ebr_retire(void *ptr, stm_ebr_destructor destructor);
 /*
  * Attempt to advance the global epoch and reclaim objects from two epochs
  * ago. Returns the number of objects reclaimed (0 if advance was blocked
- * by a lagging reader, or no retires were due).
+ * by a lagging reader or by another thread that is in here, or no retires
+ * were due).
  *
  * This is non-blocking — it never waits on a lagging thread.
  *
@@ -154,6 +160,22 @@ stm_status stm_ebr_retire(void *ptr, stm_ebr_destructor destructor);
  * thread.
  */
 int stm_ebr_try_advance(void);
+
+/*
+ * Free all that had been retired when stm_ebr_current_epoch() said `epoch`:
+ * advance, and nap while a pinned reader holds that up, for `wait_ns` at the
+ * longest (0: look once). True once it is freed, each destructor returned,
+ * whichever thread ran it. False: a reader is pinned still, and some of it
+ * waits for later advances, which nobody owes; the caller that must have it
+ * gone calls again, with the same epoch. No lock keeps readers from holding
+ * it up but one that each of them takes before it pins.
+ *
+ * The caller holds no pin of its own, which would never let it finish, and
+ * no lock that a pinned reader may want. The destructors' lock contract
+ * above holds here too.
+ */
+STM_MUST_USE
+bool stm_ebr_settle(uint64_t epoch, uint64_t wait_ns);
 
 /*
  * Bounded terminal reclaim for a quiescent teardown (index close / unmount).
@@ -180,8 +202,9 @@ uint64_t stm_ebr_current_epoch(void);
  */
 bool stm_ebr_epoch_reclaimable(uint64_t retire_epoch);
 
-/* Retired and not freed yet: while others retire and advance a little more
- * than that, never less, and exact when none does. */
+/* Retired and not freed yet: never less than that, and exact while nobody
+ * retires or advances. An advance takes what it frees off the count when it
+ * has freed all of it. */
 uint64_t stm_ebr_pending_retires(void);
 
 /* Thread records allocated: about the most threads ever registered at
