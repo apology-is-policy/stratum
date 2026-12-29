@@ -340,7 +340,12 @@ out in its place is a few bytes long.
 
 Tests: `p9_serial_at_rest_keeps_nothing`, `p9_serial_small_ones_keep_no_big_one`,
 `p9_serial_busy_pays_for_no_wipe` and the same three of the pool's reader and of a
-worker (`test_9p_pool`).
+worker (`test_9p_pool`); `p9_pool_worker_that_never_waits_keeps_nothing`, with the
+next request in the queue each time; `p9_serial_a_request_cut_short_leaves_nothing` and the same
+of the pool; `p9_a_read_that_fails_leaves_nothing_in_the_frame` (`test_9p`). In
+`test_9p_pool` the server's own sources have a `free` that looks into what it is
+given (`tests/freed.h`; `26-fs-write-path.md`), so a request or an answer that is
+freed as it is fails these tests too.
 
 ### The CF-2a dispatch pool (per-connection worker pool)
 
