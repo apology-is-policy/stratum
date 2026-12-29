@@ -1373,12 +1373,28 @@ stm_status stm_extent_index_attach_dataset_index(stm_extent_index *idx,
 /*
  * The pool's data blocks that no extent record names: the chunks of COLD
  * data, which the content index has. An stm_extent_others_fn calls `name`,
- * with `to`, once for each replica of each: its first block, and the bytes in
- * it without their tag. It stops at an answer that is not STM_OK and gives
- * that back.
+ * with `to`, once for each replica of each: its first block, the bytes in it
+ * without their tag, and the hash by which COLD records name the chunk. It
+ * stops at an answer that is not STM_OK and gives that back.
  */
-typedef stm_status (*stm_extent_run_fn)(void *to, uint64_t paddr, uint64_t len);
+typedef stm_status (*stm_extent_run_fn)(void *to, uint64_t paddr, uint64_t len,
+                                        const uint8_t hash[STM_EXTENT_HASH_LEN]);
 typedef stm_status (*stm_extent_others_fn)(void *ctx, stm_extent_run_fn name, void *to);
+
+/*
+ * What contradicts what, for a pool that is only read. `places` counts the
+ * stretches of blocks that more than one write claims. `files` counts the
+ * files with a record that names a block of one, or with two extents that
+ * overlap; the first of them, by dataset and number, are in `named`. A place
+ * whose data only snapshots name has no file here.
+ */
+#define STM_EXTENT_CONFLICTS_NAMED 64u
+typedef struct {
+    uint64_t places;
+    uint64_t files;
+    uint32_t n;                 /* how many are in `named` */
+    struct { uint64_t dataset_id, ino; } named[STM_EXTENT_CONFLICTS_NAMED];
+} stm_extent_conflicts;
 
 /*
  * 9.7-impl-1c-v: mount-time validator. After every PRESENT dataset's
@@ -1408,19 +1424,27 @@ typedef stm_status (*stm_extent_others_fn)(void *ctx, stm_extent_run_fn name, vo
  * the pool's current_gen after the load. Every later walk of the index
  * leaves a damaged dataset out.
  *
+ * Records of trees that walked whole can break a cross-pool invariant, and
+ * then neither tree can be blamed. With `found` NULL, for a pool that is
+ * written, that is STM_ECORRUPT: the next free of one would give away what
+ * the other names. With `found`, for a pool that is only read, the check goes
+ * on, says there what contradicts what, and answers STM_OK: nothing is freed,
+ * and every block is checked by its tag as it is read, so a file whose block
+ * another write took does not read there (STM_EBADTAG). Where two extents of
+ * one file overlap, either may be what is read.
+ *
  * Returns STM_OK on a clean sweep (damaged datasets included);
- * STM_ECORRUPT when records of trees that walked whole break a
- * cross-pool invariant (neither tree can be blamed, so the pool is
- * refused); STM_ENOMEM when there is no memory for the check, which holds
- * 24 bytes for each replica of each HOT record and for each run of `others`;
- * a mark's own failure (STM_ENOMEM, STM_EBUSY); what `others` answers; any
- * other walk status; STM_EINVAL pre-attach. `others` runs first, without the
- * index's lock.
+ * STM_ECORRUPT as above; STM_ENOMEM when there is no memory for the check,
+ * which holds 24 bytes for each replica of each HOT record and for each run of
+ * `others`; a mark's own failure (STM_ENOMEM, STM_EBUSY); what `others`
+ * answers; any other walk status; STM_EINVAL pre-attach. `others` runs without
+ * the index's lock: first, and once more when there is something to name.
  */
 STM_MUST_USE
 stm_status stm_extent_index_mount_validate(stm_extent_index *idx, uint64_t devices,
                                            stm_extent_others_fn others,
-                                           void *others_ctx);
+                                           void *others_ctx,
+                                           stm_extent_conflicts *found);
 
 /*
  * Re-verify on a live index. Same shape as mount_validate but used as

@@ -2159,6 +2159,9 @@ static void say_why_mount_failed(const stm_stratumd_opts *opts, stm_status rc)
     if (rc == STM_ECORRUPT) {
         fprintf(stderr, "stratumd: %s is damaged: some of its records contradict each other or "
                         "cannot be read, so it is not served\n", opts->fs_path);
+        if (!opts->read_only)
+            fprintf(stderr, "stratumd: with --read-only it is served if they only contradict each "
+                            "other, and the files that this concerns are named\n");
         return;
     }
     if (rc != STM_EBADTAG && rc != STM_ENOTSUPPORTED) return;
@@ -2237,6 +2240,122 @@ static void say_damaged_datasets(const stm_stratumd_opts *opts, stm_fs *fs)
                     "delete its snapshots and write its id to the ctl file "
                     "datasets/<id>/destroy, and the next mount completes the "
                     "reconcile\n");
+}
+
+/* A directory that the walk for the paths came through, and by which. */
+typedef struct {
+    uint64_t ino;
+    size_t   up;                /* the place of its own directory in the list */
+    char    *name;
+} walked_dir;
+
+/* No more than so many: on a volume that somebody made, a directory can be in itself. */
+#define WALKED_MAX ((size_t)1 << 20)
+typedef struct {
+    walked_dir *d;
+    size_t      n, cap;
+} walked;
+
+static bool walked_add(walked *w, uint64_t ino, size_t up, const uint8_t *name, size_t len)
+{
+    if (w->n == WALKED_MAX) return false;
+    if (w->n == w->cap) {
+        const size_t nc = w->cap ? w->cap * 2u : 64u;
+        walked_dir *nd = realloc(w->d, nc * sizeof *nd);
+        if (!nd) return false;
+        w->d = nd;
+        w->cap = nc;
+    }
+    char *own = malloc(len + 1u);
+    if (!own) return false;
+    for (size_t i = 0; i < len; i++)        /* a name goes to a terminal, or into a log */
+        own[i] = name[i] < 0x20u || name[i] == 0x7Fu ? '?' : (char)name[i];
+    own[len] = '\0';
+    w->d[w->n++] = (walked_dir){ .ino = ino, .up = up, .name = own };
+    return true;
+}
+
+static void say_path_of(const walked *w, size_t at)
+{
+    size_t up[64], n = 0;
+    for (; at != 0 && n < sizeof up / sizeof up[0]; at = w->d[at].up) up[n++] = at;
+    if (at != 0) fputs("/...", stderr);
+    while (n != 0) fprintf(stderr, "/%s", w->d[up[--n]].name);
+}
+
+/* One line for each file of `c` from `from` up to `to`, all of dataset `ds`: its path, the
+ * first that the directories give, or its number where none does (a file removed while it was
+ * open, a dataset whose directories do not read). */
+static void say_conflicting_files(stm_fs *fs, uint64_t ds, const char *ds_name,
+                                  const stm_extent_conflicts *c, uint32_t from, uint32_t to)
+{
+    bool said[STM_EXTENT_CONFLICTS_NAMED] = { false };
+    uint32_t left = to - from;
+    walked w = { NULL, 0, 0 };
+    static stm_fs_dirent_entry e[64];       /* the daemon starts in one thread */
+    bool room = walked_add(&w, 1u, 0, (const uint8_t *)"", 0);
+    for (size_t at = 0; room && left != 0 && at < w.n; at++) {
+        uint64_t cursor = 0;
+        for (size_t got = 1; room && left != 0 && got != 0;) {
+            if (stm_fs_readdir(fs, ds, w.d[at].ino, w.d[w.d[at].up].ino, STM_FS_READDIR_FLAG_NO_DOTS,
+                               &cursor, e, sizeof e / sizeof e[0], &got) != STM_OK)
+                break;
+            for (size_t i = 0; room && i < got; i++) {
+                if (e[i].child_type == STM_DT_DIR) {
+                    room = walked_add(&w, e[i].child_ino, at, e[i].name, e[i].name_len);
+                    continue;
+                }
+                for (uint32_t k = from; k < to; k++) {
+                    if (said[k] || c->named[k].ino != e[i].child_ino) continue;
+                    room = walked_add(&w, 0, at, e[i].name, e[i].name_len);
+                    if (!room) break;
+                    fprintf(stderr, "stratumd:   %s: ", ds_name);
+                    say_path_of(&w, --w.n);
+                    fputc('\n', stderr);
+                    free(w.d[w.n].name);
+                    said[k] = true;
+                    left--;
+                }
+            }
+        }
+    }
+    for (uint32_t k = from; k < to; k++)
+        if (!said[k])
+            fprintf(stderr, "stratumd:   %s: file number %llu, whose name was not found\n", ds_name,
+                    (unsigned long long)c->named[k].ino);
+    for (size_t i = 0; i < w.n; i++) free(w.d[i].name);
+    free(w.d);
+}
+
+/* A read-only mount goes on over records that contradict each other: which files they are of. */
+static void say_conflicts(const stm_stratumd_opts *opts, stm_fs *fs)
+{
+    const stm_extent_conflicts *c = stm_fs_conflicts(fs);
+    if (c->places == 0 && c->files == 0) return;
+    fprintf(stderr, "stratumd: %s is damaged: some of its records contradict each other. It is "
+                    "served read-only, and every file not named here is whole\n", opts->fs_path);
+    if (c->files == 0)
+        fprintf(stderr, "stratumd: no file has a part in it: %llu place(s) of data that only "
+                        "snapshots name\n", (unsigned long long)c->places);
+    else
+        fprintf(stderr, "stratumd: %llu file(s) may be old in part, or not read there:\n",
+                (unsigned long long)c->files);
+    damaged_list l = { NULL, 0, 0 };
+    if (stm_fs_dataset_iter(fs, collect_entry, &l) != STM_OK) l.n = 0;
+    for (uint32_t at = 0, to; at < c->n; at = to) {
+        const uint64_t ds = c->named[at].dataset_id;
+        for (to = at + 1u; to < c->n && c->named[to].dataset_id == ds; to++) {}
+        char name[sizeof l.e->name + 32u];
+        snprintf(name, sizeof name, "dataset %llu", (unsigned long long)ds);
+        for (size_t i = 0; i < l.n; i++)
+            if (l.e[i].id == ds)
+                snprintf(name, sizeof name, "dataset %llu (%.*s)", (unsigned long long)ds,
+                         (int)l.e[i].name_len, (const char *)l.e[i].name);
+        say_conflicting_files(fs, ds, name, c, at, to);
+    }
+    free(l.e);
+    if (c->files > c->n)
+        fprintf(stderr, "stratumd:   and %llu more\n", (unsigned long long)(c->files - c->n));
 }
 
 /* A bootstrap reconcile that did not complete swept nothing: whatever
@@ -2404,6 +2523,7 @@ static stm_status stratumd_run_locked(const stm_stratumd_opts *opts, const int *
         return rc;
     }
     say_damaged_datasets(opts, fs);
+    say_conflicts(opts, fs);
     say_reconcile(opts, fs);
 
     int      backlog = opts->backlog > 0 ? opts->backlog

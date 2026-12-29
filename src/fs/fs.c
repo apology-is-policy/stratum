@@ -16445,6 +16445,11 @@ size_t stm_fs_damaged_count(stm_fs *fs)
     return fs ? stm_sync_damaged_count(fs->sync) : 0u;
 }
 
+const stm_extent_conflicts *stm_fs_conflicts(const stm_fs *fs)
+{
+    return fs ? stm_sync_conflicts(fs->sync) : NULL;
+}
+
 stm_status stm_fs_reconcile_status(stm_fs *fs)
 {
     return fs ? stm_sync_reconcile_status(fs->sync) : STM_EINVAL;
