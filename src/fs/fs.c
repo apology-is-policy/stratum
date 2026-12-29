@@ -3017,6 +3017,7 @@ stm_status stm_fs_mount(const char *path,
     memset(&popts, 0, sizeof popts);
     popts.pool_uuid[0] = stm_load_le64(peek_ub.ub_pool_uuid[0]);
     popts.pool_uuid[1] = stm_load_le64(peek_ub.ub_pool_uuid[1]);
+    popts.read_only    = opts->read_only;
     popts.device_count = peek_device_count;
     for (size_t i = 0; i < peek_device_count; i++) {
         popts.devices[i] = peek_devs[i];

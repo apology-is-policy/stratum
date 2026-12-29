@@ -2209,6 +2209,37 @@ STM_TEST(ex_validate_leaves_out_what_a_damaged_tree_said) {
     }
 }
 
+/* A tree that read whole for the check and does not read again for the names is damaged too, and
+ * names nothing: not in the count either. The trees before and behind it do. */
+STM_TEST(ex_a_tree_that_fails_the_second_walk_names_nothing) {
+    static const unsigned nth[] = { 0u, 5u, 8u };       /* of its four records, walked twice */
+    for (unsigned leg = 0; leg < 3u; leg++) {
+        stm_extent_index *idx = ex_test_idx(5);
+        const stm_extent_record rs[] = {
+            ex_lone(2u, 1u, 0u, 100u, 5u),      ex_lone(2u, 2u, 0u, 110u, 5u),
+            ex_lone(3u, 1u, 0u, 101u, 5u),      ex_lone(3u, 2u, 0u, 120u, 5u),
+            ex_lone(3u, 2u, 2048u, 130u, 5u),   ex_lone(3u, 3u, 0u, 140u, 5u),
+            ex_lone(4u, 1u, 0u, 150u, 5u),      ex_lone(5u, 1u, 0u, 111u, 5u),
+        };
+        for (size_t i = 0; i < sizeof rs / sizeof rs[0]; i++)
+            STM_ASSERT_OK(stm_extent_put_for_test(idx, &rs[i]));
+        if (nth[leg] != 0) stm_extent_fail_walk_at_for_test(3u, nth[leg], STM_ECORRUPT);
+        stm_extent_conflicts got;
+        STM_ASSERT_OK(stm_extent_index_mount_validate(idx, UINT64_MAX, NULL, NULL, &got));
+        STM_ASSERT_EQ(stm_dataset_index_damaged(ex_g_fx_ds_idx, 3u), leg != 0);
+        static const uint64_t want[] = { 2, 1, 2, 2, 3, 1, 3, 2, 5, 1 };
+        STM_ASSERT_EQ(got.places, (uint64_t)2);
+        STM_ASSERT_EQ(got.files, leg == 0 ? (uint64_t)5 : (uint64_t)3);
+        STM_ASSERT_EQ(got.n, leg == 0 ? 5u : 3u);
+        for (unsigned i = 0; i < got.n && i < 5u; i++) {
+            const uint64_t *w = &want[2u * (leg != 0 && i == 2u ? 4u : i)];
+            STM_ASSERT_EQ(got.named[i].dataset_id, w[0]);
+            STM_ASSERT_EQ(got.named[i].ino, w[1]);
+        }
+        ex_test_idx_close(idx);
+    }
+}
+
 /* A record that a mount would refuse is not written: a serial past the six bytes it has, a
  * cold record with a serial or with blocks. */
 STM_TEST(ex_put_refuses_a_serial_that_is_no_records) {

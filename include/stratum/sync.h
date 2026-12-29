@@ -1547,9 +1547,9 @@ size_t     stm_sync_damaged_count(stm_sync *s);
 
 /*
  * What this open found that contradicts itself (stm_extent_index_mount_validate).
- * Only an open of a read-only pool goes on over that, so for any other, and
- * for a sound pool, every count is 0. Written before the open returns and
- * never after: no lock. NULL for a NULL `s`.
+ * Only an open for which no device takes writes goes on over that, so for any
+ * other, and for a sound pool, every count is 0. Written before the open
+ * returns and never after: no lock. NULL for a NULL `s`.
  */
 const stm_extent_conflicts *stm_sync_conflicts(const stm_sync *s);
 

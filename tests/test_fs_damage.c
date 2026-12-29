@@ -13,6 +13,7 @@
 #include <stratum/bootstrap.h>
 #include <stratum/btree_engine.h>
 #include <stratum/cas.h>
+#include <stratum/cas_testing.h>
 #include <stratum/dataset.h>
 #include <stratum/extent.h>
 #include <stratum/extent_testing.h>
@@ -922,6 +923,9 @@ static void dmg_mounts_of(bool sound, uint64_t ds, uint64_t whole, const uint8_t
         STM_ASSERT_EQ(ms, sound || read_only ? STM_OK : STM_ECORRUPT);
         STM_ASSERT((fs != NULL) == (sound || read_only));
         if (!fs) continue;
+        /* The pool of a read-only mount takes no change of its devices either. */
+        if (read_only)
+            STM_ASSERT_ERR(stm_pool_begin_evacuation(stm_fs_pool(fs), 0, 0), STM_EROFS);
         STM_ASSERT_EQ(stm_fs_damaged_count(fs), 0u);
         const stm_extent_conflicts *c = stm_fs_conflicts(fs);
         STM_ASSERT_EQ(c->places, sound ? 0u : 1u);
@@ -984,7 +988,8 @@ STM_TEST(fs_two_files_whose_runs_overlap_do_not_mount) { dmg_one_block_in_two_fi
 
 /* A chunk of cold data has blocks as a file has them. A file's record is moved on to one of
  * a chunk's, or a second chunk has one of them in its second replica. */
-enum { DMG_CHUNKS_APART, DMG_FILE_ON_ITS_FIRST, DMG_FILE_ON_ITS_SECOND, DMG_CHUNK_ON_ITS_SECOND };
+enum { DMG_CHUNKS_APART, DMG_FILE_ON_ITS_FIRST, DMG_FILE_ON_ITS_SECOND, DMG_CHUNK_ON_ITS_FIRST,
+       DMG_CHUNK_ON_ITS_SECOND };
 
 static void dmg_one_block_in_a_chunk_too(int how)
 {
@@ -1030,6 +1035,8 @@ static void dmg_one_block_in_a_chunk_too(int how)
     memset(hash, 0x5A, sizeof hash);
     raw_claim_stores(fs, 4u, 0u, 0u);
     STM_ASSERT_OK(stm_cas_insert(cas, hash, second, 2u, 4096u, chunk.gen));
+    if (how == DMG_CHUNK_ON_ITS_FIRST)              /* which no insert takes */
+        STM_ASSERT_OK(stm_cas_move_for_test(cas, hash, 1u, chunk.paddrs[0]));
     STM_ASSERT_OK(stm_fs_commit(fs));
     STM_ASSERT_OK(stm_fs_unmount(fs));
 
@@ -1045,6 +1052,7 @@ static void dmg_one_block_in_a_chunk_too(int how)
 STM_TEST(fs_a_file_and_chunks_on_blocks_of_their_own_mount) { dmg_one_block_in_a_chunk_too(DMG_CHUNKS_APART); }
 STM_TEST(fs_a_file_on_a_chunks_first_block_does_not_mount) { dmg_one_block_in_a_chunk_too(DMG_FILE_ON_ITS_FIRST); }
 STM_TEST(fs_a_file_on_a_chunks_second_block_does_not_mount) { dmg_one_block_in_a_chunk_too(DMG_FILE_ON_ITS_SECOND); }
+STM_TEST(fs_two_chunks_on_one_first_block_do_not_mount) { dmg_one_block_in_a_chunk_too(DMG_CHUNK_ON_ITS_FIRST); }
 STM_TEST(fs_two_chunks_whose_runs_overlap_do_not_mount) { dmg_one_block_in_a_chunk_too(DMG_CHUNK_ON_ITS_SECOND); }
 
 STM_TEST_MAIN("fs_damage")
