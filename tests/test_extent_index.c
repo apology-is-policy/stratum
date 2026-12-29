@@ -833,7 +833,7 @@ STM_TEST(ex_a_lookup_reads_what_lies_near_its_offset) {
     for (uint64_t f = 0; f < 2u; f++)
         for (uint64_t i = 0; i < RECORDS; i++)
             STM_ASSERT_OK(EX_WRITE1(idx, 1, f + 1u, i * LEN[f], LEN[f],
-                                    1u + f * RECORDS + i, 0));
+                                    1u + (f * RECORDS + i) * 64u, 0));
     ex_commit_tree(1u);
     stm_extent_conflicts none;                  /* sound: a mount that is only read is like any */
     STM_ASSERT_OK(stm_extent_index_mount_validate(idx, UINT64_MAX, NULL, NULL, &none));
