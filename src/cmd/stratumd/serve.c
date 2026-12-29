@@ -2242,62 +2242,100 @@ static void say_damaged_datasets(const stm_stratumd_opts *opts, stm_fs *fs)
                     "reconcile\n");
 }
 
-/* A directory that the walk for the paths came through, and by which. */
+/* A line of text for a terminal or a log, with names in it that somebody else chose: what is a
+ * control character there is a '?' here. One that is too long ends in dots. */
+typedef struct {
+    char   s[1024];
+    size_t n;
+} said_line;
+
+static void line_add(said_line *l, const uint8_t *b, size_t len)
+{
+    for (size_t i = 0; i < len; i++) {
+        if (l->n == sizeof l->s - 4u) {
+            memcpy(l->s + l->n, "...", 4u);
+            return;
+        }
+        const bool c1 = b[i] == 0xC2u && i + 1u < len && b[i + 1u] >= 0x80u && b[i + 1u] < 0xA0u;
+        l->s[l->n++] = b[i] < 0x20u || b[i] == 0x7Fu || c1 ? '?' : (char)b[i];
+        l->s[l->n] = '\0';
+        if (c1) i++;
+    }
+}
+
+/* A directory that the walk for the paths came to, and by which other. */
 typedef struct {
     uint64_t ino;
     size_t   up;                /* the place of its own directory in the list */
-    char    *name;
+    uint8_t *name;
+    size_t   len;
 } walked_dir;
 
-/* No more than so many: on a volume that somebody made, a directory can be in itself. */
-#define WALKED_MAX ((size_t)1 << 20)
+/* Each once: on a volume that somebody made, a directory can be in itself, or in many. */
 typedef struct {
     walked_dir *d;
     size_t      n, cap;
+    size_t     *at;             /* 2 * cap places by a directory's number: its place in d, plus one */
 } walked;
+
+static size_t *walked_place(size_t *at, size_t places, const walked_dir *d, uint64_t ino)
+{
+    size_t h = (size_t)((ino * UINT64_C(0x9E3779B97F4A7C15)) >> 32) & (places - 1u);
+    while (at[h] != 0 && d[at[h] - 1u].ino != ino) h = (h + 1u) & (places - 1u);
+    return &at[h];
+}
 
 static bool walked_add(walked *w, uint64_t ino, size_t up, const uint8_t *name, size_t len)
 {
-    if (w->n == WALKED_MAX) return false;
+    if (w->n != 0 && *walked_place(w->at, w->cap * 2u, w->d, ino) != 0) return true;
     if (w->n == w->cap) {
         const size_t nc = w->cap ? w->cap * 2u : 64u;
         walked_dir *nd = realloc(w->d, nc * sizeof *nd);
         if (!nd) return false;
         w->d = nd;
+        size_t *na = calloc(nc * 2u, sizeof *na);
+        if (!na) return false;
+        for (size_t i = 0; i < w->n; i++) *walked_place(na, nc * 2u, nd, nd[i].ino) = i + 1u;
+        free(w->at);
+        w->at = na;
         w->cap = nc;
     }
-    char *own = malloc(len + 1u);
+    uint8_t *own = malloc(len + 1u);
     if (!own) return false;
-    for (size_t i = 0; i < len; i++)        /* a name goes to a terminal, or into a log */
-        own[i] = name[i] < 0x20u || name[i] == 0x7Fu ? '?' : (char)name[i];
-    own[len] = '\0';
-    w->d[w->n++] = (walked_dir){ .ino = ino, .up = up, .name = own };
+    memcpy(own, name, len);
+    w->d[w->n] = (walked_dir){ .ino = ino, .up = up, .name = own, .len = len };
+    *walked_place(w->at, w->cap * 2u, w->d, ino) = ++w->n;
     return true;
 }
 
-static void say_path_of(const walked *w, size_t at)
+static void line_add_path(said_line *l, const walked *w, size_t at)
 {
     size_t up[64], n = 0;
     for (; at != 0 && n < sizeof up / sizeof up[0]; at = w->d[at].up) up[n++] = at;
-    if (at != 0) fputs("/...", stderr);
-    while (n != 0) fprintf(stderr, "/%s", w->d[up[--n]].name);
+    if (at != 0) line_add(l, (const uint8_t *)"/...", 4u);
+    while (n != 0) {
+        const walked_dir *d = &w->d[up[--n]];
+        line_add(l, (const uint8_t *)"/", 1u);
+        line_add(l, d->name, d->len);
+    }
 }
 
-/* One line for each file of `c` from `from` up to `to`, all of dataset `ds`: its path, the
- * first that the directories give, or its number where none does (a file removed while it was
- * open, a dataset whose directories do not read). */
-static void say_conflicting_files(stm_fs *fs, uint64_t ds, const char *ds_name,
-                                  const stm_extent_conflicts *c, uint32_t from, uint32_t to)
+/* One line for each file of `c` from `from` up to `to`, all of the dataset that `ds` is a line
+ * about: its path, the first that the directories give, or its number where none does (a file
+ * removed while it was open, a dataset whose directories do not read). */
+static void say_conflicting_files(stm_fs *fs, const said_line *ds, const stm_extent_conflicts *c,
+                                  uint32_t from, uint32_t to)
 {
+    const uint64_t id = c->named[from].dataset_id;
     bool said[STM_EXTENT_CONFLICTS_NAMED] = { false };
     uint32_t left = to - from;
-    walked w = { NULL, 0, 0 };
+    walked w = { NULL, 0, 0, NULL };
     static stm_fs_dirent_entry e[64];       /* the daemon starts in one thread */
     bool room = walked_add(&w, 1u, 0, (const uint8_t *)"", 0);
     for (size_t at = 0; room && left != 0 && at < w.n; at++) {
         uint64_t cursor = 0;
         for (size_t got = 1; room && left != 0 && got != 0;) {
-            if (stm_fs_readdir(fs, ds, w.d[at].ino, w.d[w.d[at].up].ino, STM_FS_READDIR_FLAG_NO_DOTS,
+            if (stm_fs_readdir(fs, id, w.d[at].ino, w.d[w.d[at].up].ino, STM_FS_READDIR_FLAG_NO_DOTS,
                                &cursor, e, sizeof e / sizeof e[0], &got) != STM_OK)
                 break;
             for (size_t i = 0; room && i < got; i++) {
@@ -2307,12 +2345,11 @@ static void say_conflicting_files(stm_fs *fs, uint64_t ds, const char *ds_name,
                 }
                 for (uint32_t k = from; k < to; k++) {
                     if (said[k] || c->named[k].ino != e[i].child_ino) continue;
-                    room = walked_add(&w, 0, at, e[i].name, e[i].name_len);
-                    if (!room) break;
-                    fprintf(stderr, "stratumd:   %s: ", ds_name);
-                    say_path_of(&w, --w.n);
-                    fputc('\n', stderr);
-                    free(w.d[w.n].name);
+                    said_line l = *ds;
+                    line_add_path(&l, &w, at);
+                    line_add(&l, (const uint8_t *)"/", 1u);
+                    line_add(&l, e[i].name, e[i].name_len);
+                    fprintf(stderr, "stratumd:   %s\n", l.s);
                     said[k] = true;
                     left--;
                 }
@@ -2321,10 +2358,11 @@ static void say_conflicting_files(stm_fs *fs, uint64_t ds, const char *ds_name,
     }
     for (uint32_t k = from; k < to; k++)
         if (!said[k])
-            fprintf(stderr, "stratumd:   %s: file number %llu, whose name was not found\n", ds_name,
+            fprintf(stderr, "stratumd:   %sfile number %llu, whose name was not found\n", ds->s,
                     (unsigned long long)c->named[k].ino);
     for (size_t i = 0; i < w.n; i++) free(w.d[i].name);
     free(w.d);
+    free(w.at);
 }
 
 /* A read-only mount goes on over records that contradict each other: which files they are of. */
@@ -2332,30 +2370,34 @@ static void say_conflicts(const stm_stratumd_opts *opts, stm_fs *fs)
 {
     const stm_extent_conflicts *c = stm_fs_conflicts(fs);
     if (c->places == 0 && c->files == 0) return;
-    fprintf(stderr, "stratumd: %s is damaged: some of its records contradict each other. It is "
-                    "served read-only, and every file not named here is whole\n", opts->fs_path);
+    fprintf(stderr, "stratumd: %s is damaged: some of its records contradict each other, so it "
+                    "is served read-only\n", opts->fs_path);
     if (c->files == 0)
         fprintf(stderr, "stratumd: no file has a part in it: %llu place(s) of data that only "
                         "snapshots name\n", (unsigned long long)c->places);
     else
-        fprintf(stderr, "stratumd: %llu file(s) may be old in part, or not read there:\n",
-                (unsigned long long)c->files);
+        fprintf(stderr, "stratumd: %llu file(s) may be old in part, or not read there; no other "
+                        "file has a part in it:\n", (unsigned long long)c->files);
     damaged_list l = { NULL, 0, 0 };
     if (stm_fs_dataset_iter(fs, collect_entry, &l) != STM_OK) l.n = 0;
     for (uint32_t at = 0, to; at < c->n; at = to) {
-        const uint64_t ds = c->named[at].dataset_id;
-        for (to = at + 1u; to < c->n && c->named[to].dataset_id == ds; to++) {}
-        char name[sizeof l.e->name + 32u];
-        snprintf(name, sizeof name, "dataset %llu", (unsigned long long)ds);
+        const uint64_t id = c->named[at].dataset_id;
+        for (to = at + 1u; to < c->n && c->named[to].dataset_id == id; to++) {}
+        said_line ds;
+        ds.n = (size_t)snprintf(ds.s, sizeof ds.s, "dataset %llu", (unsigned long long)id);
         for (size_t i = 0; i < l.n; i++)
-            if (l.e[i].id == ds)
-                snprintf(name, sizeof name, "dataset %llu (%.*s)", (unsigned long long)ds,
-                         (int)l.e[i].name_len, (const char *)l.e[i].name);
-        say_conflicting_files(fs, ds, name, c, at, to);
+            if (l.e[i].id == id && l.e[i].name_len != 0) {   /* the first one has none */
+                line_add(&ds, (const uint8_t *)" (", 2u);
+                line_add(&ds, l.e[i].name, l.e[i].name_len);
+                line_add(&ds, (const uint8_t *)")", 1u);
+            }
+        line_add(&ds, (const uint8_t *)": ", 2u);
+        say_conflicting_files(fs, &ds, c, at, to);
     }
     free(l.e);
     if (c->files > c->n)
-        fprintf(stderr, "stratumd:   and %llu more\n", (unsigned long long)(c->files - c->n));
+        fprintf(stderr, "stratumd:   and %llu more, not named here\n",
+                (unsigned long long)(c->files - c->n));
 }
 
 /* A bootstrap reconcile that did not complete swept nothing: whatever

@@ -35,6 +35,7 @@
  *                                   for _gc.
  */
 #include <stratum/cas.h>
+#include <stratum/cas_testing.h>
 
 #include <stratum/block.h>
 #include <stratum/bootstrap.h>
@@ -316,6 +317,22 @@ stm_status stm_cas_insert(stm_cas_index *idx,
     must_unlock(&idx->lock);
     return STM_OK;
 }
+
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+stm_status stm_cas_move_for_test(stm_cas_index *idx, const uint8_t content_hash[STM_CAS_HASH_LEN],
+                                 uint8_t replica, uint64_t paddr) {
+    if (!idx || !content_hash) return STM_EINVAL;
+    must_lock(&idx->lock);
+    const ptrdiff_t i = find_by_hash_locked(idx, content_hash);
+    const bool has = i >= 0 && replica < idx->records[i].n_replicas;
+    if (has) {
+        idx->records[i].paddrs[replica] = paddr;
+        stm_tree_image_touch(&idx->image, content_hash);
+    }
+    must_unlock(&idx->lock);
+    return has ? STM_OK : STM_ENOENT;
+}
+#endif
 
 stm_status stm_cas_ref(stm_cas_index *idx,
                         const uint8_t content_hash[STM_CAS_HASH_LEN]) {

@@ -17,11 +17,16 @@
 
 #include <stratum/9p.h>
 #include <stratum/block.h>
+#include <stratum/dirent.h>
+#include <stratum/extent.h>
+#include <stratum/extent_testing.h>
 #include <stratum/fs.h>
+#include <stratum/fs_testing.h>
 #include <stratum/inode.h>
 #include <stratum/listen.h>
 #include <stratum/stratumd.h>
 #include <stratum/super.h>
+#include <stratum/sync.h>
 #include <stratum/types.h>
 
 #include <errno.h>
@@ -1083,6 +1088,106 @@ static void stratumd_stderr_of(failing_run *r, const char *what,
     }
     if (pc == 0) pthread_join(tid, NULL);
     *rc = r->rc;
+}
+
+/* A volume whose records contradict each other: a start to write refuses and says how it can be
+ * served; a read-only one names the files, each by one path on a line of its own, whatever is in
+ * its name, how deep it is and how long, one that no directory has by its number, and is done
+ * though a directory is in itself.
+ * (The run ends there: its socket's directory is not there.) */
+STM_TEST(p9_socket_stratumd_names_the_files_of_records_that_contradict) {
+    make_tmp("9p_sock_twice");
+    stm_fs_format_opts fo = default_format_opts();
+    STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fo));
+    stm_fs_mount_opts mo = rw_mount_opts();
+    stm_fs *fs = NULL;
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mo, &fs));
+    if (!fs) return;
+#define NAME(s) (const uint8_t *)(s), (uint8_t)(sizeof(s) - 1u)
+    enum { SOUND = 5, FILES };
+    uint64_t a, b, up, ino[FILES];
+    STM_ASSERT_OK(stm_fs_mkdir(fs, 1, 1, NAME("a"), 0755u, 0, 0, &a));
+    STM_ASSERT_OK(stm_fs_mkdir(fs, 1, a, NAME("b"), 0755u, 0, 0, &b));
+    STM_ASSERT_OK(stm_fs_create_file(fs, 1, b, NAME("one"), 0644u, 0, 0, &ino[0]));
+    STM_ASSERT_OK(stm_fs_create_file(fs, 1, a, NAME("tw\x1b[31mo\xc2\x9b\xc3\xa9"), 0644u, 0, 0, &ino[1]));
+    STM_ASSERT_OK(stm_fs_create_file(fs, 1, 1, NAME("three"), 0644u, 0, 0, &ino[2]));
+    static uint8_t name[255];
+    memset(name, 'n', sizeof name);
+    up = 1;
+    for (int i = 0; i < 70; i++) STM_ASSERT_OK(stm_fs_mkdir(fs, 1, up, name, 1, 0755u, 0, 0, &up));
+    STM_ASSERT_OK(stm_fs_create_file(fs, 1, up, NAME("deep"), 0644u, 0, 0, &ino[3]));
+    up = 1;
+    for (int i = 0; i < 4; i++) STM_ASSERT_OK(stm_fs_mkdir(fs, 1, up, name, 255, 0755u, 0, 0, &up));
+    STM_ASSERT_OK(stm_fs_create_file(fs, 1, up, NAME("long"), 0644u, 0, 0, &ino[4]));
+    STM_ASSERT_OK(stm_fs_create_file(fs, 1, 1, NAME("sound"), 0644u, 0, 0, &ino[SOUND]));
+    static uint8_t data[4096];
+    for (int i = 0; i < FILES; i++) {
+        memset(data, 'a' + i, sizeof data);
+        STM_ASSERT_OK(stm_fs_write(fs, 1, ino[i], 0, data, sizeof data));
+        STM_ASSERT_OK(stm_fs_commit(fs));
+    }
+    stm_sync *sync = stm_fs_sync_for_test(fs);
+    stm_extent_index *idx = stm_sync_extent_index(sync);
+    stm_extent_record one, r;
+    STM_ASSERT_OK(stm_extent_lookup_at(idx, 1, ino[0], 0, &one));
+    raw_claim(fs, 1, 8u, 8u);
+    for (int i = 1; i < SOUND; i++) {
+        STM_ASSERT_OK(stm_extent_lookup_at(idx, 1, ino[i], 0, &r));
+        r.paddrs[0] = one.paddrs[0];
+        STM_ASSERT_OK(stm_extent_put_for_test(idx, &r));
+    }
+    r.ino = ino[SOUND] + 1000u;
+    STM_ASSERT_OK(stm_extent_put_for_test(idx, &r));
+    STM_ASSERT_OK(stm_dirent_alloc(stm_sync_dirent_index(sync), 1, b, NAME("round"), a, 1u, STM_DT_DIR));
+#undef NAME
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+
+    static char err[65536];
+    char nowhere[sizeof g_tmp_path + 16], number[64], deep[160], longer[1200];
+    size_t at = (size_t)snprintf(deep, sizeof deep, ": /...");
+    for (int i = 0; i < 64; i++) at += (size_t)snprintf(deep + at, sizeof deep - at, "/n");
+    snprintf(deep + at, sizeof deep - at, "/deep\n");
+    at = (size_t)snprintf(longer, sizeof longer, ": ");
+    for (int i = 0; i < 4; i++) {
+        longer[at++] = '/';
+        memset(longer + at, 'n', 255);
+        at += 255;
+    }
+    /* A line takes 1020 bytes, what it is about among them. */
+    snprintf(longer + 1020u - strlen("dataset 1"), 8, "...\n");
+    snprintf(nowhere, sizeof nowhere, "%s.none/fs.sock", g_tmp_path);
+    snprintf(number, sizeof number, ": file number %llu, whose name was not found\n",
+             (unsigned long long)(ino[SOUND] + 1000u));
+    for (int read_only = 0; read_only < 2; read_only++) {
+        atomic_bool stop;
+        atomic_init(&stop, false);
+        failing_run f;
+        memset(&f.opts, 0, sizeof f.opts);
+        f.opts.fs_path      = g_tmp_path;
+        f.opts.keyfile_path = g_key_path;
+        f.opts.socket_path  = nowhere;
+        f.opts.stop_flag    = &stop;
+        f.opts.read_only    = read_only;
+        stm_status rc = STM_OK;
+        stratumd_stderr_of(&f, read_only ? "read-only" : "to write", &rc, err, sizeof err);
+        printf("  rc %d, stderr: %s", (int)rc, err);
+        STM_ASSERT_EQ((int)rc, (int)(read_only ? STM_EBACKEND : STM_ECORRUPT));
+        STM_ASSERT_EQ(strstr(err, "stratumd: with --read-only it is served") != NULL, !read_only);
+        STM_ASSERT_EQ(strstr(err, "stratumd: 6 file(s) may be old in part") != NULL, (bool)read_only);
+        const char *const line[] = { ": /a/b/one\n", ": /a/tw?[31mo?\xc3\xa9\n", ": /three\n",
+                                     deep, longer, number };
+        for (size_t i = 0; i < sizeof line / sizeof line[0]; i++) {
+            const char *const there = strstr(err, line[i]);
+            STM_ASSERT_EQ(there != NULL, (bool)read_only);
+            if (there) STM_ASSERT(strstr(there + 1, line[i]) == NULL);
+        }
+        STM_ASSERT(strstr(err, "sound") == NULL);
+        STM_ASSERT(strstr(err, "more, not named") == NULL);
+        STM_ASSERT(strchr(err, 0x1b) == NULL);
+    }
+    unlink(g_tmp_path);
+    unlink(g_key_path);
 }
 
 /* Every uberblock of the pool at g_tmp_path naming `cipher`. */

@@ -5092,8 +5092,7 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
                                                         sync_devices_asked(p),
                                                         sync_name_chunks,
                                                         s2->cas_idx,
-                                                        stm_pool_is_read_only(p)
-                                                            ? &s2->conflicts : NULL);
+                                                        writable ? NULL : &s2->conflicts);
         if (mv != STM_OK) { stm_sync_close(s2); return mv; }
 
         /* 9.7-impl-1c-ii / iii / iv (vi closes): the inode, dirent,

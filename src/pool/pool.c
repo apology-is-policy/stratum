@@ -560,8 +560,6 @@ const stm_pool_device *stm_pool_device_info(const stm_pool *p, uint16_t device_i
     return &p->devices[device_id];
 }
 
-bool stm_pool_is_read_only(const stm_pool *p) { return p && p->read_only; }
-
 const uint64_t *stm_pool_uuid(const stm_pool *p) {
     return p ? p->pool_uuid : NULL;
 }
