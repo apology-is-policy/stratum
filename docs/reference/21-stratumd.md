@@ -312,14 +312,35 @@ refuses the option.
 - A failed drain is tried again after 1, 2, 4, 8 and 16 intervals, and every 16
   from there. A failed commit wedges the pool. Nobody asked for that one, so an
   event says it (`periodic-commit: ends, ...`), and the thread commits no more.
-- The thread also finishes what a logout could not see wiped, because a reader
-  was pinned for longer than it waits (`32-decrypted-extent-cache.md`,
-  I-dcache-3). That goes on when it has ended committing.
+- The thread also finishes what a logout, or the destroy of a home, could not see
+  wiped, because a reader was pinned for longer than it waits
+  (`32-decrypted-extent-cache.md`, I-dcache-3). That goes on when it has ended committing.
 - With `--read-only` and in the provisioning mode the option is taken and does
   nothing: neither has a change that waits.
 
 Tests: `test_fs_commit_timer`; with a real daemon and a `kill -9`,
 `test_multi_stratumd_crash`.
+
+### What a connection keeps of its last requests
+
+A connection has frames that it keeps from one request to the next: the two of
+the serial loops (the file system's and `/ctl`'s), and in the pool the reader's
+buffer, its own answer and one answer for each worker. A connection may outlive a
+logout, so it keeps nothing of a home in them for long (`stratumd_frame`,
+`src/cmd/stratumd/fs_pool.h`): what a frame holds is wiped as soon as its answer
+is sent if that is 4 KiB at the most, and else 100 ms after it last held more,
+whether small requests come meanwhile or none. So a program that reads a file in
+big pieces pays for no wipe between two of them.
+Until 2026-12-29 a frame was wiped at the end of its connection alone, and then
+whole: 16 MiB of memory that nobody had touched for each `/ctl` connection.
+
+A frame knows how much of it was written (`used`); no more is wiped. A read that
+fails half way wipes what it had read itself (`h_read`), for the Rlerror that goes
+out in its place is a few bytes long.
+
+Tests: `p9_serial_at_rest_keeps_nothing`, `p9_serial_small_ones_keep_no_big_one`,
+`p9_serial_busy_pays_for_no_wipe` and the same three of the pool's reader and of a
+worker (`test_9p_pool`).
 
 ### The CF-2a dispatch pool (per-connection worker pool)
 

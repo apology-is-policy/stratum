@@ -163,7 +163,11 @@ heap; the copy that joined a run; the old room of a range that grew; what a
 trimmed head leaves behind. A logout drains the home, so none of it stays in
 here; until 2026-12-29 the shelf kept up to 24 of its buffers as they were
 (`dbuf_what_it_lets_go_of_is_wiped`). The write and read paths' own scratch
-buffers and the 9P server's frames are wiped the same way (`stm_ct_free`).
+buffers and the 9P server's frames are wiped too (`stm_ct_free`;
+`21-stratumd.md`, "What a connection keeps of its last requests"). A second test
+in `tests/test_dirty_buffer_nomem.c` looks at every allocation that the buffer
+frees, whole, with drains and allocations that fail in between
+(`dbuf_nothing_it_frees_has_a_files_bytes_in_it`).
 
 Insert **split-salvages** a partial overlap (the **Thylacine #342 fix**): the new
 write supersedes exactly

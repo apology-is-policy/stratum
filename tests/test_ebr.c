@@ -638,4 +638,36 @@ STM_TEST(ebr_settle_is_true_only_behind_the_last_destructor) {
     STM_ASSERT_EQ(pthread_join(t, NULL), 0);
 }
 
+static struct { pin_holder pin; pthread_t reader, other; } g_between;
+
+/* Between settle's two looks the reader that held the epoch back goes, and
+ * another thread moves it to where settle waits for it to be. */
+static void another_gets_there(void) {
+    stm_ebr_set_settled_hook_for_test(NULL);
+    atomic_store(&g_between.pin.leave, true);
+    STM_ASSERT_EQ(pthread_join(g_between.reader, NULL), 0);
+    STM_ASSERT_EQ(pthread_create(&g_between.other, NULL, advance_three_times, NULL), 0);
+    while (!atomic_load(&g_destroying)) usleep(200);
+}
+
+STM_TEST(ebr_settle_is_not_true_for_a_destructor_that_began_between_its_looks) {
+    reset_and_init();
+    atomic_store(&g_destroying, false);
+    atomic_store(&g_destroy_on, false);
+    memset(&g_between, 0, sizeof g_between);
+    const uint64_t epoch = retire_some(1, destroy_when_told);
+    (void)stm_ebr_try_advance();
+    /* Pinned here, the reader lets one more advance through and no other. */
+    STM_ASSERT_EQ(pthread_create(&g_between.reader, NULL, hold_a_pin, &g_between.pin), 0);
+    while (!atomic_load(&g_between.pin.pinned)) usleep(200);
+    stm_ebr_set_settled_hook_for_test(another_gets_there);
+    STM_ASSERT(!stm_ebr_settle(epoch, 0u));
+    STM_ASSERT(atomic_load(&g_destroying));              /* it did come between */
+    STM_ASSERT_EQ(atomic_load(&g_freed), 0);
+    atomic_store(&g_destroy_on, true);
+    STM_ASSERT(stm_ebr_settle(epoch, A_MINUTE));
+    STM_ASSERT_EQ(atomic_load(&g_freed), 1);
+    STM_ASSERT_EQ(pthread_join(g_between.other, NULL), 0);
+}
+
 STM_TEST_MAIN("ebr")

@@ -165,9 +165,9 @@ int stm_ebr_try_advance(void);
  * Free all that had been retired when stm_ebr_current_epoch() said `epoch`:
  * advance, and nap while a pinned reader holds that up, for `wait_ns` at the
  * longest (0: look once). True once it is freed, each destructor returned,
- * whichever thread ran it. False: a reader is pinned still, and some of it
- * waits for later advances, which nobody owes; the caller that must have it
- * gone calls again, with the same epoch. No lock keeps readers from holding
+ * whichever thread ran it. False: a reader is pinned still, or another thread
+ * is in the destructors, and some of it waits for later advances, which nobody
+ * owes; the caller that must have it gone calls again, with the same epoch. No lock keeps readers from holding
  * it up but one that each of them takes before it pins.
  *
  * The caller holds no pin of its own, which would never let it finish, and
@@ -182,7 +182,9 @@ bool stm_ebr_settle(uint64_t epoch, uint64_t wait_ns);
  * Drives try_advance a bounded number of rounds; ALWAYS safe (never
  * force-frees past a live reader, unlike stm_ebr_shutdown). Reclaims the
  * objects retired at a final close that would otherwise sit in the global
- * buckets until process exit. Does NOT free thread registrations.
+ * buckets until process exit. The rounds do not nap: beside a thread that is
+ * advancing itself they may all be over with nothing freed. Does NOT free
+ * thread registrations.
  */
 void stm_ebr_drain(void);
 

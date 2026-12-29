@@ -162,7 +162,8 @@ or threads are involved.
   before anybody can free it (a seam between a retire's two steps), and the
   count is exact again behind threads that retired and advanced at once.
 - `settle`: waits for a pinned reader and as long as it was told; gets there
-  among readers that come and go; is not true while a destructor runs.
+  among readers that come and go; is not true while a destructor runs, nor for
+  one that began between its look at the epoch and the one at the flag (a seam).
 - Nested-enter is UB, so tested indirectly by "enter without exit is
   still reaped at thread_free" (not actually supported; behavior is
   caller-beware).

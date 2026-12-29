@@ -599,6 +599,9 @@ struct stm_fs {
     atomic_uint fail_drains_skip;    /* drain writes run before it */
     _Atomic(uint64_t) fail_drains_ino;  /* 0: any inode's */
     atomic_uint timer_tries, timer_commits, timer_shut_out, timer_put_off, timer_left;
+    void (*_Atomic wiped_hook)(void *arg);
+    void *wiped_hook_arg;
+    _Atomic(uint64_t) wipe_wait_ns;  /* 0: FS_WIPE_WAIT_NS */
     atomic_int  fail_new_root;       /* stm_status, once */
     atomic_uint refuse_admits;       /* admissions to refuse, each once */
     atomic_uint refuse_spends;       /* the same of drains that claim anew */
@@ -5056,11 +5059,38 @@ static void fs_timer_left(stm_fs *fs)
     atomic_store(&fs->timer_left, n);
 }
 
+void stm_fs_set_wiped_hook_for_test(stm_fs *fs, void (*fn)(void *arg), void *arg)
+{
+    fs->wiped_hook_arg = arg;
+    atomic_store(&fs->wiped_hook, fn);
+}
+
+void stm_fs_set_wipe_wait_for_test(stm_fs *fs, uint64_t ns)
+{
+    atomic_store(&fs->wipe_wait_ns, ns);
+}
+
+static uint64_t fs_wipe_wait(stm_fs *fs)
+{
+    const uint64_t ns = atomic_load(&fs->wipe_wait_ns);
+    return ns != 0u ? ns : FS_WIPE_WAIT_NS;
+}
+
+static void fs_timer_wiped(stm_fs *fs)
+{
+    void (*fn)(void *) = atomic_load(&fs->wiped_hook);
+    if (fn) fn(fs->wiped_hook_arg);
+}
+
 #define FS_TIMER_COUNT(what) (void)atomic_fetch_add(&fs->what, 1u)
 #define FS_TIMER_LEFT(fs) fs_timer_left(fs)
+#define FS_TIMER_WIPED(fs) fs_timer_wiped(fs)
+#define FS_WIPE_WAIT(fs) fs_wipe_wait(fs)
 #else
 #define FS_TIMER_COUNT(what) (void)0
 #define FS_TIMER_LEFT(fs) (void)0
+#define FS_TIMER_WIPED(fs) (void)0
+#define FS_WIPE_WAIT(fs) FS_WIPE_WAIT_NS
 #endif
 
 /* Whether the change of `since` still waits for the timer. */
@@ -5156,6 +5186,7 @@ static void *fs_commit_timer_main(void *arg)
         if (epoch != 0u && stm_mono_ns() >= look) {
             pthread_mutex_unlock(&fs->admit_mu);
             const bool wiped = stm_ebr_settle(epoch, 0u);
+            if (wiped) FS_TIMER_WIPED(fs);
             pthread_mutex_lock(&fs->admit_mu);
             if (wiped && fs->wipe_epoch == epoch) fs->wipe_epoch = 0u;
             nap = wiped ? 0u : nap == 0u ? FS_WIPE_NAP_MIN_NS
@@ -16429,6 +16460,15 @@ static void fs_wipe_later(stm_fs *fs, uint64_t epoch)
     pthread_mutex_unlock(&fs->admit_mu);
 }
 
+/* Behind fs->global, which kept no reader from pinning: what a dataset's keys
+ * and the cleartext read under them were retired with is waited for, with no
+ * lock held, and left to the timer's thread if a reader stays longer. */
+static void fs_wipe_retired(stm_fs *fs)
+{
+    const uint64_t epoch = stm_ebr_current_epoch();
+    if (!stm_ebr_settle(epoch, FS_WIPE_WAIT(fs))) fs_wipe_later(fs, epoch);
+}
+
 stm_status stm_fs_evict_dek(stm_fs *fs, uint64_t dataset_id)
 {
     if (!fs) return STM_EINVAL;
@@ -16453,16 +16493,15 @@ stm_status stm_fs_evict_dek(stm_fs *fs, uint64_t dataset_id)
     }
     /* A wedged pool takes no write any more, so there the key goes without
      * the drain, and what is buffered of the dataset with it. */
-    if (s == STM_OK || wedged) s = stm_sync_evict_dek(fs->sync, dataset_id);
+    const bool evicts = s == STM_OK || wedged;
+    if (evicts) s = stm_sync_evict_dek(fs->sync, dataset_id);
     if (s == STM_OK && wedged)
         stm_dirty_buffer_drop_dataset(fs->dirty_buffer, dataset_id);
     stm_rwlock_unlock(&fs->global);
-    if (s != STM_OK) return s;
-    /* fs->global kept no reader from pinning, so what was retired is waited
-     * for, with no lock held. */
-    const uint64_t epoch = stm_ebr_current_epoch();
-    if (!stm_ebr_settle(epoch, FS_WIPE_WAIT_NS)) fs_wipe_later(fs, epoch);
-    return STM_OK;
+    /* Whatever it answered: with no memory for a map without the key it has
+     * let the cached cleartext go all the same. */
+    if (evicts) fs_wipe_retired(fs);
+    return s;
 }
 
 /* ========================================================================= */
@@ -17771,6 +17810,7 @@ stm_status stm_fs_destroy_dataset(stm_fs *fs, uint64_t dataset_id,
         free(view.v);
         fs_mark_wedged_locked(fs);
         stm_rwlock_unlock(&fs->global);
+        fs_wipe_retired(fs);
         return s;
     }
     rep.blocks_dropped = dr.hot_dropped;
@@ -17815,14 +17855,13 @@ stm_status stm_fs_destroy_dataset(stm_fs *fs, uint64_t dataset_id,
     if (s == STM_OK) s = fs_take_fail_next(&fs->destroy_commit_fail_next);
 #endif
     if (s == STM_OK) s = fs_sync_commit(fs);
-    if (s != STM_OK) {
-        fs_mark_wedged_locked(fs);
-        stm_rwlock_unlock(&fs->global);
-        return s;
-    }
+    if (s != STM_OK) fs_mark_wedged_locked(fs);
     stm_rwlock_unlock(&fs->global);
-    if (out) *out = rep;
-    return STM_OK;
+    /* The keys on the disk are gone, so the copies in RAM are the last that
+     * open the freed blocks. */
+    fs_wipe_retired(fs);
+    if (s == STM_OK && out) *out = rep;
+    return s;
 }
 
 stm_status stm_fs_set_dataset_pool_default(stm_fs *fs, stm_property prop,

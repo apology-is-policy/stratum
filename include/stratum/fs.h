@@ -2181,6 +2181,10 @@ typedef struct {
  * A failure after the first change wedges the fs (STM_EWEDGED after): no
  * change is durable until the last commit, so a remount finds the dataset
  * as the first commit left it. `out` (may be NULL) is filled on STM_OK.
+ *
+ * The keys in RAM and the cached cleartext are wiped when it returns, as by
+ * stm_fs_evict_dek, whose wait for a reader this shares. The caller is inside
+ * no EBR pin.
  */
 STM_MUST_USE
 stm_status stm_fs_destroy_dataset(stm_fs *fs, uint64_t dataset_id,
@@ -2300,10 +2304,13 @@ stm_status stm_fs_unmark_snapshot_compromised(stm_fs *fs, uint64_t dataset_id,
  * where that fails, its error is the answer. This operation is not a
  * commit barrier. On a wedged pool, which takes no write any more, the key
  * goes all the same and the dataset's buffered writes are dropped.
- * STM_OK: the key, the cached cleartext and the buffered one are wiped. A
- * reader of any dataset can hold the first two back while it is in the
+ * STM_OK: the key, the cached cleartext and the buffered one are wiped.
+ * STM_ENOMEM: the cached cleartext is; the key stays, for another try. A
+ * reader of any dataset can hold key and cache back while it is in the
  * trees; the call waits up to a second for it, and then the thread of the
  * periodic commit goes on (with none, the next changes to the pool do).
+ * What a connection to the server holds of its last answers goes a moment
+ * after they were sent (docs/reference/21-stratumd.md).
  * The caller is inside no EBR pin.
  * The /ctl/ install-dek / evict-dek verbs (src/ctl/synfs.c) are the
  * production drivers.

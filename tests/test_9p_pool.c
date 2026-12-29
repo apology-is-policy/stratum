@@ -208,6 +208,14 @@ typedef struct {
 static void *serve_thread(void *arg)
 {
     serve_ctx *c = arg;
+    if (c->workers < 2u) {      /* the serial loop, which closes the fd itself */
+        c->rc = stm_stratumd_serve_client(c->fd, c->fs, getuid(), getgid(),
+                                             STM_9P_MSIZE_DEFAULT,
+                                             /*root_dataset=*/1u,
+                                             /*idle_timeout_ms=*/0u, NULL);
+        c->fd = -1;
+        return NULL;
+    }
     stm_status crc = stm_9p_server_create(c->fs, /*root_dataset=*/1u,
                                             getuid(), getgid(),
                                             STM_9P_MSIZE_DEFAULT, &c->srv);
@@ -1137,6 +1145,99 @@ static int fix_open_file(pool_fix *fx, uint32_t fid, const char *name,
     }
     return 0;
 }
+
+/* What the server keeps of its last requests and answers is wiped: a little at
+ * once, more a while after, also when small requests keep coming, all of it at
+ * the end, and no more than was written. The three ways that it serves: the serial loop, the
+ * pool's reader, a worker. */
+extern _Atomic int stm_stratumd_test_rest_ms;
+extern void (*_Atomic stm_stratumd_test_wiped)(const uint8_t *b, uint32_t len);
+
+enum { REST_BIG = 40000, REST_ANSWER = REST_BIG + 11 };
+
+static struct {
+    atomic_uint wipes, answers, dirty;
+    _Atomic uint32_t longest;
+} g_wiped;
+
+static void sees_wiped(const uint8_t *b, uint32_t len)
+{
+    uint32_t dirty = 0;
+    for (uint32_t i = 0; i < len; i++) dirty += b[i] != 0u;
+    atomic_fetch_add(&g_wiped.dirty, dirty != 0u);
+    uint32_t was = atomic_load(&g_wiped.longest);
+    while (len > was && !atomic_compare_exchange_weak(&g_wiped.longest, &was, len)) { }
+    atomic_fetch_add(&g_wiped.answers, len == (uint32_t)REST_ANSWER);
+    atomic_fetch_add(&g_wiped.wipes, 1u);
+}
+
+static bool rest_reads_back(pool_fix *fx, const uint8_t *in, uint8_t *frame, uint16_t tag)
+{
+    uint32_t rlen = 0;
+    return send_all(fx->client_fd, frame, build_tread(frame, tag, 5, 0, REST_BIG)) == 0
+        && recv_frame(fx->client_fd, frame, 65536, &rlen) == 0
+        && frame[4] == STM_9P_RREAD && rlen == (uint32_t)REST_ANSWER
+        && memcmp(frame + 11, in, REST_BIG) == 0;
+}
+
+typedef enum { REST_SHORT, REST_LONG, REST_SMALL_ONES_COME } rest_kind;
+
+static void rest_case(const char *tag, uint32_t workers, bool dispatched, rest_kind kind)
+{
+    const bool long_rest = kind == REST_LONG;
+    static uint8_t in[REST_BIG], frame[65536];
+    static stm_fs_pool_test_hooks h = { .force_dispatch = stall_force_dispatch };
+    memset(in, 0xa7, sizeof in);
+    memset(&g_wiped, 0, sizeof g_wiped);
+    stm_stratumd_test_rest_ms = long_rest ? 600000 : kind == REST_SHORT ? 1 : 200;
+    stm_stratumd_test_wiped   = sees_wiped;
+    pool_fix fx;
+    STM_ASSERT_TRUE(fix_up(&fx, tag, workers));
+    if (dispatched) stm_fs_pool_set_test_hooks(&h);
+    STM_ASSERT_EQ(fix_handshake(&fx, 0), 0);
+    STM_ASSERT_EQ(fix_open_file(&fx, 5, "f", NULL, 0), 0);
+    uint32_t rlen = 0;
+    STM_ASSERT_EQ(send_all(fx.client_fd, frame,
+                           build_twrite(frame, 1, 5, 0, in, REST_BIG)), 0);
+    STM_ASSERT_EQ(recv_frame(fx.client_fd, frame, sizeof frame, &rlen), 0);
+    STM_ASSERT_EQ(frame[4], STM_9P_RWRITE);
+    STM_ASSERT_TRUE(rest_reads_back(&fx, in, frame, 2));
+    if (long_rest) {
+        /* A second read right behind it: nobody paid for a wipe of the first. */
+        STM_ASSERT_TRUE(rest_reads_back(&fx, in, frame, 3));
+        STM_ASSERT_EQ(atomic_load(&g_wiped.answers), 0u);
+        STM_ASSERT_TRUE(atomic_load(&g_wiped.longest) <= 4096u);
+        STM_ASSERT_TRUE(atomic_load(&g_wiped.wipes) > 0u);
+    } else {
+        for (int ms = 0; ms < 30000 && atomic_load(&g_wiped.answers) == 0u; ms++) {
+            if (kind == REST_SMALL_ONES_COME) {
+                STM_ASSERT_EQ(send_all(fx.client_fd, frame, build_tgetattr(frame, 4, 0)), 0);
+                STM_ASSERT_EQ(recv_frame(fx.client_fd, frame, sizeof frame, &rlen), 0);
+                STM_ASSERT_EQ(frame[4], STM_9P_RGETATTR);
+            }
+            usleep(1000);
+        }
+        STM_ASSERT_TRUE(atomic_load(&g_wiped.answers) > 0u);
+        STM_ASSERT_TRUE(rest_reads_back(&fx, in, frame, 3));       /* and it goes on */
+    }
+    fix_down(&fx);
+    STM_ASSERT_EQ(fx.sc.rc, STM_OK);
+    STM_ASSERT_TRUE(atomic_load(&g_wiped.answers) >= 1u);          /* the end takes the rest */
+    STM_ASSERT_EQ(atomic_load(&g_wiped.dirty), 0u);
+    STM_ASSERT_TRUE(atomic_load(&g_wiped.longest) <= 65536u);
+    stm_stratumd_test_wiped   = NULL;
+    stm_stratumd_test_rest_ms = 100;
+}
+
+STM_TEST(p9_serial_at_rest_keeps_nothing)      { rest_case("rest_s", 1, false, REST_SHORT); }
+STM_TEST(p9_pool_reader_at_rest_keeps_nothing) { rest_case("rest_r", 4, false, REST_SHORT); }
+STM_TEST(p9_pool_worker_at_rest_keeps_nothing) { rest_case("rest_w", 4, true, REST_SHORT); }
+STM_TEST(p9_serial_small_ones_keep_no_big_one) { rest_case("tick_s", 1, false, REST_SMALL_ONES_COME); }
+STM_TEST(p9_pool_reader_small_ones_keep_no_big_one) { rest_case("tick_r", 4, false, REST_SMALL_ONES_COME); }
+STM_TEST(p9_pool_worker_small_ones_keep_no_big_one) { rest_case("tick_w", 4, true, REST_SMALL_ONES_COME); }
+STM_TEST(p9_serial_busy_pays_for_no_wipe)      { rest_case("busy_s", 1, false, REST_LONG); }
+STM_TEST(p9_pool_reader_busy_pays_for_no_wipe) { rest_case("busy_r", 4, false, REST_LONG); }
+STM_TEST(p9_pool_worker_busy_pays_for_no_wipe) { rest_case("busy_w", 4, true, REST_LONG); }
 
 /* Tclunk must WAIT for a pinned fid: park a Tread mid-(b) (pin held),
  * send Tclunk on the same fid, prove the clunk does NOT complete while

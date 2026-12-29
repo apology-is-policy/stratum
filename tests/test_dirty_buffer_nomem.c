@@ -8,6 +8,9 @@
  * refused one leaves the bytes, the charges, the pool's hold and what a read
  * sees as they were. After each try the arrays, the covers' counts and the
  * sums are looked at from inside.
+ *
+ * What it frees is looked at too, whole: a file's bytes, all 0x5a in the
+ * second test, are in none of it, whatever failed before.
  */
 #include "tharness.h"
 
@@ -17,6 +20,7 @@
 
 #include <pthread.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,14 +36,40 @@ static bool denied(void)
     return true;
 }
 
-static void *some_malloc(size_t n)           { return denied() ? NULL : malloc(n); }
-static void *some_calloc(size_t n, size_t s) { return denied() ? NULL : calloc(n, s); }
+typedef union { size_t n; max_align_t whatever; } nm_head;
+
+static unsigned g_freed, g_freed_dirty;
+
+static void *some_calloc(size_t n, size_t s)
+{
+    if (denied() || (s != 0 && n > (SIZE_MAX - sizeof(nm_head)) / s)) return NULL;
+    nm_head *h = calloc(1, sizeof *h + n * s);
+    if (!h) return NULL;
+    h->n = n * s;
+    return h + 1;
+}
+
+static void *some_malloc(size_t n) { return some_calloc(1, n); }
+
+static void some_free(void *p)
+{
+    if (!p) return;
+    nm_head *h = (nm_head *)p - 1;
+    const uint8_t *b = p;
+    size_t run = 0;
+    for (size_t i = 0; i < h->n && run < 8u; i++) run = b[i] == 0x5a ? run + 1u : 0u;
+    g_freed_dirty += run == 8u;
+    g_freed++;
+    free(h);
+}
 
 #define malloc  some_malloc
 #define calloc  some_calloc
+#define free    some_free
 #include "../src/dirty_buffer/dirty_buffer.c"
 #undef malloc
 #undef calloc
+#undef free
 
 #define SPACE (256u * 1024u)
 #define STEPS 2500
@@ -182,6 +212,81 @@ STM_TEST(dbuf_an_insert_without_memory_changes_nothing)
     STM_ASSERT_EQ(s->held, (uint64_t)0);
     STM_ASSERT_TRUE(refused > 1000u && went_without > 20u && first_ones > 20u);
     stm_dirty_buffer_destroy(s->b);
+}
+
+/* A drain that fails now and then, and at other times says that it wrote on
+ * past the run. */
+static stm_status nm_fails_at_times(void *user, uint64_t ds, uint64_t ino, uint64_t off,
+                                    uint64_t len, const void *data,
+                                    const stm_dirty_buffer_drain_view *view, uint64_t *out_end)
+{
+    (void)ds; (void)ino; (void)data; (void)view;
+    nm_state *s = user;
+    const uint64_t k = nm_rnd(s, 8);
+    if (k == 0) return STM_EIO;
+    if (k < 4u) *out_end = off + len + nm_rnd(s, 70000);
+    return STM_OK;
+}
+
+STM_TEST(dbuf_nothing_it_frees_has_a_files_bytes_in_it)
+{
+    enum { INOS = 4, MOST = 512 * 1024, DROPPED = 3 * STM_DBUF_BUCKETS };
+    static uint8_t in[MOST];
+    static nm_state state;
+    nm_state *s = &state;
+    memset(in, 0x5a, sizeof in);
+    s->x = 88172645463325252u;
+    STM_ASSERT_OK(stm_dirty_buffer_create(8u << 20, 64u << 20, &s->b));
+    g_freed = g_freed_dirty = 0;
+    uint64_t tail[2][INOS] = {{0}};
+    unsigned refused = 0, failed = 0;
+    for (int step = 0; step < 8000; step++) {
+        const uint64_t d = nm_rnd(s, 2), i = nm_rnd(s, INOS), ds = 7u + d, ino = 1u + i;
+        const uint64_t what = nm_rnd(s, 100);
+        stm_status got = STM_OK;
+        if (nm_rnd(s, 10) == 0) g_left = (long)nm_rnd(s, 7);
+        if (what < 55) {                               /* lines behind each other */
+            const uint64_t len = 1u + nm_rnd(s, 200);
+            got = stm_dirty_buffer_insert(s->b, ds, ino, tail[d][i], len, in);
+            tail[d][i] += len;
+        } else if (what < 85) {
+            const uint64_t len = 1u + nm_rnd(s, nm_rnd(s, 8) != 0 ? 9000u : MOST);
+            /* Most of them over each other, for the copies of what sticks out. */
+            const uint64_t off = nm_rnd(s, nm_rnd(s, 4) != 0 ? 65536u : 6u << 20);
+            s->extra = nm_rnd(s, 3) != 0 ? 0u : 5u;
+            s->lo = off / 65536u * 65536u;
+            s->hi = (off + len + 65535u) / 65536u * 65536u;
+            got = stm_dirty_buffer_insert_admitted(s->b, ds, ino, off, len, in, nm_admit, s);
+        } else if (what < 94) {
+            failed += stm_dirty_buffer_drain_ino(s->b, ds, ino, nm_fails_at_times, s) != STM_OK;
+        } else if (what < 96) {
+            failed += stm_dirty_buffer_drain_dataset(s->b, ds, nm_fails_at_times, s) != STM_OK;
+        } else if (what < 98) {
+            stm_dirty_buffer_drop_ino(s->b, ds, ino);
+        } else {
+            stm_dirty_buffer_drop_dataset(s->b, ds);
+        }
+        refused += got == STM_ENOMEM;
+        g_left = -1;
+    }
+    STM_ASSERT_TRUE(refused > 50u && failed > 50u && g_freed > 5000u);
+    STM_ASSERT_EQ(g_freed_dirty, 0u);
+
+    /* More files of a dataset than there are buckets: a drop takes them all. */
+    for (uint64_t ino = 1; ino <= DROPPED; ino++) {
+        STM_ASSERT_OK(stm_dirty_buffer_insert(s->b, 9, ino, 0, 64, in));
+        STM_ASSERT_OK(stm_dirty_buffer_insert(s->b, 10, ino, 0, 64, in));
+    }
+    stm_dirty_buffer_drop_dataset(s->b, 9);
+    unsigned left = 0, others = 0;
+    for (uint64_t ino = 1; ino <= DROPPED; ino++) {
+        left += stm_dirty_buffer_has_ino(s->b, 9, ino);
+        others += stm_dirty_buffer_has_ino(s->b, 10, ino);
+    }
+    STM_ASSERT_EQ(left, 0u);
+    STM_ASSERT_EQ(others, (unsigned)DROPPED);
+    stm_dirty_buffer_destroy(s->b);
+    STM_ASSERT_EQ(g_freed_dirty, 0u);
 }
 
 STM_TEST_MAIN("test_dirty_buffer_nomem")

@@ -1754,7 +1754,8 @@ size_t stm_sync_dek_count(const stm_sync *s);
  * stm_sync_dataset_locked answers true). Its bytes and the cached cleartext
  * are retired, and wiped when the caller has seen to that behind its locks
  * (stm_ebr_settle), as stm_fs_evict_dek does. STM_ENOMEM leaves the key
- * installed. Idempotent (already-evicted -> STM_OK); CORVUS-only
+ * installed, and retires the cleartext all the same. Idempotent
+ * (already-evicted -> STM_OK); CORVUS-only
  * (evicting a local dataset's DEK would leave it permanently unreadable
  * -- no runtime re-install path exists for the keyfile/janus sources).
  */

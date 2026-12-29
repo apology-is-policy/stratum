@@ -43,6 +43,7 @@
 
 #include "fs_pool.h"
 #include <stratum/crypto.h>
+#include <stratum/monoclock.h>
 
 #include <errno.h>
 #include <poll.h>
@@ -246,6 +247,22 @@ static stm_status pool_handle(fs_pool *p, const pool_slot *sl, bool behind,
     return rc;
 }
 
+/* Sleep until there is something to do. What the worker's frame still holds of
+ * its last answers is wiped on the way, when it is due; the wake that a wait
+ * which ran out may have eaten shows in n_queued. Caller holds mu. */
+static void pool_await_work_locked(fs_pool *p, stratumd_frame *resp)
+{
+    while (p->n_queued == 0 && !p->draining && !p->dead) {
+        if (resp->used == 0u) {
+            pthread_cond_wait(&p->work_cv, &p->mu);
+        } else if (!stm_mono_cv_wait(&p->work_cv, &p->mu, stratumd_frame_due(resp))) {
+            pool_unlock(p);
+            stratumd_frame_wipe(resp);
+            pool_lock(p);
+        }
+    }
+}
+
 static void *pool_worker_main(void *arg)
 {
     fs_pool *p = arg;
@@ -254,13 +271,11 @@ static void *pool_worker_main(void *arg)
      * (the SWISS-4g connection worker already blocks INT/TERM/HUP/
      * QUIT) — POSIX guarantees pthread mask inheritance. */
 
-    uint8_t *resp     = NULL;
-    uint32_t resp_cap = 0;
+    stratumd_frame resp = { 0 };
 
     pool_lock(p);
     for (;;) {
-        while (p->n_queued == 0 && !p->draining && !p->dead)
-            pthread_cond_wait(&p->work_cv, &p->mu);
+        pool_await_work_locked(p, &resp);
         if (p->n_queued == 0) break;   /* draining/dead + empty: exit */
 
         uint16_t   idx = p->ring[p->ring_head % STM_FS_POOL_SLOTS];
@@ -282,18 +297,13 @@ static void *pool_worker_main(void *arg)
         const bool behind = pool_older_clunk_locked(p, sl->seq);
         pool_unlock(p);
 
-        if (resp_cap < need) {
-            stm_ct_free(resp, resp_cap);
-            resp     = malloc(need);
-            resp_cap = resp ? need : 0u;
-            if (!resp) {
-                /* Abandon the op unexecuted and latch the connection
-                 * dead — the client would otherwise hang on the tag. */
-                pool_lock(p);
-                pool_latch_dead_locked(p, STM_ENOMEM);
-                pool_slot_done_locked(p, sl);
-                continue;   /* holding mu */
-            }
+        if (!stratumd_frame_fits(&resp, need)) {
+            /* Abandon the op unexecuted and latch the connection
+             * dead — the client would otherwise hang on the tag. */
+            pool_lock(p);
+            pool_latch_dead_locked(p, STM_ENOMEM);
+            pool_slot_done_locked(p, sl);
+            continue;   /* holding mu */
         }
 
         if (!stratumd_work_begin(p->conn)) {
@@ -307,8 +317,9 @@ static void *pool_worker_main(void *arg)
 
         {
             uint32_t   rlen = 0;
-            stm_status hrc  = pool_handle(p, sl, behind, resp, resp_cap,
+            stm_status hrc  = pool_handle(p, sl, behind, resp.b, resp.cap,
                                           &rlen);
+            stratumd_frame_used(&resp, rlen);
             stratumd_work_end(p->conn);
             pool_req_free(sl);           /* outside the lock: up to an msize */
             pool_lock(p);
@@ -341,8 +352,9 @@ static void *pool_worker_main(void *arg)
                 sl->state = SLOT_REPLYING;
                 pool_unlock(p);
                 if (pthread_mutex_lock(&p->write_mu) != 0) abort();
-                int wrc = stratumd_write_full(p->fd, resp, rlen);
+                int wrc = stratumd_write_full(p->fd, resp.b, rlen);
                 if (pthread_mutex_unlock(&p->write_mu) != 0) abort();
+                stratumd_frame_sent(&resp);
                 pool_lock(p);
                 if (wrc != 0)
                     pool_latch_dead_locked(p, STM_EIO);
@@ -353,7 +365,7 @@ static void *pool_worker_main(void *arg)
     }
     pool_unlock(p);
 
-    stm_ct_free(resp, resp_cap);
+    stratumd_frame_free(&resp);
     return NULL;
 }
 
@@ -433,7 +445,7 @@ static pool_slot *pool_find_free_locked(fs_pool *p)
 #define POOL_RDBUF_CAP (64u * 1024u)
 
 typedef struct {
-    uint8_t  *b;        /* heap, POOL_RDBUF_CAP */
+    stratumd_frame f;   /* of POOL_RDBUF_CAP */
     uint32_t  pos;      /* consume cursor */
     uint32_t  end;      /* fill cursor (pos <= end <= cap) */
 } pool_rdbuf;
@@ -448,14 +460,18 @@ static ssize_t pool_rdbuf_fill(fs_pool *p, pool_rdbuf *rb)
         rb->pos = 0;
         rb->end = 0;
     } else if (rb->end == POOL_RDBUF_CAP) {
-        memmove(rb->b, rb->b + rb->pos, rb->end - rb->pos);
+        memmove(rb->f.b, rb->f.b + rb->pos, rb->end - rb->pos);
         rb->end -= rb->pos;
         rb->pos  = 0;
     }
     for (;;) {
-        ssize_t n = read(p->fd, rb->b + rb->end,
+        ssize_t n = read(p->fd, rb->f.b + rb->end,
                          (size_t)(POOL_RDBUF_CAP - rb->end));
-        if (n > 0) { rb->end += (uint32_t)n; return n; }
+        if (n > 0) {
+            rb->end += (uint32_t)n;
+            stratumd_frame_used(&rb->f, rb->end);
+            return n;
+        }
         if (n == 0) return 0;
         if (errno == EINTR) continue;
         return -errno;
@@ -468,12 +484,16 @@ static ssize_t pool_rdbuf_fill(fs_pool *p, pool_rdbuf *rb)
  * exactly the unbuffered pool_read_header rules). CONTRACT: need <=
  * POOL_RDBUF_CAP - a full buffer never fills (avail >= need short-
  * circuits), so the read(fd, ., 0)-misread-as-EOF shape is unreachable;
- * a future caller with need > CAP would break that. */
-static int pool_rdbuf_ensure(fs_pool *p, pool_rdbuf *rb, uint32_t need)
+ * a future caller with need > CAP would break that. Where it has to wait
+ * for the next request, what the buffer and `ilr`, the reader's own answer,
+ * still hold goes first (stratumd_frames_rest). */
+static int pool_rdbuf_ensure(fs_pool *p, pool_rdbuf *rb, stratumd_frame *ilr,
+                             uint32_t need)
 {
     for (;;) {
         uint32_t avail = rb->end - rb->pos;
         if (avail >= need) return 0;
+        if (avail == 0u) stratumd_frames_rest(p->fd, &rb->f, ilr);
         ssize_t n = pool_rdbuf_fill(p, rb);
         if (n > 0) continue;
         if (n == 0)
@@ -663,7 +683,7 @@ stm_status stm_fs_pool_serve(int fd, stm_9p_server *srv,
     stratumd_work_end(conn);
 
     if (pthread_mutex_init(&p->mu, NULL) != 0) { free(p); return STM_ENOMEM; }
-    if (pthread_cond_init(&p->work_cv, NULL) != 0) {
+    if (stm_mono_cv_init(&p->work_cv) != 0) {
         pthread_mutex_destroy(&p->mu); free(p); return STM_ENOMEM;
     }
     if (pthread_cond_init(&p->slot_cv, NULL) != 0) {
@@ -685,8 +705,8 @@ stm_status stm_fs_pool_serve(int fd, stm_9p_server *srv,
     }
 
     /* T4-A-1: the reader-private frame buffer. */
-    pool_rdbuf rb = { .b = malloc(POOL_RDBUF_CAP), .pos = 0, .end = 0 };
-    if (!rb.b) {
+    pool_rdbuf rb = { .pos = 0, .end = 0 };
+    if (!stratumd_frame_fits(&rb.f, POOL_RDBUF_CAP)) {
         free(wh);
         pthread_mutex_destroy(&p->write_mu);
         pthread_cond_destroy(&p->slot_cv);
@@ -703,7 +723,7 @@ stm_status stm_fs_pool_serve(int fd, stm_9p_server *srv,
     }
     if (n_started == 0) {
         /* Could not start a single worker — no pool to run. */
-        free(rb.b);
+        stratumd_frame_free(&rb.f);
         free(wh);
         pthread_mutex_destroy(&p->write_mu);
         pthread_cond_destroy(&p->slot_cv);
@@ -726,8 +746,7 @@ stm_status stm_fs_pool_serve(int fd, stm_9p_server *srv,
      * inline-executed data ops (grown to the msize mirror on demand —
      * a reply can be msize-sized, unlike the fixed-size Rflush /
      * Rversion / Rlerror the stack inline_resp serves). */
-    uint8_t *ilr     = NULL;
-    uint32_t ilr_cap = 0;
+    stratumd_frame ilr = { 0 };
 
     for (;;) {
         pool_lock(p);
@@ -739,7 +758,7 @@ stm_status stm_fs_pool_serve(int fd, stm_9p_server *srv,
             stratumd_req_end(conn);
             in_hand = false;
         }
-        int r = pool_rdbuf_ensure(p, &rb, 4u);
+        int r = pool_rdbuf_ensure(p, &rb, &ilr, 4u);
         if (r == 1) { clean_eof = true; break; }
         if (r != 0) {
             pool_lock(p);
@@ -751,7 +770,7 @@ stm_status stm_fs_pool_serve(int fd, stm_9p_server *srv,
         if (!in_hand && !stratumd_req_begin(conn)) { stopped = true; break; }
         in_hand = true;
 
-        uint32_t size = stratumd_decode_le32(rb.b + rb.pos);
+        uint32_t size = stratumd_decode_le32(rb.f.b + rb.pos);
 
         /* Frame gate: the NEGOTIATED msize (spec-conformant; stricter
          * than the serial loop's msize_max leniency — documented,
@@ -780,7 +799,7 @@ stm_status stm_fs_pool_serve(int fd, stm_9p_server *srv,
         {
             uint32_t avail = rb.end - rb.pos;
             uint32_t have  = (avail < size) ? avail : size;
-            memcpy(frame, rb.b + rb.pos, have);
+            memcpy(frame, rb.f.b + rb.pos, have);
             rb.pos += have;
             r = (have < size)
                     ? stratumd_read_full(fd, frame + have, size - have)
@@ -898,12 +917,7 @@ stm_status stm_fs_pool_serve(int fd, stm_9p_server *srv,
             uint32_t need = p->resp_need;
             pool_unlock(p);
 
-            if (ilr_cap < need) {
-                stm_ct_free(ilr, ilr_cap);
-                ilr     = malloc(need);
-                ilr_cap = ilr ? need : 0u;
-            }
-            if (ilr_cap >= need) {
+            if (stratumd_frame_fits(&ilr, need)) {
                 if (!stratumd_work_begin(conn)) {
                     stm_ct_free(frame, size);
                     pool_lock(p);
@@ -915,8 +929,9 @@ stm_status stm_fs_pool_serve(int fd, stm_9p_server *srv,
 
                 uint32_t   rlen = 0;
                 stm_status hrc  = stm_9p_server_handle(p->srv, frame, size,
-                                                         ilr, ilr_cap,
+                                                         ilr.b, ilr.cap,
                                                          &rlen);
+                stratumd_frame_used(&ilr, rlen);
                 stratumd_work_end(conn);
                 stm_ct_free(frame, size);
                 if (hrc != STM_OK || rlen == 0u) {
@@ -928,7 +943,7 @@ stm_status stm_fs_pool_serve(int fd, stm_9p_server *srv,
                     pool_unlock(p);
                     break;
                 }
-                if (pool_write_inline(p, ilr, rlen) != 0) {
+                if (pool_write_inline(p, ilr.b, rlen) != 0) {
                     pool_lock(p);
                     pool_latch_dead_locked(p, STM_EIO);
                     pool_unlock(p);
@@ -1013,8 +1028,8 @@ stm_status stm_fs_pool_serve(int fd, stm_9p_server *srv,
     if (p->dead) rc = p->fatal_rc;
     else if (!clean_eof && !stopped) rc = STM_EIO;
 
-    stm_ct_free(rb.b, POOL_RDBUF_CAP);
-    stm_ct_free(ilr, ilr_cap);
+    stratumd_frame_free(&rb.f);
+    stratumd_frame_free(&ilr);
     free(wh);
     pthread_mutex_destroy(&p->write_mu);
     pthread_cond_destroy(&p->slot_cv);

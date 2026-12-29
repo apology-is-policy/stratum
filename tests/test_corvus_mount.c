@@ -7690,6 +7690,11 @@ static void *logout_pin_thread(void *arg)
     return NULL;
 }
 
+/* A wait that no reader outlasts who only is not given a CPU, and one that ends
+ * at once where the reader stays. */
+#define LOGOUT_WAITS      60000000000ull
+#define LOGOUT_WAITS_LITTLE  1000000ull
+
 static void logout_pin_leaves(void *ctx) { atomic_store(&((logout_pin *)ctx)->leave, true); }
 
 static bool logout_pin_start(logout_pin *p, pthread_t *t)
@@ -7719,6 +7724,7 @@ STM_TEST(corvus_logout_waits_for_a_reader_and_wipes)
     pthread_t t;
     if (!logout_pin_start(&p, &t)) return;
     stm_sync *sync = stm_fs_sync(sp.fs);
+    stm_fs_set_wipe_wait_for_test(sp.fs, LOGOUT_WAITS);
     stm_sync_set_evict_published_hook_for_test(sync, logout_pin_leaves, &p);
     STM_ASSERT_OK(stm_fs_evict_dek(sp.fs, sp.home.ds));
     STM_ASSERT_EQ(stm_ebr_pending_retires(), (uint64_t)0);
@@ -7752,6 +7758,7 @@ static void logout_outlasted(bool wedged)
     logout_pin p = { .linger_us = 0 };
     pthread_t t;
     if (!logout_pin_start(&p, &t)) return;
+    stm_fs_set_wipe_wait_for_test(sp.fs, LOGOUT_WAITS_LITTLE);
     STM_ASSERT_OK(stm_fs_evict_dek(sp.fs, sp.home.ds));
     STM_ASSERT(stm_fs_dataset_locked(sp.fs, sp.home.ds));
     STM_ASSERT(stm_ebr_pending_retires() > 0u);
@@ -7760,12 +7767,151 @@ static void logout_outlasted(bool wedged)
     atomic_store(&p.leave, true);
     STM_ASSERT_EQ(pthread_join(t, NULL), 0);
     STM_ASSERT_EQ(logout_waits_for(30000), (uint64_t)0);
+    if (!wedged)                                   /* looking is no reason to commit */
+        STM_ASSERT_EQ(stm_fs_timer_counts_for_test(sp.fs).tries, 0u);
     if (wedged) (void)stm_fs_unmount(sp.fs), sp.fs = NULL;
     seal_pool_close(&sp);
 }
 
 STM_TEST(corvus_logout_a_long_reader_outlasts_is_finished_by_the_timer) { logout_outlasted(false); }
 STM_TEST(corvus_logout_of_a_wedged_pool_is_finished_by_the_timer) { logout_outlasted(true); }
+
+/* The timer owes a wipe that a reader holds up, and then a commit too: that
+ * comes when it is due, with the reader still there. */
+STM_TEST(corvus_logout_a_reader_holds_up_puts_no_commit_off)
+{
+    seal_pool sp;
+    if (!seal_pool_open(&sp, "outcommit")) return;
+    STM_ASSERT_OK(stm_fs_commit(sp.fs));
+    STM_ASSERT_OK(stm_fs_set_commit_interval(sp.fs, 20u));
+    logout_pin p = { .linger_us = 0 };
+    pthread_t t;
+    if (!logout_pin_start(&p, &t)) return;
+    stm_fs_set_wipe_wait_for_test(sp.fs, LOGOUT_WAITS_LITTLE);
+    STM_ASSERT_OK(stm_fs_evict_dek(sp.fs, sp.home.ds));
+    STM_ASSERT(stm_ebr_pending_retires() > 0u);
+    const unsigned before = stm_fs_timer_counts_for_test(sp.fs).commits;
+    STM_ASSERT_OK(stm_fs_write(sp.fs, sp.sib.ds, sp.sib.big, 0, "x", 1));
+    for (unsigned ms = 0; ms < 30000u && stm_fs_timer_counts_for_test(sp.fs).commits == before; ms++)
+        usleep(1000);
+    STM_ASSERT(stm_fs_timer_counts_for_test(sp.fs).commits > before);
+    STM_ASSERT(stm_ebr_pending_retires() > 0u);
+    atomic_store(&p.leave, true);
+    STM_ASSERT_EQ(pthread_join(t, NULL), 0);
+    STM_ASSERT_EQ(logout_waits_for(30000), (uint64_t)0);
+    seal_pool_close(&sp);
+}
+
+/* A login and a second logout just when the timer has seen the first one's
+ * wiped: what the second leaves to it is still owed. */
+typedef struct {
+    seal_pool *sp;
+    logout_pin p;
+    pthread_t  t;
+    stm_status in, out;
+    uint64_t   left;
+    _Atomic bool done;
+} logout_again;
+
+static void logout_again_now(void *arg)
+{
+    logout_again *a = arg;
+    stm_fs *fs = a->sp->fs;
+    stm_fs_set_wiped_hook_for_test(fs, NULL, NULL);
+    a->in = stm_fs_install_dek(fs, a->sp->home.ds, &a->sp->cc);
+    if (!logout_pin_start(&a->p, &a->t)) return;
+    a->out = stm_fs_evict_dek(fs, a->sp->home.ds);
+    a->left = stm_ebr_pending_retires();
+    atomic_store(&a->done, true);
+}
+
+STM_TEST(corvus_a_second_logouts_wipe_is_not_taken_for_the_firsts)
+{
+    seal_pool sp;
+    if (!seal_pool_open(&sp, "outagain")) return;
+    STM_ASSERT_OK(stm_fs_commit(sp.fs));
+    STM_ASSERT_OK(stm_fs_set_commit_interval(sp.fs, 3600000u));
+    logout_again a = { .sp = &sp, .in = STM_EIO, .out = STM_EIO };
+    logout_pin p = { .linger_us = 0 };
+    pthread_t t;
+    if (!logout_pin_start(&p, &t)) return;
+    stm_fs_set_wipe_wait_for_test(sp.fs, LOGOUT_WAITS_LITTLE);
+    STM_ASSERT_OK(stm_fs_evict_dek(sp.fs, sp.home.ds));
+    stm_fs_set_wiped_hook_for_test(sp.fs, logout_again_now, &a);
+    atomic_store(&p.leave, true);
+    STM_ASSERT_EQ(pthread_join(t, NULL), 0);
+    for (unsigned ms = 0; ms < 60000u && !atomic_load(&a.done); ms++) usleep(1000);
+    STM_ASSERT(atomic_load(&a.done));
+    STM_ASSERT_OK(a.in);
+    STM_ASSERT_OK(a.out);
+    STM_ASSERT(a.left > 0u);
+    usleep(50000);                                 /* the timer has said what it owes */
+    atomic_store(&a.p.leave, true);
+    STM_ASSERT_EQ(pthread_join(a.t, NULL), 0);
+    STM_ASSERT_EQ(logout_waits_for(30000), (uint64_t)0);
+    seal_pool_close(&sp);
+}
+
+/* No memory for the map without the key: it stays, as the answer says, and the
+ * cleartext, which was let go before that, is wiped all the same. */
+STM_TEST(corvus_logout_without_memory_wipes_the_cleartext_and_keeps_the_key)
+{
+    seal_pool sp;
+    if (!seal_pool_open(&sp, "outnomem")) return;
+    uint8_t b[4096];
+    memset(b, 0x5a, sizeof b);
+    seal_read_eq(sp.fs, sp.home.ds, sp.home.big, 0, b, sizeof b);
+    stm_sync *sync = stm_fs_sync(sp.fs);
+    size_t cached = 0;
+    stm_sync_dcache_stats(sync, NULL, NULL, &cached);
+    STM_ASSERT(cached > 0u);
+    stm_sync_fail_next_dek_map_for_test(sync);
+    STM_ASSERT_ERR(stm_fs_evict_dek(sp.fs, sp.home.ds), STM_ENOMEM);
+    stm_sync_dcache_stats(sync, NULL, NULL, &cached);
+    STM_ASSERT_EQ(cached, (size_t)0);
+    STM_ASSERT_EQ(stm_ebr_pending_retires(), (uint64_t)0);
+    STM_ASSERT(!stm_fs_dataset_locked(sp.fs, sp.home.ds));
+    STM_ASSERT_OK(stm_fs_evict_dek(sp.fs, sp.home.ds));    /* the other try */
+    STM_ASSERT(stm_fs_dataset_locked(sp.fs, sp.home.ds));
+    STM_ASSERT_EQ(stm_ebr_pending_retires(), (uint64_t)0);
+    seal_pool_close(&sp);
+}
+
+/* A home destroyed beside a reader: the keys on the disk are gone, and those in
+ * RAM and the cleartext are waited for as at a logout, also where its last
+ * commit fails. */
+static void destroy_beside_a_reader(const char *tag, bool commit_fails, bool outlasts)
+{
+    seal_pool sp;
+    if (!seal_pool_open(&sp, tag)) return;
+    STM_ASSERT_OK(stm_fs_commit(sp.fs));
+    STM_ASSERT_OK(stm_fs_set_commit_interval(sp.fs, 3600000u));
+    logout_pin p = { .linger_us = 50000 };
+    pthread_t t;
+    if (!logout_pin_start(&p, &t)) return;
+    stm_fs_set_wipe_wait_for_test(sp.fs, outlasts ? LOGOUT_WAITS_LITTLE : LOGOUT_WAITS);
+    if (!outlasts) stm_fs_set_destroy_retire_hook_for_test(sp.fs, logout_pin_leaves, &p);
+    if (commit_fails) stm_fs_fail_next_destroy_commit_for_test(sp.fs, STM_EIO);
+    stm_fs_destroy_report rep;
+    const stm_status s = stm_fs_destroy_dataset(sp.fs, sp.home.ds, &rep);
+    if (commit_fails) STM_ASSERT_ERR(s, STM_EIO);
+    else              STM_ASSERT_OK(s);
+    if (outlasts) {
+        STM_ASSERT(stm_ebr_pending_retires() > 0u);
+        atomic_store(&p.leave, true);
+    } else {
+        STM_ASSERT_EQ(stm_ebr_pending_retires(), (uint64_t)0);
+    }
+    STM_ASSERT_EQ(pthread_join(t, NULL), 0);
+    STM_ASSERT_EQ(logout_waits_for(30000), (uint64_t)0);
+    stm_fs_set_destroy_retire_hook_for_test(sp.fs, NULL, NULL);
+    if (commit_fails) (void)stm_fs_unmount(sp.fs), sp.fs = NULL;
+    seal_pool_close(&sp);
+}
+
+STM_TEST(corvus_destroy_waits_for_a_reader_and_wipes) { destroy_beside_a_reader("gonepin", false, false); }
+STM_TEST(corvus_destroy_that_wedges_wipes_too) { destroy_beside_a_reader("gonewedge", true, false); }
+STM_TEST(corvus_destroy_a_long_reader_outlasts_is_finished_by_the_timer) { destroy_beside_a_reader("gonelong", false, true); }
 
 typedef struct { unsigned calls; size_t bytes, dirty; } logout_gone;
 

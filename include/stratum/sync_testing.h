@@ -194,6 +194,9 @@ void stm_sync_set_cold_chunks_uncapped_for_test(stm_sync *s, bool on);
  */
 void stm_sync_set_recv_admits_offgrid_for_test(stm_sync *s, bool on);
 
+/* The next copy of the map of keys finds no memory (STM_ENOMEM). */
+void stm_sync_fail_next_dek_map_for_test(stm_sync *s);
+
 /*
  * The evict's seam: invoked by stm_sync_evict_dek after it publishes the
  * map that shows the evict and before it moves the evict count, with

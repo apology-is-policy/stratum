@@ -476,6 +476,14 @@ typedef struct {
 } stm_fs_timer_counts;
 stm_fs_timer_counts stm_fs_timer_counts_for_test(stm_fs *fs);
 
+/* Called on that thread, with no lock held, when it has seen wiped what a logout
+ * left to it, and before it says that nothing is owed. NULL takes it away. */
+void stm_fs_set_wiped_hook_for_test(stm_fs *fs, void (*fn)(void *arg), void *arg);
+
+/* How long a logout and a destroy wait for a reader before they leave the wipe to
+ * that thread; 0: as in production, a second. */
+void stm_fs_set_wipe_wait_for_test(stm_fs *fs, uint64_t ns);
+
 /* The next making of a dataset's root inode answers `fail`; STM_ENOSPC: its claim is
  * refused, once, and it goes on as it does then. One-shot. */
 void stm_fs_fail_next_new_root_for_test(stm_fs *fs, stm_status fail);

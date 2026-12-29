@@ -2657,6 +2657,9 @@ static stm_status h_read(stm_9p_server *s,
     rc = stm_fs_read_if_gen(s->fs, ds, ino, gen, offset, wp, (size_t)count,
                             &got);
     if (rc != STM_OK) {
+        /* The Rlerror covers a few bytes of what it had read so far, and
+         * whoever wipes the frame goes by the answer's length. */
+        stm_ct_memzero(wp, count);
         ecode = status_to_errno(rc);
         goto phase_c;
     }

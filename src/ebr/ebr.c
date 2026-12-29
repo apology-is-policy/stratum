@@ -267,15 +267,19 @@ uint64_t stm_ebr_pin_epoch(const stm_ebr_thread *t)
 #ifdef STRATUM_BUILD_TESTING_HOOKS
 static void (*retire_hook)(void);
 static void (*advance_hook)(void);
+static void (*settled_hook)(void);
 
 void stm_ebr_set_retire_hook_for_test(void (*hook)(void)) { retire_hook = hook; }
 void stm_ebr_set_advance_hook_for_test(void (*hook)(void)) { advance_hook = hook; }
+void stm_ebr_set_settled_hook_for_test(void (*hook)(void)) { settled_hook = hook; }
 
 #define EBR_RETIRE_SEAM() do { if (retire_hook) retire_hook(); } while (0)
 #define EBR_ADVANCE_SEAM() do { if (advance_hook) advance_hook(); } while (0)
+#define EBR_SETTLED_SEAM() do { if (settled_hook) settled_hook(); } while (0)
 #else
 #define EBR_RETIRE_SEAM() (void)0
 #define EBR_ADVANCE_SEAM() (void)0
+#define EBR_SETTLED_SEAM() (void)0
 #endif
 
 stm_status stm_ebr_retire(void *ptr, stm_ebr_destructor destructor)
@@ -427,7 +431,11 @@ int stm_ebr_try_advance(void)
  * only once it is done. */
 static bool settled(uint64_t until)
 {
+    /* The epoch first. Another thread may get to `until` between the two looks
+     * and be at the destructors: a flag seen down before that, and the epoch
+     * after it, would pass for all of it freed. */
     uint64_t e = atomic_load(&g.current_epoch);
+    EBR_SETTLED_SEAM();
     return e > until || (e == until && !atomic_load(&g.advancing));
 }
 

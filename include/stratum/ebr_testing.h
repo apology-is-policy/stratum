@@ -21,6 +21,10 @@ void stm_ebr_set_retire_hook_for_test(void (*hook)(void));
 /* Called by stm_ebr_try_advance once the epoch has moved and before it takes
  * the bucket: what another thread retires just there goes into that bucket. */
 void stm_ebr_set_advance_hook_for_test(void (*hook)(void));
+
+/* Called by stm_ebr_settle between its look at the epoch and that at whether
+ * a thread is in the destructors. */
+void stm_ebr_set_settled_hook_for_test(void (*hook)(void));
 #endif
 
 #ifdef __cplusplus

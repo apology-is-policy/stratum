@@ -310,9 +310,10 @@ struct stm_sync {
      * linked, a heap with the smallest slot_tick at its top; readers
      * never touch it. dcache_bytes counts LINKED bytes -- an evicted
      * entry's bytes leave the budget at unlink, before its EBR grace
-     * expires. Whoever unlinks drives the epoch past that grace behind its
-     * locks (dcache_reclaim; stm_ebr_settle for a logout): on a server at
-     * rest nobody else would. */
+     * expires. Whoever unlinks drives the epoch past that grace once it has
+     * let dcache_wlock go (dcache_reclaim, under s->lock where the caller
+     * holds that; stm_ebr_settle, with no lock, for a logout and a destroy):
+     * on a server at rest nobody else would. */
     struct sync_dcache_entry *_Atomic dcache_hash[STM_DCACHE_HASH_BUCKETS];
     struct sync_dcache_entry *dcache_slots[STM_DCACHE_ENTRIES];
     size_t           dcache_count;
@@ -624,6 +625,7 @@ struct stm_sync {
     bool              cas_admits_sealed_for_test;
     bool              cold_chunks_uncapped_for_test;
     bool              recv_admits_offgrid_for_test;
+    bool              dek_grow_fails_next_for_test;
     void            (*evict_published_test_hook)(void *ctx);
     void             *evict_published_test_ctx;
     _Atomic bool      force_locked_read_for_test;
@@ -849,6 +851,12 @@ static sync_dek_map *dek_map_load(stm_sync *s)
  * Caller holds s->lock. */
 static stm_status sync_dek_grow(stm_sync *s, size_t need)
 {
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (s->dek_grow_fails_next_for_test) {
+        s->dek_grow_fails_next_for_test = false;
+        return STM_ENOMEM;
+    }
+#endif
     if (s->dek_staged && s->dek_staged->cap >= need) return STM_OK;
     size_t new_cap = 4;
     sync_dek_map *cur = dek_map_load(s);
@@ -8798,7 +8806,7 @@ stm_status stm_sync_evict_dek(stm_sync *s, uint64_t dataset_id)
      * fs->global or s->lock (a stat, a lookup, an open), so one may be
      * holding them back at any time, and nothing else may happen on this
      * server for hours. A failed copy (STM_ENOMEM) leaves the key
-     * installed. */
+     * installed; the cleartext goes then too. */
     sync_dek_slot *slot = sync_dek_find_any(s, dataset_id, key_id);
     if (!slot || !slot->locked) {
         size_t at = slot ? (size_t)(slot - dek_map_load(s)->slots) : 0;
@@ -9194,6 +9202,14 @@ void stm_sync_set_recv_admits_offgrid_for_test(stm_sync *s, bool on)
     if (!s) return;
     pthread_mutex_lock(&s->lock);
     s->recv_admits_offgrid_for_test = on;
+    pthread_mutex_unlock(&s->lock);
+}
+
+void stm_sync_fail_next_dek_map_for_test(stm_sync *s)
+{
+    if (!s) return;
+    pthread_mutex_lock(&s->lock);
+    s->dek_grow_fails_next_for_test = true;
     pthread_mutex_unlock(&s->lock);
 }
 
@@ -10956,8 +10972,9 @@ static void dcache_insert(stm_sync *s,
  * `ebr` follows the sync_dek_slot_alive contract (a SHORT own pin for
  * lock-free callers; NULL for locked-context callers, whose held
  * s->lock excludes the evict entirely). Pinning under dcache_wlock is
- * safe: EBR enter/exit is non-blocking, and the one synchronous wait on
- * an epoch grace (the bootstrap pool's early reuse) gives up at a
+ * safe: EBR enter/exit is non-blocking, and the synchronous waits on an
+ * epoch grace (the bootstrap pool's early reuse; stm_ebr_settle, whose
+ * callers hold no lock that a pinned reader wants) give up at a
  * deadline, so no wait cycle through a pin can hold. The flip is a
  * release store, pairing with the probe's acquire load (the policy
  * edge; a stale-clear read there is a spurious miss, fail-safe). */

@@ -169,9 +169,11 @@ store of the bucket head — the publish). `dcache_drain` (close, evict-dek,
 the test hook) clears every bucket head first, then retires every entry —
 same unlink-before-retire discipline; a reader arriving after the drain's
 stores finds empty buckets (the evict-dek fail-closed contract, CF-5a F1).
-Whoever unlinks also drives the epoch past the grace, behind its locks
-(`dcache_reclaim`: what is retired in one epoch goes with the third advance
-from there); a logout waits for it (`stm_ebr_settle`, I-dcache-3). Before 2026-12-29 each such path drove one advance, and the last
+Whoever unlinks also drives the epoch past the grace once it has let
+`dcache_wlock` go (`dcache_reclaim`: what is retired in one epoch goes with the
+third advance from there; the insert of a write is under `s->lock` then); a logout
+and the destroy of a home wait for it with no lock held (`stm_ebr_settle`,
+I-dcache-3). Before 2026-12-29 each such path drove one advance, and the last
 entries to go, a whole cache's plaintext behind a logout, waited for whatever
 the server did next. A server at rest does nothing.
 
@@ -245,7 +247,8 @@ the copy. This is `specs/dcache_ebr.tla::NoUseAfterReclaim`; the buggy cfg
 before `free` in the EBR destructor (`dcache_entry_destroy`) on every release
 path — evict, drain, close (where `stm_sync_close` additionally runs
 `stm_ebr_drain()` so a final close reclaims rather than stranding retires
-until process exit). A retire-record OOM leaks the entry rather than freeing
+until process exit, in a process where no other thread is advancing the epochs
+just then: its rounds do not wait for one). A retire-record OOM leaks the entry rather than freeing
 under a possibly-pinned reader (the engine's posture); it is already
 unlinked, so it can never be observed again. A logout is answered with the
 plaintext and the key's old map wiped, not only out of reach:
@@ -255,7 +258,10 @@ would not do: a stat, a lookup, a readdir, an open and the check that opens
 every op pin without it. A reader that stays longer than a second leaves the
 rest to the thread of the periodic commit, which looks again after 10 ms and
 ever less often, up to a second, also on a wedged pool; with no such thread
-(`--commit-interval 0`) the next changes to the pool free it.
+(`--commit-interval 0`) the next changes to the pool free it. The same
+(`fs_wipe_retired`) follows an evict that found no memory for the map without the
+key, which has unlinked the cache by then, and the destroy of a dataset, whose
+keys on the disk are gone.
 
 **I-dcache-4 — concurrency discipline (RC-1; replaces the retired
 "every accessor under `s->lock`" contract).** Readers are lock-free: pin →
@@ -367,6 +373,9 @@ cache eliminates `(N−1)/N` of the decrypt work.
 | `tests/test_corvus_mount.c::corvus_logout_flushes_dirty_home_before_key_eviction` | Nothing waits to be wiped once a logout is answered (beside what its name says). |
 | `tests/test_corvus_mount.c::corvus_logout_waits_for_a_reader_and_wipes` | The same with another thread pinned from before the logout until 50 ms after the key is out of reach. |
 | `tests/test_corvus_mount.c::corvus_logout_a_long_reader_outlasts_is_finished_by_the_timer`, `corvus_logout_of_a_wedged_pool_is_finished_by_the_timer` | A reader pinned for longer than a logout waits: the timer's thread wipes once it has gone, with no change to the pool. |
+| `tests/test_corvus_mount.c::corvus_logout_without_memory_wipes_the_cleartext_and_keeps_the_key` | An evict whose new map finds no memory has unlinked the cache: that is wiped, the key stays, and the next try takes it. |
+| `tests/test_corvus_mount.c::corvus_logout_a_reader_holds_up_puts_no_commit_off`, `corvus_a_second_logouts_wipe_is_not_taken_for_the_firsts` | The timer's thread with a wipe and a commit owed at once, and with a second logout just when it has seen the first one's wiped. |
+| `tests/test_corvus_mount.c::corvus_destroy_waits_for_a_reader_and_wipes`, `corvus_destroy_that_wedges_wipes_too`, `corvus_destroy_a_long_reader_outlasts_is_finished_by_the_timer` | The destroy of a home beside a reader, as the logout. |
 | `tests/test_dcache_concurrent.c::dcache_concurrent_hammer` | THE RC-1 concurrency witness: 4 pinned reader threads slice-verify key-derived patterns (byte-for-byte, zero tolerance) while a writer insert/evict/drain-churns the cache past its byte budget; ~2.3M verified hits per run. A torn entry, wrong-key copy, or freed-buffer read fails the content check. (The Linux TSan run of this hammer is owed to the GCP sanitizer pass — macOS TSan is broken at runtime-init on this host.) |
 | `tests/bench_crypto.c` | The throughput measurement reference (a bench, not a ctest). |
 

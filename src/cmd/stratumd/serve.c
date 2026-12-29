@@ -102,23 +102,28 @@ static uint32_t fs_workers_resolve(uint32_t opt)
  *  -errno → fatal io error OR EOF mid-message (truncated).
  * Retries on EINTR; treats EAGAIN/EWOULDBLOCK as fatal (sockets are
  * blocking by default — no nonblocking is configured here). */
-int stratumd_read_full(int fd, void *buf, size_t len)
+static int read_counted(int fd, uint8_t *p, size_t len, size_t *done)
 {
-    uint8_t *p = (uint8_t *)buf;
-    size_t   done = 0;
-    while (done < len) {
-        ssize_t n = read(fd, p + done, len - done);
+    *done = 0;
+    while (*done < len) {
+        ssize_t n = read(fd, p + *done, len - *done);
         if (n == 0) {
-            if (done == 0) return 1;          /* clean EOF */
+            if (*done == 0) return 1;         /* clean EOF */
             return -EPIPE;                     /* truncated mid-message */
         }
         if (n < 0) {
             if (errno == EINTR) continue;
             return -errno;
         }
-        done += (size_t)n;
+        *done += (size_t)n;
     }
     return 0;
+}
+
+int stratumd_read_full(int fd, void *buf, size_t len)
+{
+    size_t done;
+    return read_counted(fd, buf, len, &done);
 }
 
 /* Write exactly `len` bytes from `buf` to `fd`. Returns 0 on success
@@ -138,6 +143,94 @@ int stratumd_write_full(int fd, const void *buf, size_t len)
         done += (size_t)n;
     }
     return 0;
+}
+
+/* ────────────────────────────────────────────────────────────────────── */
+/* Frames that are kept (fs_pool.h).                                      */
+/* ────────────────────────────────────────────────────────────────────── */
+
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+_Atomic int stm_stratumd_test_rest_ms = STRATUMD_REST_MS;
+void (*_Atomic stm_stratumd_test_wiped)(const uint8_t *b, uint32_t len) = NULL;
+#endif
+
+uint64_t stratumd_frame_due(const stratumd_frame *f)
+{
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    const int ms = stm_stratumd_test_rest_ms;
+#else
+    const int ms = STRATUMD_REST_MS;
+#endif
+    return f->since + (uint64_t)ms * 1000000u;
+}
+
+void stratumd_frame_wipe(stratumd_frame *f)
+{
+    if (f->used == 0u) return;
+    stm_ct_memzero(f->b, f->used);
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    void (*seen)(const uint8_t *, uint32_t) = stm_stratumd_test_wiped;
+    if (seen) seen(f->b, f->used);
+#endif
+    f->used = 0;
+}
+
+void stratumd_frame_free(stratumd_frame *f)
+{
+    stratumd_frame_wipe(f);
+    free(f->b);
+    *f = (stratumd_frame){ 0 };
+}
+
+bool stratumd_frame_fits(stratumd_frame *f, uint32_t need)
+{
+    if (f->cap >= need) return true;
+    stratumd_frame_free(f);
+    f->b = malloc(need);
+    if (!f->b) return false;
+    f->cap = need;
+    return true;
+}
+
+void stratumd_frame_used(stratumd_frame *f, uint32_t len)
+{
+    if (len > f->used) f->used = len;
+    if (len > STRATUMD_FRAME_LITTLE) f->since = stm_mono_ns();
+}
+
+void stratumd_frame_sent(stratumd_frame *f)
+{
+    if (f->used <= STRATUMD_FRAME_LITTLE || stm_mono_ns() >= stratumd_frame_due(f))
+        stratumd_frame_wipe(f);
+}
+
+void stratumd_frames_rest(int fd, stratumd_frame *a, stratumd_frame *b)
+{
+    for (;;) {
+        stratumd_frame_sent(a);
+        stratumd_frame_sent(b);
+        if (a->used == 0u && b->used == 0u) return;
+        const uint64_t due = b->used == 0u ? stratumd_frame_due(a)
+                           : a->used == 0u ? stratumd_frame_due(b)
+                           : stratumd_frame_due(a) < stratumd_frame_due(b)
+                               ? stratumd_frame_due(a) : stratumd_frame_due(b);
+        const uint64_t now = stm_mono_ns();
+        if (now >= due) continue;
+        /* An end or an error of the connection counts as something that came:
+         * the read behind this says which. */
+        struct pollfd p = { .fd = fd, .events = POLLIN };
+        if (poll(&p, 1, (int)((due - now + 999999u) / 1000000u)) > 0) return;
+    }
+}
+
+/* stratumd_read_full into a frame, from `at` on. What came of a request that was
+ * cut short counts too. */
+static int frame_read(int fd, stratumd_frame *f, uint32_t at, uint32_t len)
+{
+    size_t    done;
+    const int r = read_counted(fd, f->b + at, len, &done);
+    stratumd_frame_used(f, at + (uint32_t)done);
+    return r;
 }
 
 /* Decode 4-byte little-endian size header. */
@@ -386,13 +479,13 @@ static void test_in_request(uint8_t type)
 /* One request of the serial loop, whose size is in req[0..4): the rest of it read,
  * handled and answered. Anything but STM_OK ends the connection. */
 static stm_status serve_one(int fd, stratumd_conn *conn, stm_9p_server *srv,
-                            uint8_t *req, uint32_t size,
-                            uint8_t *resp, uint32_t msize_max, uid_t peer_uid,
+                            stratumd_frame *req, uint32_t size,
+                            stratumd_frame *resp, uid_t peer_uid,
                             const struct stm_ds_policy_table *user_policy)
 {
-    if (stratumd_read_full(fd, req + 4, size - 4u) != 0) return STM_EIO;
+    if (frame_read(fd, req, 4u, size - 4u) != 0) return STM_EIO;
     if (!stratumd_work_begin(conn)) return STM_EIO;
-    test_in_request(req[4]);
+    test_in_request(req->b[4]);
 
     /* TLY-A2-impl-1: pre-dispatch Tattach pattern enforcement. On refusal,
      * `resp_len` is populated with a well-formed Rlerror(EACCES); skip the
@@ -400,14 +493,16 @@ static stm_status serve_one(int fd, stratumd_conn *conn, stm_9p_server *srv,
      * no answer, is fatal per stm_9p_server_handle's contract. */
     uint32_t   resp_len = 0;
     stm_status rc       = STM_OK;
-    if (!stratumd_check_tattach(req, size, peer_uid, user_policy,
-                                resp, msize_max, &resp_len)) {
-        rc = stm_9p_server_handle(srv, req, size, resp, msize_max, &resp_len);
+    if (!stratumd_check_tattach(req->b, size, peer_uid, user_policy,
+                                resp->b, resp->cap, &resp_len)) {
+        rc = stm_9p_server_handle(srv, req->b, size, resp->b, resp->cap,
+                                  &resp_len);
         if (rc == STM_OK && resp_len == 0u) rc = STM_EPROTOCOL;
     }
+    stratumd_frame_used(resp, resp_len);
     stratumd_work_end(conn);
     if (rc != STM_OK) return rc;
-    return stratumd_write_full(fd, resp, resp_len) == 0 ? STM_OK : STM_EIO;
+    return stratumd_write_full(fd, resp->b, resp_len) == 0 ? STM_OK : STM_EIO;
 }
 
 static stm_status serve_client_on(int fd, stratumd_conn *conn, stm_fs *fs,
@@ -483,12 +578,12 @@ static stm_status serve_client_on(int fd, stratumd_conn *conn, stm_fs *fs,
 
     /* Per-connection req/resp buffers. Allocated once at msize_max;
      * the negotiated msize never exceeds this. Heap-allocated to keep
-     * stack pressure bounded (msize_max can be up to 1 MiB). */
-    uint8_t *req  = malloc(msize_max);
-    uint8_t *resp = malloc(msize_max);
-    if (!req || !resp) {
-        free(req);
-        free(resp);
+     * stack pressure bounded (msize_max can be up to 8 MiB). */
+    stratumd_frame req = { 0 }, resp = { 0 };
+    if (!stratumd_frame_fits(&req, msize_max) ||
+        !stratumd_frame_fits(&resp, msize_max)) {
+        stratumd_frame_free(&req);
+        stratumd_frame_free(&resp);
         conn_give_up(conn, served);
         close(fd);
         return STM_ENOMEM;
@@ -496,8 +591,9 @@ static stm_status serve_client_on(int fd, stratumd_conn *conn, stm_fs *fs,
 
     rc = STM_OK;
     while (1) {
+        stratumd_frames_rest(fd, &req, &resp);
         /* Read the 4-byte size header. EOF here = clean disconnect. */
-        int r = stratumd_read_full(fd, req, 4u);
+        int r = frame_read(fd, &req, 0u, 4u);
         if (r == 1) {
             rc = STM_OK;
             break;
@@ -506,7 +602,7 @@ static stm_status serve_client_on(int fd, stratumd_conn *conn, stm_fs *fs,
             rc = STM_EIO;
             break;
         }
-        uint32_t size = stratumd_decode_le32(req);
+        uint32_t size = stratumd_decode_le32(req.b);
         if (size < STM_9P_HDR_SIZE || size > msize_max) {
             /* Protocol violation: out-of-range size. The 9P spec
              * doesn't define a recovery path; close the connection. */
@@ -514,14 +610,14 @@ static stm_status serve_client_on(int fd, stratumd_conn *conn, stm_fs *fs,
             break;
         }
         if (!stratumd_req_begin(conn)) break;   /* a stop: rc is STM_OK */
-        rc = serve_one(fd, conn, srv, req, size, resp, msize_max,
+        rc = serve_one(fd, conn, srv, &req, size, &resp,
                        peer_uid, user_policy);
         stratumd_req_end(conn);
         if (rc != STM_OK) break;
     }
 
-    stm_ct_free(req, msize_max);
-    stm_ct_free(resp, msize_max);
+    stratumd_frame_free(&req);
+    stratumd_frame_free(&resp);
     conn_give_up(conn, served);
     close(fd);
     return rc;
@@ -1273,19 +1369,21 @@ static stm_status stratumd_accept_proxy_loop(int listen_fd,
 
 /* serve_one, for /ctl/. */
 static stm_status serve_ctl_one(int fd, stratumd_conn *conn, stm_lp9_server *srv,
-                                uint8_t *req, uint32_t size,
-                                uint8_t *resp, uint32_t msize_max)
+                                stratumd_frame *req, uint32_t size,
+                                stratumd_frame *resp)
 {
-    if (stratumd_read_full(fd, req + 4, size - 4u) != 0) return STM_EIO;
+    if (frame_read(fd, req, 4u, size - 4u) != 0) return STM_EIO;
     if (!stratumd_work_begin(conn)) return STM_EIO;
-    test_in_request(req[4]);
+    test_in_request(req->b[4]);
 
     uint32_t   resp_len = 0;
-    stm_status rc = stm_lp9_server_handle(srv, req, size, resp, msize_max, &resp_len);
+    stm_status rc = stm_lp9_server_handle(srv, req->b, size, resp->b, resp->cap,
+                                          &resp_len);
+    stratumd_frame_used(resp, resp_len);
     stratumd_work_end(conn);
     if (rc == STM_OK && resp_len == 0u) rc = STM_EPROTOCOL;
     if (rc != STM_OK) return rc;
-    return stratumd_write_full(fd, resp, resp_len) == 0 ? STM_OK : STM_EIO;
+    return stratumd_write_full(fd, resp->b, resp_len) == 0 ? STM_OK : STM_EIO;
 }
 
 static stm_status serve_ctl_client_on(int fd, stratumd_conn *conn, stm_ctl *ctl,
@@ -1345,11 +1443,11 @@ static stm_status serve_ctl_client_on(int fd, stratumd_conn *conn, stm_ctl *ctl,
         return rc;
     }
 
-    uint8_t *req  = malloc(msize_max);
-    uint8_t *resp = malloc(msize_max);
-    if (!req || !resp) {
-        free(req);
-        free(resp);
+    stratumd_frame req = { 0 }, resp = { 0 };
+    if (!stratumd_frame_fits(&req, msize_max) ||
+        !stratumd_frame_fits(&resp, msize_max)) {
+        stratumd_frame_free(&req);
+        stratumd_frame_free(&resp);
         conn_give_up(conn, served);
         close(fd);
         return STM_ENOMEM;
@@ -1357,23 +1455,24 @@ static stm_status serve_ctl_client_on(int fd, stratumd_conn *conn, stm_ctl *ctl,
 
     rc = STM_OK;
     while (1) {
-        int r = stratumd_read_full(fd, req, 4u);
+        stratumd_frames_rest(fd, &req, &resp);
+        int r = frame_read(fd, &req, 0u, 4u);
         if (r == 1) { rc = STM_OK; break; }
         if (r != 0) { rc = STM_EIO; break; }
 
-        uint32_t size = stratumd_decode_le32(req);
+        uint32_t size = stratumd_decode_le32(req.b);
         if (size < STM_LP9_HDR_SIZE || size > msize_max) {
             rc = STM_EPROTOCOL;
             break;
         }
         if (!stratumd_req_begin(conn)) break;   /* a stop: rc is STM_OK */
-        rc = serve_ctl_one(fd, conn, srv, req, size, resp, msize_max);
+        rc = serve_ctl_one(fd, conn, srv, &req, size, &resp);
         stratumd_req_end(conn);
         if (rc != STM_OK) break;
     }
 
-    stm_ct_free(req, msize_max);
-    stm_ct_free(resp, msize_max);
+    stratumd_frame_free(&req);
+    stratumd_frame_free(&resp);
     /* Its stm_ctl_conn's end decrements stm_ctl::worker_count and broadcasts
      * worker_cv, so a shutdown-blocked stm_ctl_destroy can unblock. */
     conn_give_up(conn, served);

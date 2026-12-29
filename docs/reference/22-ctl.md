@@ -268,7 +268,11 @@ installed each dataset's runtime DEK:
   Flush failure preserves the key for retry, but on a wedged pool, which takes
   no write any more: there the key goes, and the home's buffered writes with
   it. The answer waits until key and cleartext are wiped, for a pinned reader
-  up to a second. This prevents logout from
+  up to a second; with no memory for a map without the key (`STM_ENOMEM`) the
+  cleartext goes and the key stays for a retry. What a connection holds of its
+  last answers goes 100 ms after they were sent
+  ([stratumd](21-stratumd.md#what-a-connection-keeps-of-its-last-requests)).
+  This prevents logout from
   stranding dirty home data and breaking a later unrelated whole-pool fsync. Earlier releases
   leave the key available for surviving sessions. Explicit failed final eviction
   retains the lease for retry; connection teardown clears its identity before

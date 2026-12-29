@@ -123,6 +123,39 @@ stm_status stm_fs_pool_serve(int fd, stm_9p_server *srv,
  * retried; EAGAIN surfaced — the SO_RCVTIMEO idle path). */
 int      stratumd_read_full(int fd, void *buf, size_t len);
 int      stratumd_write_full(int fd, const void *buf, size_t len);
+
+/* A frame that a connection keeps from one request to the next. The first
+ * `used` bytes hold what requests and answers have put there since they were
+ * last wiped; the rest, of 8 MiB nearly all, was never written, and no page
+ * need stand behind it. Whoever writes to `b` says so (stratumd_frame_used).
+ *
+ * A connection keeps nothing of a home for long: what a frame holds is wiped once
+ * its answer is sent when it is little (STRATUMD_FRAME_LITTLE), and else
+ * STRATUMD_REST_MS after it last held as much, whatever small things come
+ * meanwhile, so that a reader of big pieces pays for no wipe between them. */
+#define STRATUMD_FRAME_LITTLE 4096u
+#define STRATUMD_REST_MS      100
+
+typedef struct {
+    uint8_t *b;
+    uint32_t cap, used;
+    uint64_t since;     /* stm_mono_ns of the last use that was not little */
+} stratumd_frame;
+
+/* Room for `need` bytes, of which a new allocation holds none. False: no memory,
+ * and the frame is empty. */
+bool stratumd_frame_fits(stratumd_frame *f, uint32_t need);
+void stratumd_frame_used(stratumd_frame *f, uint32_t len);
+void stratumd_frame_wipe(stratumd_frame *f);
+/* Its answer is sent: wipes what is little, or has been there long enough. */
+void stratumd_frame_sent(stratumd_frame *f);
+void stratumd_frame_free(stratumd_frame *f);
+/* When what is left in it is due to go (stm_mono_ns). */
+uint64_t stratumd_frame_due(const stratumd_frame *f);
+/* Before a read that waits for the next request on `fd`: returns when that comes,
+ * or with both frames wiped. */
+void stratumd_frames_rest(int fd, stratumd_frame *a, stratumd_frame *b);
+
 uint32_t stratumd_decode_le32(const uint8_t *p);
 bool     stratumd_check_tattach(const uint8_t *req, uint32_t req_len,
                                   uid_t peer_uid,
