@@ -1105,7 +1105,9 @@ STM_TEST(p9_socket_stratumd_names_the_files_of_records_that_contradict) {
     if (!fs) return;
 #define NAME(s) (const uint8_t *)(s), (uint8_t)(sizeof(s) - 1u)
     enum { SOUND = 5, FILES };
-    uint64_t a, b, up, ino[FILES];
+    uint64_t root = 0, a, b, up, ino[FILES];
+    STM_ASSERT_OK(stm_fs_init_dataset_root(fs, 1, 0755u, 0, 0, &root));
+    STM_ASSERT_EQ(root, 1u);
     STM_ASSERT_OK(stm_fs_mkdir(fs, 1, 1, NAME("a"), 0755u, 0, 0, &a));
     STM_ASSERT_OK(stm_fs_mkdir(fs, 1, a, NAME("b"), 0755u, 0, 0, &b));
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, b, NAME("one"), 0644u, 0, 0, &ino[0]));

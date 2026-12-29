@@ -2013,8 +2013,8 @@ static stm_extent_record ex_lone(uint64_t ds, uint64_t ino, uint64_t off, uint64
 }
 
 /* A check that goes on names so many files and counts the rest; it answers for memory that
- * it does not get at each place where it asks, and one block of three writes, or a long run
- * over two short ones, is one place. */
+ * it does not get at each place where it asks, and one block of three writes, a long run
+ * over two short ones, or a chain of which the ends do not meet, is one place. */
 STM_TEST(ex_a_check_that_goes_on_names_so_many_and_counts_the_rest) {
     enum { FILES = STM_EXTENT_CONFLICTS_NAMED + 6u };
     stm_extent_index *idx = ex_test_idx(9);
@@ -2024,20 +2024,26 @@ STM_TEST(ex_a_check_that_goes_on_names_so_many_and_counts_the_rest) {
     }
     const stm_extent_record alone = ex_lone(1u, 9000u, 0, 90000u, 4u);
     STM_ASSERT_OK(stm_extent_put_for_test(idx, &alone));
+    /* Two blocks each with its tag: the third has none in common with the first. */
+    for (uint64_t k = 0; k < 3u; k++) {
+        const stm_extent_record link = ex_lone(1u, 9001u + k, 0, 70000u + k, 4u);
+        STM_ASSERT_OK(stm_extent_put_for_test(idx, &link));
+    }
     stm_extent_conflicts got;
     STM_ASSERT_ERR(stm_extent_index_mount_validate(idx, UINT64_MAX, NULL, NULL, NULL), STM_ECORRUPT);
     STM_ASSERT_OK(stm_extent_index_mount_validate(idx, UINT64_MAX, NULL, NULL, &got));
-    STM_ASSERT_EQ(got.places, (uint64_t)FILES / 2u);
-    STM_ASSERT_EQ(got.files, (uint64_t)FILES);
+    STM_ASSERT_EQ(got.places, (uint64_t)FILES / 2u + 1u);
+    STM_ASSERT_EQ(got.files, (uint64_t)FILES + 3u);
     STM_ASSERT_EQ(got.n, STM_EXTENT_CONFLICTS_NAMED);
     for (uint32_t i = 0; i < got.n; i++) STM_ASSERT_EQ(got.named[i].ino, 10u + (uint64_t)i);
 
-    /* Chunks: one over blocks 0 to 2 of a stretch, two in it, and one that is apart. */
+    /* Chunks: one over blocks 0 to 2 of a stretch, two in it, and one that is apart; named
+     * in the reverse order of their hashes. */
     stm_extent_record chunk[4], cold = ex_lone(2u, 5u, 0, 0, 4u);
     const uint64_t at[4] = { 50000u, 50000u, 50002u, 60000u };
     for (unsigned i = 0; i < 4u; i++) {
         chunk[i] = ex_lone(1u, 1u, 0, at[i], 4u);
-        memset(chunk[i].content_hash, (int)(0x40u + i), STM_EXTENT_HASH_LEN);
+        memset(chunk[i].content_hash, (int)(0x43u - i), STM_EXTENT_HASH_LEN);
     }
     chunk[0].len = 3u * 4096u - 20u;
     cold.kind = STM_EXTENT_KIND_COLD;
@@ -2061,8 +2067,8 @@ STM_TEST(ex_a_check_that_goes_on_names_so_many_and_counts_the_rest) {
     }
     stm_extent_refuse_check_memory_for_test(0);
     STM_ASSERT_TRUE(refused >= 5u);     /* the parts twice, the heap, the places, the chunks */
-    STM_ASSERT_EQ(got.places, (uint64_t)FILES / 2u + 1u);
-    STM_ASSERT_EQ(got.files, (uint64_t)FILES + 3u);
+    STM_ASSERT_EQ(got.places, (uint64_t)FILES / 2u + 2u);
+    STM_ASSERT_EQ(got.files, (uint64_t)FILES + 6u);
     STM_ASSERT_EQ(got.n, STM_EXTENT_CONFLICTS_NAMED);
     /* The blocks of a device that is not asked are in no place. */
     STM_ASSERT_OK(stm_extent_index_mount_validate(idx, ~1ull, ex_name_others,

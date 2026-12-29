@@ -3879,7 +3879,6 @@ typedef struct {
     size_t      n, cap;
     uint8_t   (*chunks)[STM_EXTENT_HASH_LEN];       /* that have a block in one, sorted */
     size_t      n_chunks, cap_chunks;
-    uint64_t    devices;
     stm_status  err;
     stm_extent_conflicts *out;
     struct { uint64_t ds, ino, end; bool named; } now;
@@ -3956,17 +3955,15 @@ static stm_status ex_validate_cross_records(ex_validate_ctx *m, ex_twice *twice)
     return s;
 }
 
-static bool ex_twice_has(const ex_twice *t, uint64_t paddr, uint32_t nblocks) {
-    const uint16_t dev = stm_paddr_device(paddr);
-    if (dev < 64u && (t->devices >> dev & 1u) == 0) return false;
+/* A stretch is all that its runs reach, so a run of one begins in it. */
+static bool ex_twice_has(const ex_twice *t, uint64_t paddr) {
     size_t lo = 0, hi = t->n;                       /* the first that begins behind it */
     while (lo < hi) {
         const size_t mid = lo + (hi - lo) / 2u;
         if (t->v[mid].paddr <= paddr) lo = mid + 1u;
         else hi = mid;
     }
-    return (lo != 0 && paddr - t->v[lo - 1u].paddr < t->v[lo - 1u].nblocks) ||
-           (lo != t->n && t->v[lo].paddr - paddr < nblocks);
+    return lo != 0 && paddr - t->v[lo - 1u].paddr < t->v[lo - 1u].nblocks;
 }
 
 static int ex_hash_cmp(const void *x, const void *y) { return memcmp(x, y, STM_EXTENT_HASH_LEN); }
@@ -3975,7 +3972,8 @@ static int ex_hash_cmp(const void *x, const void *y) { return memcmp(x, y, STM_E
 static stm_status ex_twice_chunk(void *to, uint64_t paddr, uint64_t len,
                                  const uint8_t hash[STM_EXTENT_HASH_LEN]) {
     ex_twice *t = to;
-    if (len > UINT32_MAX || !ex_twice_has(t, paddr, ex_run_blocks(len))) return STM_OK;
+    (void)len;
+    if (!ex_twice_has(t, paddr)) return STM_OK;
     void *v = t->chunks;
     const bool room = ex_room(&v, t->n_chunks, &t->cap_chunks, sizeof *t->chunks);
     t->chunks = v;
@@ -4001,7 +3999,7 @@ static int ex_twice_record_cb(uint64_t ds, uint64_t ino, uint64_t off,
     t->now.end = off + r->len;
     if (t->now.named) return 0;
     for (uint8_t i = 0; !hit && i < r->n_replicas; i++)
-        hit = ex_twice_has(t, r->paddrs[i], ex_run_blocks(r->len));
+        hit = ex_twice_has(t, r->paddrs[i]);
     if (!hit && r->kind == STM_EXTENT_KIND_COLD && t->n_chunks != 0)
         hit = bsearch(r->content_hash, t->chunks, t->n_chunks, sizeof *t->chunks,
                       ex_hash_cmp) != NULL;
@@ -4078,7 +4076,7 @@ stm_status stm_extent_index_mount_validate(stm_extent_index *idx, uint64_t devic
     if (!idx) return STM_EINVAL;
     if (found) memset(found, 0, sizeof *found);
     ex_validate_ctx m = { .devices = devices, .err = STM_OK };
-    ex_twice twice = { .devices = devices, .err = STM_OK, .out = found };
+    ex_twice twice = { .err = STM_OK, .out = found };
     /* Before the lock: they have locks of their own. */
     if (others) {
         const stm_status os = others(others_ctx, ex_validate_other, &m);
