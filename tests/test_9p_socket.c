@@ -1184,6 +1184,10 @@ STM_TEST(p9_socket_stratumd_names_the_files_of_records_that_contradict) {
             STM_ASSERT_EQ(there != NULL, (bool)read_only);
             if (there) STM_ASSERT(strstr(there + 1, line[i]) == NULL);
         }
+        /* And no line more: a file named by its path is not named by its number too. */
+        size_t lines = 0;
+        for (const char *l = err; (l = strstr(l, "stratumd:   dataset ")) != NULL; l++) lines++;
+        STM_ASSERT_EQ(lines, read_only ? sizeof line / sizeof line[0] : 0u);
         STM_ASSERT(strstr(err, "sound") == NULL);
         STM_ASSERT(strstr(err, "more, not named") == NULL);
         STM_ASSERT(strchr(err, 0x1b) == NULL);
