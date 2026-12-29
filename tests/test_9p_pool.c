@@ -20,6 +20,7 @@
  */
 #include "tharness.h"
 #include "test_fs_common.h"
+#include "freed.h"
 
 #include "../src/9p/server_internal.h"
 #include "../src/cmd/stratumd/fs_pool.h"
@@ -1153,10 +1154,10 @@ static int fix_open_file(pool_fix *fx, uint32_t fid, const char *name,
 extern _Atomic int stm_stratumd_test_rest_ms;
 extern void (*_Atomic stm_stratumd_test_wiped)(const uint8_t *b, uint32_t len);
 
-enum { REST_BIG = 40000, REST_ANSWER = REST_BIG + 11 };
+enum { REST_BIG = 40000, REST_ANSWER = REST_BIG + 11, REST_REQUEST = 23, REST_BYTE = 0xa7 };
 
 static struct {
-    atomic_uint wipes, answers, dirty;
+    atomic_uint wipes, answers, requests, dirty;
     _Atomic uint32_t longest;
 } g_wiped;
 
@@ -1168,6 +1169,7 @@ static void sees_wiped(const uint8_t *b, uint32_t len)
     uint32_t was = atomic_load(&g_wiped.longest);
     while (len > was && !atomic_compare_exchange_weak(&g_wiped.longest, &was, len)) { }
     atomic_fetch_add(&g_wiped.answers, len == (uint32_t)REST_ANSWER);
+    atomic_fetch_add(&g_wiped.requests, len == (uint32_t)REST_REQUEST);
     atomic_fetch_add(&g_wiped.wipes, 1u);
 }
 
@@ -1187,8 +1189,9 @@ static void rest_case(const char *tag, uint32_t workers, bool dispatched, rest_k
     const bool long_rest = kind == REST_LONG;
     static uint8_t in[REST_BIG], frame[65536];
     static stm_fs_pool_test_hooks h = { .force_dispatch = stall_force_dispatch };
-    memset(in, 0xa7, sizeof in);
+    memset(in, REST_BYTE, sizeof in);
     memset(&g_wiped, 0, sizeof g_wiped);
+    stm_freed_look_for(REST_BYTE);
     stm_stratumd_test_rest_ms = long_rest ? 600000 : kind == REST_SHORT ? 1 : 200;
     stm_stratumd_test_wiped   = sees_wiped;
     pool_fix fx;
@@ -1218,10 +1221,17 @@ static void rest_case(const char *tag, uint32_t workers, bool dispatched, rest_k
             usleep(1000);
         }
         STM_ASSERT_TRUE(atomic_load(&g_wiped.answers) > 0u);
-        STM_ASSERT_TRUE(rest_reads_back(&fx, in, frame, 3));       /* and it goes on */
+        /* It goes on. The request came before its answer, so what it left has
+         * been wiped too, and the next one, a Tread, is alone in its frame. */
+        atomic_store(&g_wiped.requests, 0u);
+        STM_ASSERT_TRUE(rest_reads_back(&fx, in, frame, 3));
     }
     fix_down(&fx);
     STM_ASSERT_EQ(fx.sc.rc, STM_OK);
+    if (!long_rest) STM_ASSERT_TRUE(atomic_load(&g_wiped.requests) > 0u);
+    STM_ASSERT_TRUE(stm_freed_looked_into() > 0u);
+    STM_ASSERT_EQ(stm_freed_dirty(), 0u);
+    stm_freed_look_for(0u);
     STM_ASSERT_TRUE(atomic_load(&g_wiped.answers) >= 1u);          /* the end takes the rest */
     STM_ASSERT_EQ(atomic_load(&g_wiped.dirty), 0u);
     STM_ASSERT_TRUE(atomic_load(&g_wiped.longest) <= 65536u);
@@ -1238,6 +1248,94 @@ STM_TEST(p9_pool_worker_small_ones_keep_no_big_one) { rest_case("tick_w", 4, tru
 STM_TEST(p9_serial_busy_pays_for_no_wipe)      { rest_case("busy_s", 1, false, REST_LONG); }
 STM_TEST(p9_pool_reader_busy_pays_for_no_wipe) { rest_case("busy_r", 4, false, REST_LONG); }
 STM_TEST(p9_pool_worker_busy_pays_for_no_wipe) { rest_case("busy_w", 4, true, REST_LONG); }
+
+/* A worker that finds the next request waiting each time: its last answer goes
+ * all the same. Requests with these tags stand still until they are let go. */
+enum { STEP_TAG = 1000, STEPS = 3 };
+typedef struct { atomic_bool at[STEPS], go[STEPS]; } step_ctl;
+
+static void step_pre_handle(void *arg, uint16_t tag, uint8_t type)
+{
+    (void)type;
+    step_ctl *c = arg;
+    if (tag < STEP_TAG || tag >= STEP_TAG + STEPS) return;
+    atomic_store(&c->at[tag - STEP_TAG], true);
+    while (!atomic_load(&c->go[tag - STEP_TAG])) usleep(200);
+}
+
+static bool step_is_at(step_ctl *c, unsigned i)
+{
+    for (int ms = 0; ms < 30000 && !atomic_load(&c->at[i]); ms++) usleep(1000);
+    return atomic_load(&c->at[i]);
+}
+
+STM_TEST(p9_pool_worker_that_never_waits_keeps_nothing)
+{
+    static uint8_t in[REST_BIG], frame[65536];
+    static step_ctl c;
+    static stm_fs_pool_test_hooks h = { .pre_handle     = step_pre_handle,
+                                        .force_dispatch = stall_force_dispatch,
+                                        .arg            = &c };
+    memset(in, REST_BYTE, sizeof in);
+    memset(&g_wiped, 0, sizeof g_wiped);
+    stm_stratumd_test_rest_ms = 0;
+    stm_stratumd_test_wiped   = sees_wiped;
+    pool_fix fx;
+    uint32_t rlen = 0;
+    STM_ASSERT_TRUE(fix_up(&fx, "rest_q", /*workers=*/2));
+    stm_fs_pool_set_test_hooks(&h);
+    STM_ASSERT_EQ(fix_handshake(&fx, 0), 0);
+    STM_ASSERT_EQ(fix_open_file(&fx, 5, "f", NULL, 0), 0);
+    STM_ASSERT_EQ(send_all(fx.client_fd, frame, build_twrite(frame, 1, 5, 0, in, REST_BIG)), 0);
+    STM_ASSERT_EQ(recv_frame(fx.client_fd, frame, sizeof frame, &rlen), 0);
+    /* One worker stands still, the other has the read, and a third request is in
+     * the queue for sure once the flush sent behind it is answered. */
+    STM_ASSERT_EQ(send_all(fx.client_fd, frame, build_tgetattr(frame, STEP_TAG, 0)), 0);
+    STM_ASSERT_TRUE(step_is_at(&c, 0));
+    STM_ASSERT_EQ(send_all(fx.client_fd, frame, build_tread(frame, STEP_TAG + 1, 5, 0, REST_BIG)), 0);
+    STM_ASSERT_TRUE(step_is_at(&c, 1));
+    STM_ASSERT_EQ(send_all(fx.client_fd, frame, build_tgetattr(frame, STEP_TAG + 2, 0)), 0);
+    STM_ASSERT_EQ(send_all(fx.client_fd, frame, build_tflush(frame, 7, /*oldtag=*/999)), 0);
+    STM_ASSERT_EQ(recv_frame(fx.client_fd, frame, sizeof frame, &rlen), 0);
+    STM_ASSERT_EQ(frame[4], STM_9P_RFLUSH);
+    STM_ASSERT_EQ(atomic_load(&g_wiped.answers), 0u);
+    atomic_store(&c.go[1], true);
+    STM_ASSERT_EQ(recv_frame(fx.client_fd, frame, sizeof frame, &rlen), 0);
+    STM_ASSERT_EQ(rlen, (uint32_t)REST_ANSWER);
+    STM_ASSERT_TRUE(step_is_at(&c, 2));
+    STM_ASSERT_EQ(atomic_load(&g_wiped.answers), 1u);
+    atomic_store(&c.go[0], true);
+    atomic_store(&c.go[2], true);
+    for (unsigned i = 0; i < 2u; i++)
+        STM_ASSERT_EQ(recv_frame(fx.client_fd, frame, sizeof frame, &rlen), 0);
+    fix_down(&fx);
+    STM_ASSERT_EQ(fx.sc.rc, STM_OK);
+    stm_stratumd_test_wiped   = NULL;
+    stm_stratumd_test_rest_ms = 100;
+}
+
+/* A client that goes in the middle of a Twrite: what had come of it is wiped
+ * with everything else. */
+static void cut_short_case(const char *tag, uint32_t workers)
+{
+    static uint8_t in[REST_BIG], frame[65536];
+    memset(in, REST_BYTE, sizeof in);
+    stm_freed_look_for(REST_BYTE);
+    pool_fix fx;
+    STM_ASSERT_TRUE(fix_up(&fx, tag, workers));
+    STM_ASSERT_EQ(fix_handshake(&fx, 0), 0);
+    STM_ASSERT_EQ(fix_open_file(&fx, 5, "f", NULL, 0), 0);
+    (void)build_twrite(frame, 1, 5, 0, in, REST_BIG);
+    STM_ASSERT_EQ(send_all(fx.client_fd, frame, REST_BIG - 9000u), 0);
+    fix_down(&fx);
+    STM_ASSERT_ERR(fx.sc.rc, STM_EIO);
+    STM_ASSERT_TRUE(stm_freed_looked_into() > 0u);
+    STM_ASSERT_EQ(stm_freed_dirty(), 0u);
+    stm_freed_look_for(0u);
+}
+
+STM_TEST(p9_serial_a_request_cut_short_leaves_nothing) { cut_short_case("cut_s", 1); }
+STM_TEST(p9_pool_a_request_cut_short_leaves_nothing)   { cut_short_case("cut_p", 4); }
 
 /* Tclunk must WAIT for a pinned fid: park a Tread mid-(b) (pin held),
  * send Tclunk on the same fid, prove the clunk does NOT complete while
