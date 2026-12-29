@@ -113,7 +113,13 @@ actually accept()'ing) — they're NOT part of the deployment surface.
 2. Mount fs (stm_fs_mount + opts->keyfile_* / opts->janus_socket).
    A refused mount gets a stderr line saying why, where its status tells
    (say_why_mount_failed): among them STM_ECORRUPT, a volume whose records
-   contradict each other or cannot be read.
+   contradict each other or cannot be read, with a second line on what
+   --read-only would do about the first.
+   A read-only mount over records that contradict each other gets a line
+   that says so, one with the count of the files, and one for each of the
+   first 64: its dataset and its path, the first that a walk down the
+   dataset's directories meets, or its number where none has it
+   (say_conflicts). Control characters of a name are written as "?".
    A pool that mounted without a DAMAGED dataset (OPEN-BUGS (ca),
    12-dataset) gets one stderr line naming the count, then one per
    dataset (`dataset <id> (<name>): <reason> (rc=<status>)`, the reason

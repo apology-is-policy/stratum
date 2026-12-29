@@ -346,7 +346,12 @@ allocator of a FAULTED device is in no commit. For the check it holds 24 bytes i
 RAM for each run of blocks that a record or a chunk names: 48 MB for two million files of one extent, checked in 0.5 s
 (*measured*, M2), and at most some 380 MB for the 2 GiB of metadata of a 64 GiB volume without replicas or clones
 (*derived*: 121 records to a node). A clone's
-records are asked about again: as much once more for each.
+records are asked about again: as much once more for each. A volume that fails this is refused, since no record says
+which of two is right and the next free of one would give away what the other names. Mounted read-only it is served:
+nothing is freed then, each block is checked by its tag as it is read, and `stratumd` names the files that the
+contradiction concerns, the first 64 by their paths. In such a file what another write took does not read, and where
+two of its extents overlap either may be what is read; every other file is whole. Data that only snapshots name is
+said to be concerned without a file.
 
 ### 6.4 When data becomes durable
 
