@@ -713,10 +713,32 @@ static int cas_load_iter(const void *k, size_t klen,
     return 0;
 }
 
-/* That no two chunks have a block in common (CASReplicasDisjoint) is asked behind this, by the
- * mount's one check of all runs of blocks (stm_extent_index_mount_validate). */
+static int cas_paddr_cmp(const void *a, const void *b) {
+    const uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return (x > y) - (x < y);
+}
+
+/* No block is the first of two replicas (CASReplicasDisjoint), on any device: no insert makes
+ * that, on one that is being emptied neither. Whole runs of blocks, hot ones among them, the
+ * mount compares after this (stm_extent_index_mount_validate), on the devices that stay. */
+static stm_status cas_validate_shadow(const cas_load_ctx *lc) {
+    if (lc->shadow_len == 0) return STM_OK;
+    uint64_t *v = malloc(lc->shadow_len * STM_CAS_MAX_REPLICAS * sizeof *v);
+    if (!v) return STM_ENOMEM;
+    size_t n = 0;
+    for (size_t i = 0; i < lc->shadow_len; i++)
+        for (uint8_t k = 0; k < lc->shadow[i].n_replicas; k++)
+            v[n++] = lc->shadow[i].paddrs[k];
+    qsort(v, n, sizeof *v, cas_paddr_cmp);
+    stm_status s = STM_OK;
+    for (size_t i = 1; s == STM_OK && i < n; i++)
+        if (v[i - 1u] == v[i]) s = STM_ECORRUPT;
+    free(v);
+    return s;
+}
+
 stm_status stm_cas_index_load(stm_cas_index *idx,
-                                 const stm_tree_image_root *root) {
+                                 const stm_tree_image_root *root, bool written) {
     if (!idx || !root || root->paddr == 0) return STM_EINVAL;
     must_lock(&idx->lock);
     if (!cas_bound_locked(idx)) {
@@ -727,6 +749,7 @@ stm_status stm_cas_index_load(stm_cas_index *idx,
     cas_load_ctx lc = {0};
     stm_status s = stm_tree_image_load(&idx->image, root, cas_load_iter, &lc);
     if (lc.err != STM_OK) s = lc.err;
+    if (s == STM_OK && written) s = cas_validate_shadow(&lc);
     if (s != STM_OK) {
         /* A tree refused is not the image of these records. */
         stm_tree_image_close(&idx->image);

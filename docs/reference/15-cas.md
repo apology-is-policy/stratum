@@ -74,7 +74,7 @@ stm_status stm_cas_index_set_crypt_ctx(stm_cas_index *idx,
                                           const uint8_t *metadata_key,
                                           const uint64_t pool_uuid[2],
                                           const uint64_t device_uuid_0[2]);
-stm_status stm_cas_index_load    (stm_cas_index *idx, const stm_tree_image_root *root);
+stm_status stm_cas_index_load    (stm_cas_index *idx, const stm_tree_image_root *root, bool written);
 stm_status stm_cas_index_flush   (stm_cas_index *idx, uint64_t gen,
                                      stm_tree_image_root *out);
 stm_status stm_cas_index_finalize(stm_cas_index *idx);
@@ -345,10 +345,12 @@ each replica of each chunk, `length` bytes and their tag from its first
 block on, to `stm_extent_index_mount_validate`, and a block that a chunk
 has in common with a hot extent or with another chunk refuses the pool
 with STM_ECORRUPT, unless its device is being emptied, has left or is
-FAULTED (14-extent.md). A read-only open is not refused: it names the files
-instead, those of a chunk by the chunk's hash. The load itself compares no
-blocks, so that a read-only open gets as far as the one check. `stm_cas_insert` goes on refusing a chunk
-with the first block of another, on every device.
+FAULTED (14-extent.md). The
+load's own check asks for equal first blocks among the chunks only, and
+on every device: `stm_cas_insert` refuses a chunk with the first block of
+another there too. A read-only open is not refused: its load leaves that
+check out (`written` false), and the mount's names the files, those of a
+chunk by the chunk's hash.
 
 ## Auto-rehydrate on write
 

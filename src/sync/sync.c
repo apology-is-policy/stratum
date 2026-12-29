@@ -5073,7 +5073,7 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
         casi = root_get(&ub.ub_cas_index_root, ub.ub_cas_index_root_gen,
                         STM_BPTR_KIND_CAS, &s2->cas_index_root);
         if (casi == STM_OK)
-            casi = stm_cas_index_load(s2->cas_idx, &s2->cas_index_root);
+            casi = stm_cas_index_load(s2->cas_idx, &s2->cas_index_root, writable);
         if (casi != STM_OK) { stm_sync_close(s2); return casi; }
 
         /* 9.7-impl-1c-v: max(write_gen) is now reconstructed by

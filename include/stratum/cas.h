@@ -354,14 +354,20 @@ stm_status stm_cas_index_set_crypt_ctx(stm_cas_index *idx,
  * Fill the index from the tree at `root`, in place of everything it held. Where
  * it fails the index keeps what it held, and nothing of it counts as written.
  *
+ * `written` says that the pool takes writes. Then two entries with one first
+ * block are refused, on whatever device it is: the collection of one would give
+ * away what the other names. A pool that is only read takes them, and the
+ * mount's check of all records names their files.
+ *
  * STM_ECORRUPT for a node with another checksum, an entry that is malformed
- * (zero hash, zero length, zero refcount) or a block in two replica sets;
+ * (zero hash, zero length, zero refcount, a block twice in its replica set) or,
+ * with `written`, a first block in two entries;
  * STM_EBADTAG for a node that does not decrypt; STM_EINVAL without storage or
  * crypt context, or with no root.
  */
 STM_MUST_USE
 stm_status stm_cas_index_load(stm_cas_index *idx,
-                                 const stm_tree_image_root *root);
+                                 const stm_tree_image_root *root, bool written);
 
 /* The index's part of a commit, in the steps tree_image.h has them. */
 STM_MUST_USE

@@ -105,8 +105,9 @@ or two extents of a file one place, no record says which is right. A pool
 that is written is refused (`found` NULL: `STM_ECORRUPT` at the first),
 since the next free of one would give away what the other names. A pool
 opened read-only goes on (operator vote, 2026-12-29): the comparison keeps
-each stretch of blocks that more than one write claims, and only when there is one, or an overlap, a second walk of the records says whose they
-are: a hot record by its blocks, a cold one by the hash of its chunk, which
+each stretch of blocks that more than one write claims, and only when there
+is one, or an overlap, a second walk of the records says whose they are: a
+hot record by its blocks, a cold one by the hash of its chunk, which
 `others` gives again. `stm_extent_conflicts` has the count of the stretches
 and of the files, and the first `STM_EXTENT_CONFLICTS_NAMED` files by
 dataset and number. A sound mount pays nothing for it, neither memory nor a
