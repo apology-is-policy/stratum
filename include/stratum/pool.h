@@ -175,6 +175,9 @@ const stm_pool_device *  stm_pool_device_info(const stm_pool *p, uint16_t device
  * the lifetime of `p`. */
 const uint64_t *stm_pool_uuid(const stm_pool *p);
 
+/* Whether the pool was opened read-only (stm_pool_open_opts.read_only): it is never written. */
+bool stm_pool_is_read_only(const stm_pool *p);
+
 /* Current roster hash (le64 truncation of BLAKE3-256 over the encoded
  * 2048-byte roster). Stable across the lifetime of `p` for MVP;
  * device add/remove/fault in P5-4 will mutate it. */

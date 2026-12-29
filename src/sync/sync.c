@@ -683,6 +683,7 @@ struct stm_sync {
      * not run (read-only), else why the pass stopped. Fixed once the sync
      * is handed out. */
     stm_status        reconcile_rc;
+    stm_extent_conflicts conflicts;     /* found by the open of a read-only pool, set only there */
     /* RC-2: _Atomic so the lock-free read path can check it without
      * s->lock. One-way false->true; setters run under s->lock as
      * before (plain accesses on an _Atomic field are seq_cst). A
@@ -4592,7 +4593,7 @@ static bool sync_name_chunk(const stm_cas_record *r, void *ctx)
 {
     sync_chunk_names *c = ctx;
     for (uint8_t i = 0; c->err == STM_OK && i < r->n_replicas; i++)
-        c->err = c->name(c->to, r->paddrs[i], r->length);
+        c->err = c->name(c->to, r->paddrs[i], r->length, r->content_hash);
     return c->err == STM_OK;
 }
 
@@ -5090,7 +5091,9 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
         stm_status mv = stm_extent_index_mount_validate(s2->extent_idx,
                                                         sync_devices_asked(p),
                                                         sync_name_chunks,
-                                                        s2->cas_idx);
+                                                        s2->cas_idx,
+                                                        stm_pool_is_read_only(p)
+                                                            ? &s2->conflicts : NULL);
         if (mv != STM_OK) { stm_sync_close(s2); return mv; }
 
         /* 9.7-impl-1c-ii / iii / iv (vi closes): the inode, dirent,
@@ -8893,6 +8896,11 @@ stm_status stm_sync_dataset_damaged_why(stm_sync *s, uint64_t dataset_id)
 size_t stm_sync_damaged_count(stm_sync *s)
 {
     return s ? stm_dataset_index_damaged_count(s->dataset_idx) : 0u;
+}
+
+const stm_extent_conflicts *stm_sync_conflicts(const stm_sync *s)
+{
+    return s ? &s->conflicts : NULL;
 }
 
 stm_status stm_sync_reconcile_status(stm_sync *s)

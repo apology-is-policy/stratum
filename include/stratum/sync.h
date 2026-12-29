@@ -1546,6 +1546,14 @@ stm_status stm_sync_dataset_damaged_why(stm_sync *s, uint64_t dataset_id);
 size_t     stm_sync_damaged_count(stm_sync *s);
 
 /*
+ * What this open found that contradicts itself (stm_extent_index_mount_validate).
+ * Only an open of a read-only pool goes on over that, so for any other, and
+ * for a sound pool, every count is 0. Written before the open returns and
+ * never after: no lock. NULL for a NULL `s`.
+ */
+const stm_extent_conflicts *stm_sync_conflicts(const stm_sync *s);
+
+/*
  * How this open's bootstrap reconcile ended: STM_OK it swept the
  * metadata nodes no tree holds; STM_EROFS it did not run (read-only);
  * any other status is why the pass stopped, and nothing was swept. Until

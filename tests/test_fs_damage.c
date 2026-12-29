@@ -905,8 +905,44 @@ STM_TEST(fs_damage_after_the_mount_spares_the_other_datasets_writes)
 
 /* The record of a file of two blocks is moved on to a block of another file's two: to the
  * first, or to the second, where the two runs begin apart. Which of the two files is right
- * nobody can say, so no mount takes the volume, a read-only one neither. */
+ * nobody can say, so no mount that writes takes the volume; a read-only one names the two. */
 enum { DMG_NOT_MOVED, DMG_ON_THE_FIRST, DMG_ON_THE_SECOND };
+
+/* The mounts of a volume whose records contradict each other, or do not: to write, to read,
+ * and to write again. Of the files, `whole` reads and `lost` does not, where the volume is
+ * not sound; `n` of the two are named, `lost` the first of them where it is one. */
+static void dmg_mounts_of(bool sound, uint64_t ds, uint64_t whole, const uint8_t *whole_has,
+                          uint64_t lost, const uint8_t *lost_had, uint64_t other,
+                          const uint64_t *named, uint32_t n)
+{
+    for (int leg = 0; leg < 3; leg++) {
+        const bool read_only = leg == 1;
+        stm_status ms = STM_OK;
+        stm_fs *fs = dmg_mount(read_only, &ms);
+        STM_ASSERT_EQ(ms, sound || read_only ? STM_OK : STM_ECORRUPT);
+        STM_ASSERT((fs != NULL) == (sound || read_only));
+        if (!fs) continue;
+        STM_ASSERT_EQ(stm_fs_damaged_count(fs), 0u);
+        const stm_extent_conflicts *c = stm_fs_conflicts(fs);
+        STM_ASSERT_EQ(c->places, sound ? 0u : 1u);
+        STM_ASSERT_EQ(c->files, sound ? 0u : (uint64_t)n);
+        STM_ASSERT_EQ(c->n, sound ? 0u : n);
+        for (uint32_t i = 0; !sound && i < n; i++) {
+            STM_ASSERT_EQ(c->named[i].dataset_id, ds);
+            STM_ASSERT_EQ(c->named[i].ino, named[i]);
+        }
+        STM_ASSERT(dmg_reads(fs, ds, whole, whole_has, 64));
+        STM_ASSERT(dmg_reads(fs, ds, other, k_bytes_b, sizeof k_bytes_b));
+        if (lost != 0) {
+            uint8_t buf[64];
+            size_t got = 0;
+            const stm_status rs = stm_fs_read(fs, ds, lost, 0, buf, sizeof buf, &got);
+            STM_ASSERT_EQ(rs, sound ? STM_OK : STM_EBADTAG);
+            if (sound) STM_ASSERT_MEM_EQ(buf, lost_had, sizeof buf);
+        }
+        STM_ASSERT_OK(stm_fs_unmount(fs));
+    }
+}
 
 static void dmg_one_block_in_two_files(int moved)
 {
@@ -934,15 +970,10 @@ static void dmg_one_block_in_two_files(int moved)
     STM_ASSERT_OK(stm_fs_commit(fs));
     STM_ASSERT_OK(stm_fs_unmount(fs));
 
-    for (int read_only = 0; read_only < 2; read_only++) {
-        fs = dmg_mount(read_only != 0, &ms);
-        STM_ASSERT_EQ(ms, moved == DMG_NOT_MOVED ? STM_OK : STM_ECORRUPT);
-        STM_ASSERT((fs != NULL) == (moved == DMG_NOT_MOVED));
-        if (!fs) continue;
-        STM_ASSERT_EQ(stm_fs_damaged_count(fs), 0u);
-        STM_ASSERT(dmg_reads(fs, id.b, id.fd, data, 64));
-        STM_ASSERT_OK(stm_fs_unmount(fs));
-    }
+    static uint8_t first[8192];
+    memset(first, 'C', sizeof first);
+    const uint64_t named[2] = { id.fc < id.fd ? id.fc : id.fd, id.fc < id.fd ? id.fd : id.fc };
+    dmg_mounts_of(moved == DMG_NOT_MOVED, id.b, id.fc, first, id.fd, data, id.fb, named, 2u);
     unlink(g_tmp_path);
     unlink(g_key_path);
 }
@@ -1002,17 +1033,11 @@ static void dmg_one_block_in_a_chunk_too(int how)
     STM_ASSERT_OK(stm_fs_commit(fs));
     STM_ASSERT_OK(stm_fs_unmount(fs));
 
-    for (int read_only = 0; read_only < 2; read_only++) {
-        fs = dmg_mount(read_only != 0, &ms);
-        STM_ASSERT_EQ(ms, how == DMG_CHUNKS_APART ? STM_OK : STM_ECORRUPT);
-        STM_ASSERT((fs != NULL) == (how == DMG_CHUNKS_APART));
-        if (!fs) continue;
-        STM_ASSERT_EQ(stm_fs_damaged_count(fs), 0u);
-        STM_ASSERT(dmg_reads(fs, id.b, id.fc, cold, 64));
-        STM_ASSERT(dmg_reads(fs, id.b, id.fd, hot, 64));
-        STM_ASSERT_OK(stm_cas_lookup(stm_sync_cas_index(stm_fs_sync_for_test(fs)), hash, &chunk));
-        STM_ASSERT_OK(stm_fs_unmount(fs));
-    }
+    /* The second chunk is of no file, so where the two chunks meet only the first's is named. */
+    const bool file = how == DMG_FILE_ON_ITS_FIRST || how == DMG_FILE_ON_ITS_SECOND;
+    const uint64_t both[2] = { id.fc < id.fd ? id.fc : id.fd, id.fc < id.fd ? id.fd : id.fc };
+    dmg_mounts_of(how == DMG_CHUNKS_APART, id.b, id.fc, cold, file || how == DMG_CHUNKS_APART ? id.fd : 0,
+                  hot, id.fb, file ? both : &id.fc, file ? 2u : 1u);
     unlink(g_tmp_path);
     unlink(g_key_path);
 }
