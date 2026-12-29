@@ -221,7 +221,7 @@ static bool walks(uint64_t seed)
         /* Every other step puts bytes there. */
         const step_kind k = n % 2u == 0u ? WRITES : (step_kind)some(&w, KINDS);
         const stm_status s = one_step(&w, k);
-        g_did[k] += s == STM_OK;
+        if (s == STM_OK) g_did[k]++;
         STM_ASSERT(s != STM_ECORRUPT);
         if (stm_freed_dirty() != 0u) {
             printf("    seed %llu, step %u: %s\n", (unsigned long long)seed, n, g_name[k]);
