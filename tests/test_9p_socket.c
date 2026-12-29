@@ -1104,6 +1104,10 @@ STM_TEST(p9_socket_stratumd_names_the_files_of_records_that_contradict) {
     STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mo, &fs));
     if (!fs) return;
 #define NAME(s) (const uint8_t *)(s), (uint8_t)(sizeof(s) - 1u)
+    /* Controls, one of them a lone byte, a sign that turns the line around, a longer form of
+     * a control, letters, and a character that is cut short. */
+#define ODD "tw\x1b[31mo\xc2\x9b\x9b" "2J\xe2\x80\xae" "\xc0\x9b\xc3\xa9\xf0\x9f\x90\xaf\xe2\x80"
+#define ODD_SAID "tw?[31mo??2J???\xc3\xa9\xf0\x9f\x90\xaf??"
     enum { SOUND = 5, FILES };
     uint64_t root = 0, a, b, up, ino[FILES];
     STM_ASSERT_OK(stm_fs_init_dataset_root(fs, 1, 0755u, 0, 0, &root));
@@ -1111,7 +1115,7 @@ STM_TEST(p9_socket_stratumd_names_the_files_of_records_that_contradict) {
     STM_ASSERT_OK(stm_fs_mkdir(fs, 1, 1, NAME("a"), 0755u, 0, 0, &a));
     STM_ASSERT_OK(stm_fs_mkdir(fs, 1, a, NAME("b"), 0755u, 0, 0, &b));
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, b, NAME("one"), 0644u, 0, 0, &ino[0]));
-    STM_ASSERT_OK(stm_fs_create_file(fs, 1, a, NAME("tw\x1b[31mo\xc2\x9b\xc3\xa9"), 0644u, 0, 0, &ino[1]));
+    STM_ASSERT_OK(stm_fs_create_file(fs, 1, a, NAME(ODD), 0644u, 0, 0, &ino[1]));
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, 1, NAME("three"), 0644u, 0, 0, &ino[2]));
     static uint8_t name[255];
     memset(name, 'n', sizeof name);
@@ -1177,7 +1181,7 @@ STM_TEST(p9_socket_stratumd_names_the_files_of_records_that_contradict) {
         STM_ASSERT_EQ((int)rc, (int)(read_only ? STM_EBACKEND : STM_ECORRUPT));
         STM_ASSERT_EQ(strstr(err, "stratumd: with --read-only it is served") != NULL, !read_only);
         STM_ASSERT_EQ(strstr(err, "stratumd: 6 file(s) may be old in part") != NULL, (bool)read_only);
-        const char *const line[] = { ": /a/b/one\n", ": /a/tw?[31mo?\xc3\xa9\n", ": /three\n",
+        const char *const line[] = { ": /a/b/one\n", ": /a/" ODD_SAID "\n", ": /three\n",
                                      deep, longer, number };
         for (size_t i = 0; i < sizeof line / sizeof line[0]; i++) {
             const char *const there = strstr(err, line[i]);
@@ -1192,6 +1196,8 @@ STM_TEST(p9_socket_stratumd_names_the_files_of_records_that_contradict) {
         STM_ASSERT(strstr(err, "more, not named") == NULL);
         STM_ASSERT(strchr(err, 0x1b) == NULL);
     }
+#undef ODD
+#undef ODD_SAID
     unlink(g_tmp_path);
     unlink(g_key_path);
 }

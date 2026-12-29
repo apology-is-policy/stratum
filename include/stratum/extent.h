@@ -1411,7 +1411,8 @@ typedef struct {
  *     this through `others` (NULL for none): each run that it names is a
  *     write of its own, which has a block in common with no other. Only
  *     the blocks of the devices in `devices` are asked, bit n for device
- *     n, and those of any device past 63;
+ *     n, and those of any device past 63; on the rest only that no two
+ *     runs of `others` begin at one block;
  *   - Length / origin / off+len-overflow per-record invariants from
  *     ex_decode_value.
  *
@@ -1430,8 +1431,10 @@ typedef struct {
  * the other names. With `found`, for a pool that is only read, the check goes
  * on, says there what contradicts what, and answers STM_OK: nothing is freed,
  * and every block is checked by its tag as it is read, so a file whose block
- * another write took does not read there (STM_EBADTAG). Where two extents of
- * one file overlap, either may be what is read.
+ * another write took does not read there (STM_EBADTAG). Where extents of one
+ * file overlap, the one that begins first is what is read. In such a mount each
+ * lookup reads all the records that begin within the longest length before its
+ * offset, for the trees of snapshots too, which nothing here compares.
  *
  * Returns STM_OK on a clean sweep (damaged datasets included);
  * STM_ECORRUPT as above; STM_ENOMEM when there is no memory for the check,

@@ -251,7 +251,7 @@ _Static_assert(STM_SYNC_WRAPPED_KEY_LEN <= STM_KEYSCHEMA_WRAPPED_MAX,
  * hold. Pinned by specs/dcache_provisional.tla (NoVisiblePostEvict /
  * NoStuckProvisional; buggy cfgs visible_birth / stale_publish). */
 struct sync_dcache_entry {
-    uint8_t  key[STM_CAS_HASH_LEN];   /* COLD: content_hash; HOT: paddr0||gen||0 */
+    uint8_t  key[STM_CAS_HASH_LEN];   /* COLD: content_hash; HOT: dcache_key_hot */
     uint8_t  kind_tag;                /* STM_EXTENT_KIND_* -- disambiguates key space */
     _Atomic uint8_t visible;          /* RC-6 probe-visibility gate; see above */
     size_t   len;
@@ -274,8 +274,7 @@ _Static_assert(STM_EXTENT_HASH_LEN == STM_CAS_HASH_LEN,
  * the extent write path (above the cache impl) write-populates it. */
 static void dcache_drain(stm_sync *s);
 static void dcache_reclaim(void);
-static void dcache_key_hot(uint8_t out[STM_CAS_HASH_LEN],
-                           uint64_t paddr0, uint64_t gen, uint64_t serial);
+static void dcache_key_hot(uint8_t out[STM_CAS_HASH_LEN], const stm_extent_record *r);
 static void dcache_insert(stm_sync *s, const uint8_t key[STM_CAS_HASH_LEN],
                           uint8_t kind_tag,
                           const uint8_t *plaintext, size_t len,
@@ -5073,7 +5072,7 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
         casi = root_get(&ub.ub_cas_index_root, ub.ub_cas_index_root_gen,
                         STM_BPTR_KIND_CAS, &s2->cas_index_root);
         if (casi == STM_OK)
-            casi = stm_cas_index_load(s2->cas_idx, &s2->cas_index_root, writable);
+            casi = stm_cas_index_load(s2->cas_idx, &s2->cas_index_root);
         if (casi != STM_OK) { stm_sync_close(s2); return casi; }
 
         /* 9.7-impl-1c-v: max(write_gen) is now reconstructed by
@@ -10209,8 +10208,8 @@ static stm_status sync_write_index_commit_locked(stm_sync *s,
     /* Write-populate the decrypted-extent cache: the plaintext is in hand,
      * so a later re-read of this extent becomes a hit instead of a bdev
      * read + whole-extent decrypt. Keyed exactly as the HOT read path will
-     * look it up -- (paddr0 = replicas[0], gen = write_gen, serial), the
-     * identity stm_extent_overwrite just committed. Cache only on the
+     * look it up: by the record that stm_extent_overwrite just committed.
+     * Cache only on the
      * success path (after the extent is committed-live): a failed write
      * must not leave its never-live bytes in the cache. */
     {
@@ -10233,7 +10232,13 @@ static stm_status sync_write_index_commit_locked(stm_sync *s,
         if (sync_dek_find(s, dataset_id, res->enc_key_id) != NULL) {
             for (size_t k = 0; k < res->n_pieces; k++) {
                 uint8_t wkey[STM_CAS_HASH_LEN];
-                dcache_key_hot(wkey, wp[k].replicas[0], res->write_gen, wp[k].serial);
+                const stm_extent_record written = {
+                    .paddrs = { wp[k].replicas[0] }, .gen = res->write_gen,
+                    .serial = wp[k].serial, .origin_dataset_id = dataset_id,
+                    .origin_ino = ino, .origin_off = wp[k].off,
+                    .key_id = enc_key_id, .len = wp[k].len
+                };
+                dcache_key_hot(wkey, &written);
                 dcache_insert(s, wkey, STM_EXTENT_KIND_HOT,
                               (const uint8_t *)buf + (wp[k].off - off),
                               wp[k].len, /*visible_at_birth=*/true);
@@ -10655,15 +10660,20 @@ static bool sync_eio_unreadable(const bool *rec_bad, bool last_pass,
 
 /* #343 decrypted-extent cache helpers. Caller holds s->lock. */
 
-static void dcache_key_hot(uint8_t out[STM_CAS_HASH_LEN],
-                            uint64_t paddr0, uint64_t gen, uint64_t serial) {
-    memset(out, 0, STM_CAS_HASH_LEN);
-    le64 p = stm_store_le64(paddr0);
-    le64 g = stm_store_le64(gen);
-    le64 n = stm_store_le64(serial);
-    memcpy(out + 0, p.v, 8);
-    memcpy(out + 8, g.v, 8);
-    memcpy(out + 16, n.v, 8);
+/* What the nonce of a hot record's write is made of, and a digest of the rest that its tag
+ * answers for. No two writes have one nonce, but a hit checks no tag, and a volume that
+ * contradicts itself may say what it likes. */
+static void dcache_key_hot(uint8_t out[STM_CAS_HASH_LEN], const stm_extent_record *r) {
+    const le64 rest[5] = {
+        stm_store_le64(r->origin_dataset_id), stm_store_le64(r->origin_ino),
+        stm_store_le64(r->origin_off), stm_store_le64(r->key_id), stm_store_le64(r->len)
+    };
+    const le64 nonce[3] = { stm_store_le64(r->paddrs[0]), stm_store_le64(r->gen),
+                            stm_store_le64(r->serial) };
+    stm_blake3_hash h;
+    stm_blake3(rest, sizeof rest, &h);
+    memcpy(out, nonce, sizeof nonce);
+    memcpy(out + sizeof nonce, h.bytes, STM_CAS_HASH_LEN - sizeof nonce);
 }
 
 /* Bucket for a (key, kind) pair. The first 16 bytes tell nearly all keys apart
@@ -11224,7 +11234,7 @@ static bool sync_dcache_probe_pinned(stm_sync *s,
                                     slice_off, slice_len, buf);
     }
     uint8_t hkey[STM_CAS_HASH_LEN];
-    dcache_key_hot(hkey, rec->paddrs[0], rec->gen, rec->serial);
+    dcache_key_hot(hkey, rec);
     return dcache_lookup_copy(s, hkey, STM_EXTENT_KIND_HOT,
                                 rec->len, slice_off, slice_len, buf);
 }
@@ -11546,7 +11556,7 @@ static stm_status sync_extent_fetch_decrypt(stm_sync *s,
             s->read_prepopulate_test_hook(s->read_prepopulate_test_ctx);
 #endif
         uint8_t hkey[STM_CAS_HASH_LEN];
-        dcache_key_hot(hkey, rec.paddrs[0], rec.gen, rec.serial);
+        dcache_key_hot(hkey, &rec);
         /* Populate-vs-evict (RC-3 -> RC-6): the DEK was copied out
          * BEFORE the decrypt, so stm_sync_evict_dek (remove slot ->
          * dcache_drain, one s->lock hold) can run entirely inside this

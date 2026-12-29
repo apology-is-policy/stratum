@@ -2210,6 +2210,58 @@ static bool collect_entry(const stm_dataset_entry *entry, void *ctx)
     return true;
 }
 
+/* A line of text for a terminal or a log, with names in it that somebody else chose. */
+typedef struct {
+    char   s[1024];
+    size_t n;
+} said_line;
+
+/* How many bytes the character at `b` has and what its number is; 0 bytes where they are not
+ * UTF-8. */
+static size_t said_char(const uint8_t *b, size_t len, uint32_t *out)
+{
+    const size_t n = b[0] < 0x80u ? 1u : b[0] < 0xC2u ? 0u : b[0] < 0xE0u ? 2u
+                   : b[0] < 0xF0u ? 3u : b[0] < 0xF5u ? 4u : 0u;
+    if (n == 0 || n > len) return 0;
+    uint32_t c = n == 1u ? b[0] : b[0] & (0x7Fu >> n);
+    for (size_t i = 1u; i < n; i++) {
+        if ((b[i] & 0xC0u) != 0x80u) return 0;
+        c = c << 6 | (b[i] & 0x3Fu);
+    }
+    if (n == 3u && (c < 0x800u || (c >= 0xD800u && c < 0xE000u))) return 0;
+    if (n == 4u && (c < 0x10000u || c > 0x10FFFFu)) return 0;
+    *out = c;
+    return n;
+}
+
+/* A control character, one that turns the text around or ends its line, and a byte that is of no
+ * character, which a terminal may take for one of those, is a '?' there. A line that is too long
+ * ends in dots. */
+static void line_add(said_line *l, const uint8_t *b, size_t len)
+{
+    for (size_t i = 0; i < len;) {
+        uint32_t c = 0;
+        size_t n = said_char(b + i, len - i, &c);
+        const bool no = n == 0 || c < 0x20u || (c >= 0x7Fu && c < 0xA0u) ||
+                        (c >= 0x2028u && c <= 0x202Eu) || (c >= 0x2066u && c <= 0x2069u);
+        const size_t room = sizeof l->s - 4u - l->n;
+        if (n == 0) n = 1u;
+        if (room < (no ? 1u : n)) {             /* full from here on */
+            memset(l->s + l->n, '.', room + 3u);
+            l->n += room;
+            l->s[l->n + 3u] = '\0';
+            return;
+        }
+        if (no) l->s[l->n++] = '?';
+        else {
+            memcpy(l->s + l->n, b + i, n);
+            l->n += n;
+        }
+        l->s[l->n] = '\0';
+        i += n;
+    }
+}
+
 /* (ca): the pool mounted without each dataset whose tree failed its check;
  * the operator hears which, since every op on them now refuses. */
 static void say_damaged_datasets(const stm_stratumd_opts *opts, stm_fs *fs)
@@ -2223,9 +2275,10 @@ static void say_damaged_datasets(const stm_stratumd_opts *opts, stm_fs *fs)
         for (size_t i = 0; i < l.n; i++) {
             stm_status why = stm_fs_dataset_damaged_why(fs, l.e[i].id);
             if (why == STM_OK) continue;
-            fprintf(stderr, "stratumd:   dataset %llu (%.*s): %s (rc=%d)\n",
-                    (unsigned long long)l.e[i].id,
-                    (int)l.e[i].name_len, (const char *)l.e[i].name,
+            said_line name = { .n = 0 };
+            line_add(&name, l.e[i].name, l.e[i].name_len);
+            fprintf(stderr, "stratumd:   dataset %llu (%s): %s (rc=%d)\n",
+                    (unsigned long long)l.e[i].id, name.s,
                     why == STM_EIO ? "the device failed a read of its tree"
                                    : "its tree failed its integrity check",
                     (int)why);
@@ -2240,27 +2293,6 @@ static void say_damaged_datasets(const stm_stratumd_opts *opts, stm_fs *fs)
                     "delete its snapshots and write its id to the ctl file "
                     "datasets/<id>/destroy, and the next mount completes the "
                     "reconcile\n");
-}
-
-/* A line of text for a terminal or a log, with names in it that somebody else chose: what is a
- * control character there is a '?' here. One that is too long ends in dots. */
-typedef struct {
-    char   s[1024];
-    size_t n;
-} said_line;
-
-static void line_add(said_line *l, const uint8_t *b, size_t len)
-{
-    for (size_t i = 0; i < len; i++) {
-        if (l->n == sizeof l->s - 4u) {
-            memcpy(l->s + l->n, "...", 4u);
-            return;
-        }
-        const bool c1 = b[i] == 0xC2u && i + 1u < len && b[i + 1u] >= 0x80u && b[i + 1u] < 0xA0u;
-        l->s[l->n++] = b[i] < 0x20u || b[i] == 0x7Fu || c1 ? '?' : (char)b[i];
-        l->s[l->n] = '\0';
-        if (c1) i++;
-    }
 }
 
 /* A directory that the walk for the paths came to, and by which other. */
@@ -2373,11 +2405,12 @@ static void say_conflicts(const stm_stratumd_opts *opts, stm_fs *fs)
     fprintf(stderr, "stratumd: %s is damaged: some of its records contradict each other, so it "
                     "is served read-only\n", opts->fs_path);
     if (c->files == 0)
-        fprintf(stderr, "stratumd: no file has a part in it: %llu place(s) of data that only "
-                        "snapshots name\n", (unsigned long long)c->places);
+        fprintf(stderr, "stratumd: no file that can be read has a part in it: %llu place(s) of "
+                        "data that only a snapshot, a damaged dataset or nothing names\n",
+                (unsigned long long)c->places);
     else
         fprintf(stderr, "stratumd: %llu file(s) may be old in part, or not read there; no other "
-                        "file has a part in it:\n", (unsigned long long)c->files);
+                        "that can be read has a part in it:\n", (unsigned long long)c->files);
     damaged_list l = { NULL, 0, 0 };
     if (stm_fs_dataset_iter(fs, collect_entry, &l) != STM_OK) l.n = 0;
     for (uint32_t at = 0, to; at < c->n; at = to) {

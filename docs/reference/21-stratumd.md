@@ -119,7 +119,9 @@ actually accept()'ing) — they're NOT part of the deployment surface.
    that says so, one with the count of the files, and one for each of the
    first 64: its dataset and its path, the first that a walk down the
    dataset's directories meets, or its number where none has it
-   (say_conflicts). Control characters of a name are written as "?".
+   (say_conflicts). In a name, here and in the lines on damaged datasets, a
+   control character, one that turns the text around and a byte that is not
+   UTF-8 are each written as "?".
    The walk comes to each directory once and ends with the last file
    found; for one that no directory has it reads them all, before the
    socket is there.

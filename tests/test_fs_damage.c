@@ -907,7 +907,7 @@ STM_TEST(fs_damage_after_the_mount_spares_the_other_datasets_writes)
 /* The record of a file of two blocks is moved on to a block of another file's two: to the
  * first, or to the second, where the two runs begin apart. Which of the two files is right
  * nobody can say, so no mount that writes takes the volume; a read-only one names the two. */
-enum { DMG_NOT_MOVED, DMG_ON_THE_FIRST, DMG_ON_THE_SECOND };
+enum { DMG_NOT_MOVED, DMG_ON_THE_FIRST, DMG_ON_THE_SECOND, DMG_WITH_ITS_NONCE };
 
 /* The mounts of a volume whose records contradict each other, or do not: to write, to read,
  * and to write again. Of the files, `whole` reads and `lost` does not, where the volume is
@@ -969,6 +969,13 @@ static void dmg_one_block_in_two_files(int moved)
     STM_ASSERT_OK(stm_extent_lookup_at(idx, id.b, id.fd, 0, &d));
     STM_ASSERT_EQ(c.len, (uint64_t)sizeof data);
     if (moved != DMG_NOT_MOVED) d.paddrs[0] = c.paddrs[0] + (moved == DMG_ON_THE_SECOND);
+    if (moved == DMG_WITH_ITS_NONCE) {          /* only whose it was tells them apart */
+        d.gen = c.gen;
+        d.link_gen = c.link_gen;
+        d.serial = c.serial;
+        STM_ASSERT_EQ(d.len, c.len);
+        STM_ASSERT_TRUE(d.origin_ino != c.origin_ino);
+    }
     raw_claim(fs, id.b, 4u, 4u);
     STM_ASSERT_OK(stm_extent_put_for_test(idx, &d));
     STM_ASSERT_OK(stm_fs_commit(fs));
@@ -985,6 +992,64 @@ static void dmg_one_block_in_two_files(int moved)
 STM_TEST(fs_two_files_on_blocks_of_their_own_mount) { dmg_one_block_in_two_files(DMG_NOT_MOVED); }
 STM_TEST(fs_two_files_on_one_first_block_do_not_mount) { dmg_one_block_in_two_files(DMG_ON_THE_FIRST); }
 STM_TEST(fs_two_files_whose_runs_overlap_do_not_mount) { dmg_one_block_in_two_files(DMG_ON_THE_SECOND); }
+/* The first one's plaintext is in the cache when the second one is read. */
+STM_TEST(fs_two_files_with_one_nonce_do_not_read_each_other) { dmg_one_block_in_two_files(DMG_WITH_ITS_NONCE); }
+
+/* A file has an extent within another of its own, one long before it. A mount that is only read
+ * gives the long one's bytes, in reads of any size, and no zeros behind the short one. */
+STM_TEST(fs_a_file_whose_extents_overlap_reads_whole) {
+    enum { LONG = 1024 * 1024 };
+    static uint8_t data[LONG], back[LONG];
+    dmg_pool_ids id;
+    dmg_build("fs_overlap", 0, &id);
+    stm_status ms = STM_OK;
+    stm_fs *fs = dmg_mount(false, &ms);
+    STM_ASSERT_OK(ms);
+    if (!fs) return;
+    for (size_t i = 0; i < sizeof data; i++) data[i] = (uint8_t)(1u + (i / 4096u * 7u + i) % 255u);
+    STM_ASSERT_OK(stm_fs_write(fs, id.b, id.fc, 0, data, sizeof data));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_write(fs, id.b, id.fd, 0, data + 4096, 4096u));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    stm_extent_index *idx = stm_sync_extent_index(stm_fs_sync_for_test(fs));
+    stm_extent_record c, d;
+    STM_ASSERT_OK(stm_extent_lookup_at(idx, id.b, id.fc, 0, &c));
+    STM_ASSERT_OK(stm_extent_lookup_at(idx, id.b, id.fd, 0, &d));
+    STM_ASSERT_EQ(c.len, (uint64_t)LONG);
+    STM_ASSERT_EQ(d.len, 4096u);
+    d.ino = id.fc;                              /* the same write, as a reflink names it */
+    d.off = LONG / 2;
+    raw_claim(fs, id.b, 4u, 4u);
+    STM_ASSERT_OK(stm_extent_put_for_test(idx, &d));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+
+    STM_ASSERT(dmg_mount(false, &ms) == NULL);
+    STM_ASSERT_ERR(ms, STM_ECORRUPT);
+    fs = dmg_mount(true, &ms);
+    STM_ASSERT_OK(ms);
+    if (!fs) return;
+    const stm_extent_conflicts *f = stm_fs_conflicts(fs);
+    STM_ASSERT_TRUE(f->places == 0u && f->files == 1u && f->n == 1u);
+    STM_ASSERT_TRUE(f->named[0].dataset_id == id.b && f->named[0].ino == id.fc);
+    static const size_t STEP[] = { 4096u, 65536u, 100000u, LONG };
+    for (size_t k = 0; k < sizeof STEP / sizeof STEP[0]; k++) {
+        memset(back, 0, sizeof back);
+        for (size_t at = 0; at < sizeof back;) {
+            const size_t want = sizeof back - at < STEP[k] ? sizeof back - at : STEP[k];
+            size_t got = 0;
+            STM_ASSERT_OK(stm_fs_read(fs, id.b, id.fc, at, back + at, want, &got));
+            STM_ASSERT_TRUE(got != 0u && got <= want);
+            if (got == 0u) break;
+            at += got;
+        }
+        STM_ASSERT_MEM_EQ(back, data, sizeof back);
+    }
+    STM_ASSERT(dmg_reads(fs, id.b, id.fd, data + 4096, 64));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
 
 /* A chunk of cold data has blocks as a file has them. A file's record is moved on to one of
  * a chunk's, or a second chunk has one of them in its second replica. */

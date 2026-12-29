@@ -560,15 +560,12 @@ static bool cd_commit(cd_env *e)
     return e->named.paddr != was;
 }
 
-/* As a pool that takes writes loads it, or one that is only read. */
-static stm_status cd_again_as(cd_env *e, bool written)
+static stm_status cd_again(cd_env *e)
 {
     stm_cas_index_close(e->x);
     cd_index(e);
-    return stm_cas_index_load(e->x, &e->named, written);
+    return stm_cas_index_load(e->x, &e->named);
 }
-
-static stm_status cd_again(cd_env *e) { return cd_again_as(e, true); }
 
 static uint32_t cd_refs(const stm_cas_index *x, const uint8_t hash[STM_CAS_HASH_LEN])
 {
@@ -587,12 +584,12 @@ STM_TEST(cas_disk_round_trip) {
     STM_ASSERT_OK(stm_cas_index_create(0, &bare));
     STM_ASSERT_ERR(stm_cas_index_flush(bare, 1u, &none), STM_EINVAL);
     STM_ASSERT_ERR(stm_cas_index_verify(bare), STM_EINVAL);
-    STM_ASSERT_ERR(stm_cas_index_load(e.x, &none, true), STM_EINVAL);
+    STM_ASSERT_ERR(stm_cas_index_load(e.x, &none), STM_EINVAL);
     STM_ASSERT_OK(stm_cas_index_verify(e.x));
 
     /* No entry at all: a tree all the same, and an empty index out of it. */
     STM_ASSERT_TRUE(cd_commit(&e));
-    STM_ASSERT_ERR(stm_cas_index_load(bare, &e.named, true), STM_EINVAL);
+    STM_ASSERT_ERR(stm_cas_index_load(bare, &e.named), STM_EINVAL);
     stm_cas_index_close(bare);
     STM_ASSERT_OK(cd_again(&e));
     size_t n = 9;
@@ -634,7 +631,7 @@ STM_TEST(cas_disk_round_trip) {
     /* A load that fails leaves the index what it held, and none of it written. */
     stm_tree_image_root bad = e.named;
     bad.csum[7] ^= 1u;
-    STM_ASSERT_ERR(stm_cas_index_load(e.x, &bad, true), STM_ECORRUPT);
+    STM_ASSERT_ERR(stm_cas_index_load(e.x, &bad), STM_ECORRUPT);
     STM_ASSERT_OK(stm_cas_count(e.x, &n));
     STM_ASSERT_EQ(n, (size_t)4);
     STM_ASSERT_TRUE(cd_commit(&e));
@@ -645,7 +642,7 @@ STM_TEST(cas_disk_round_trip) {
     stm_cas_index_close(e.x);
     cd_index(&e);
     STM_ASSERT_OK(stm_cas_index_set_crypt_ctx(e.x, T_CX(other, CD_POOL, CD_DEV)));
-    STM_ASSERT_ERR(stm_cas_index_load(e.x, &e.named, true), STM_EBADTAG);
+    STM_ASSERT_ERR(stm_cas_index_load(e.x, &e.named), STM_EBADTAG);
     cd_close(&e);
 }
 
@@ -800,7 +797,7 @@ STM_TEST(cas_disk_every_change_reaches_the_tree) {
         /* What a mount would find, beside the index that goes on. */
         cd_env m = e;
         cd_index(&m);
-        STM_ASSERT_OK(stm_cas_index_load(m.x, &m.named, true));
+        STM_ASSERT_OK(stm_cas_index_load(m.x, &m.named));
         STM_ASSERT_EQ(cd_refs(m.x, a), ra);
         STM_ASSERT_EQ(cd_refs(m.x, b), rb);
         STM_ASSERT_EQ(cd_refs(m.x, c), UINT32_MAX);
@@ -962,7 +959,7 @@ static cd_entry cd_sound(uint8_t key, uint8_t n, uint64_t p)
     return f;
 }
 
-static stm_status cd_load_forged(cd_env *e, const cd_entry *v, size_t n, bool written)
+static stm_status cd_load_forged(cd_env *e, const cd_entry *v, size_t n)
 {
     static const stm_tree_image_source src = {
         .key_len = STM_CAS_HASH_LEN, .record = forged_record, .each = forged_each,
@@ -978,17 +975,15 @@ static stm_status cd_load_forged(cd_env *e, const cd_entry *v, size_t n, bool wr
     STM_ASSERT_OK(stm_tree_image_flush(&im, e->gen++, &e->named));
     STM_ASSERT_OK(stm_tree_image_finalize(&im));
     stm_tree_image_close(&im);
-    return cd_again_as(e, written);
+    return cd_again(e);
 }
 
-/* A load takes sound entries with no first block in two of them, and nothing else; for a pool
- * that is only read, those too. */
+/* A load takes sound entries and nothing else. A block in two of them is for the check of
+ * all records to find (stm_extent_index_mount_validate). */
 STM_TEST(cas_disk_load_takes_sound_entries_and_nothing_else) {
     cd_env e;
     cd_open(&e, "forged");
-    for (uint32_t leg = 0; ; leg++) {
-        const uint32_t c = leg / 2u;
-        const bool written = leg % 2u == 0;
+    for (uint32_t c = 0; ; c++) {
         cd_entry v[4] = { cd_sound(1, 4, 100), cd_sound(2, 1, 200),
                           cd_sound(3, 2, 300), cd_sound(9, 3, 400) };
         stm_status want = STM_ECORRUPT;
@@ -1002,7 +997,7 @@ STM_TEST(cas_disk_load_takes_sound_entries_and_nothing_else) {
         case 5:  cd_put64(&v[1], 16, 999); break;           /* past its replicas */
         case 6:  cd_put64(&v[2], 16, 0); break;
         case 7:  cd_put64(&v[3], 24, 400); break;           /* twice in one set */
-        case 8:  cd_put64(&v[3], 24, 102); if (!written) want = STM_OK; break;     /* in the first's too */
+        case 8:  cd_put64(&v[3], 24, 102); want = STM_OK; break;    /* in the first's too */
         case 9:  cd_put64(&v[1], 40, 0); break;             /* no reference */
         case 10: cd_put64(&v[1], 40, UINT64_C(1) << 32); break;
         case 11: cd_put64(&v[1], 40, UINT32_MAX); want = STM_OK; break;
@@ -1011,8 +1006,8 @@ STM_TEST(cas_disk_load_takes_sound_entries_and_nothing_else) {
         case 14: v[1].len = 65u; break;
         default: more = false; want = STM_OK; break;
         }
-        stm_status s = cd_load_forged(&e, v, 4, written);
-        if (s != want) printf("  info: forgery %u, written %d\n", c, written);
+        stm_status s = cd_load_forged(&e, v, 4);
+        if (s != want) printf("  info: forgery %u\n", c);
         STM_ASSERT_EQ(s, want);
         size_t n = 9;
         STM_ASSERT_OK(stm_cas_count(e.x, &n));
@@ -1020,7 +1015,7 @@ STM_TEST(cas_disk_load_takes_sound_entries_and_nothing_else) {
         /* A tree refused is not taken for the index's: its next commit writes
          * all it holds. */
         STM_ASSERT_EQ(cd_commit(&e), want != STM_OK);
-        if (!more && !written) break;
+        if (!more) break;
     }
     cd_close(&e);
 }

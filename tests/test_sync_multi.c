@@ -14404,8 +14404,9 @@ STM_TEST(sync_multi_the_same_blocks_on_a_degraded_device_refuse_the_pool) {
 }
 
 /* No write makes two chunks with one first block, on a device that is being emptied neither,
- * where the check of all records does not ask: a pool that takes writes is refused for them
- * there too, one that is only read opens, and each file reads by its other replica. */
+ * where the check of all records asks for nothing else: a pool that takes writes is refused for
+ * them there too, one that is only read names their files, and each reads by its other
+ * replica. */
 STM_TEST(sync_multi_two_chunks_on_one_first_block_refuse_a_pool_that_is_written) {
     enum { K = 4096 };
     static uint8_t was[2][K], back[K];
@@ -14450,9 +14451,11 @@ STM_TEST(sync_multi_two_chunks_on_one_first_block_refuse_a_pool_that_is_written)
                       read_only ? STM_OK : STM_ECORRUPT);
     }
     if (s) {
-        STM_ASSERT_EQ(stm_sync_conflicts(s)->places, 0u);
+        const stm_extent_conflicts *c = stm_sync_conflicts(s);
+        STM_ASSERT_TRUE(c->places == 1u && c->files == 2u && c->n == 2u);
         for (uint64_t i = 0; i < 2; i++) {
             size_t got = 0;
+            STM_ASSERT_TRUE(c->named[i].dataset_id == 1u && c->named[i].ino == i + 1u);
             STM_ASSERT_OK(stm_sync_read_extent(s, 1, i + 1u, 0, back, sizeof back, &got));
             STM_ASSERT(got == K && memcmp(back, was[i], K) == 0);
         }

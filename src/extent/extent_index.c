@@ -182,6 +182,9 @@ struct stm_extent_index {
      * index's lifetime. NULL pre-attach — every op refuses with
      * STM_EINVAL. */
     stm_dataset_index    *ds_idx;
+    /* The mount found records that contradict each other and goes on, to be read
+     * only: extents of one file may overlap. Set before anybody looks one up. */
+    bool                  overlaps;
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     unsigned              shift_fail_del;
     unsigned              shift_fail_put;
@@ -558,7 +561,9 @@ static stm_status ex_collect_in_ino_locked(stm_extent_index *idx,
 
 typedef struct {
     uint64_t           ds, off;
-    stm_extent_record  last;    /* the last that starts at or before off, if any */
+    bool               overlaps;
+    stm_extent_record  last;    /* the last that starts at or before off, if any; no scan
+                                 * goes past one that covers it */
     bool               met;
     uint64_t           next;    /* where the first past it starts */
     stm_status         err;
@@ -566,6 +571,10 @@ typedef struct {
     bool               hooked;
 #endif
 } ex_around_ctx;
+
+static ex_around_ctx ex_around_at(const stm_extent_index *idx, uint64_t ds, uint64_t off) {
+    return (ex_around_ctx){ .ds = ds, .off = off, .overlaps = idx->overlaps };
+}
 
 static bool ex_covers(const ex_around_ctx *c) {
     return c->met && c->off - c->last.off < c->last.len;
@@ -621,11 +630,14 @@ static void ex_around_again(void *ctx) {
  * No two overlap (extent.tla, NoOverlapWithinIno), so only the last that starts at
  * or before the offset can cover it. Under a pin two scans are two moments, and a
  * writer may have put a record in between: so each scan runs to the file's end and
- * reads one moment, and the answer is one scan's alone. */
+ * reads one moment, and the answer is one scan's alone.
+ * Where extents may overlap one that ends before the offset says nothing of those
+ * that start before it: all that can reach the offset are asked, and the first of
+ * them is read. At each offset that is one record, wherever a read begins. */
 static stm_status ex_around(ex_scan_fn scan, const void *tree, uint64_t ino,
                             ex_around_ctx *c)
 {
-    for (uint64_t back = EX_STEP;; ) {
+    for (uint64_t back = c->overlaps ? EX_REACH : EX_STEP;; ) {
         const uint64_t first = c->off > back ? c->off - back : 0u;
         ex_around_again(c);
         stm_status s = scan(tree, ino, first, c);
@@ -654,7 +666,7 @@ static stm_status ex_collect_touching_locked(stm_extent_index *idx, uint64_t ds,
                                              uint64_t end, ex_collect_ctx *out)
 {
     memset(out, 0, sizeof *out);
-    ex_around_ctx a = { .ds = ds, .off = off };
+    ex_around_ctx a = ex_around_at(idx, ds, off);
     stm_status s = ex_around(ex_scan_live, idx, ino, &a);
     if (s != STM_OK) return s;
     const uint64_t first = ex_covers(&a) ? a.last.off : a.next;
@@ -2696,7 +2708,7 @@ stm_status stm_extent_record_promote_read_hit(stm_extent_index *idx,
         return STM_EINVAL;
     }
 
-    ex_around_ctx a = { .ds = dataset_id, .off = off };
+    ex_around_ctx a = ex_around_at(idx, dataset_id, off);
     stm_status cs = ex_around(ex_scan_live, idx, ino, &a);
     if (cs != STM_OK || !ex_covers(&a)) {
         must_unlock(&idx->lock);
@@ -2761,7 +2773,7 @@ static stm_status ex_lookup_at_impl(const stm_extent_index *idx,
         return STM_EINVAL;
     }
 
-    ex_around_ctx a = { .ds = dataset_id, .off = off };
+    ex_around_ctx a = ex_around_at(idx, dataset_id, off);
     stm_status cs = ex_around(ex_scan_live, m, ino, &a);
     must_unlock(lock);
     return ex_answer(&a, cs, out_extent, out_next);
@@ -2826,7 +2838,7 @@ static stm_status ex_lookup_at_concurrent_impl(const stm_extent_index *idx,
     }
 
     const ex_pinned_tree tree = { .eng = eng, .ebr = ebr };
-    ex_around_ctx c = { .ds = dataset_id, .off = off };
+    ex_around_ctx c = ex_around_at(idx, dataset_id, off);
     return ex_answer(&c, ex_around(ex_scan_pinned, &tree, ino, &c), out_extent,
                      out_next);
 }
@@ -3784,9 +3796,12 @@ static void ex_write_digest(const stm_extent_record *r, uint8_t out[12]) {
     memcpy(out, h.bytes, 12u);
 }
 
+static bool ex_asked(uint64_t devices, uint64_t paddr) {
+    const uint16_t dev = stm_paddr_device(paddr);
+    return dev >= 64u || (devices >> dev & 1u) != 0;
+}
+
 static stm_status ex_validate_keep(ex_validate_ctx *m, const ex_run *run) {
-    const uint16_t dev = stm_paddr_device(run->paddr);
-    if (dev < 64u && (m->devices >> dev & 1u) == 0) return STM_OK;
     const size_t part = m->n / EX_PART_RUNS;
     if (part == m->cap_parts) {
         const size_t cap = part == 0 ? 16u : part * 2u;
@@ -3811,14 +3826,16 @@ static uint32_t ex_run_blocks(uint64_t len) {
 }
 
 /* A run that no extent record has: a write of its own, so its number here is in the place of
- * the digest. */
+ * the digest. On a device that is not asked no two of these begin at one block all the same
+ * (stm_cas_insert), and only that is asked there. */
 static stm_status ex_validate_other(void *to, uint64_t paddr, uint64_t len,
                                     const uint8_t hash[STM_EXTENT_HASH_LEN]) {
     (void)hash;
     ex_validate_ctx *m = to;
     if (m->err != STM_OK) return m->err;
     if (len > UINT32_MAX) return m->err = STM_ECORRUPT;     /* no write is that long */
-    ex_run run = { .paddr = paddr, .nblocks = ex_run_blocks(len) };
+    ex_run run = { .paddr = paddr,
+                   .nblocks = ex_asked(m->devices, paddr) ? ex_run_blocks(len) : 1u };
     const uint64_t nth = m->n;
     memcpy(run.write, &nth, sizeof nth);
     return m->err = ex_validate_keep(m, &run);
@@ -3844,6 +3861,7 @@ static int ex_validate_record_cb(uint64_t ds, uint64_t ino, uint64_t off,
     ex_write_digest(r, run.write);
     for (uint8_t i = 0; i < r->n_replicas; i++) {
         run.paddr = r->paddrs[i];
+        if (!ex_asked(m->devices, run.paddr)) continue;
         m->err = ex_validate_keep(m, &run);
         if (m->err != STM_OK) return 1;
     }
@@ -3879,6 +3897,7 @@ typedef struct {
     size_t      n, cap;
     uint8_t   (*chunks)[STM_EXTENT_HASH_LEN];       /* that have a block in one, sorted */
     size_t      n_chunks, cap_chunks;
+    uint64_t    devices;        /* as ex_validate_ctx has them */
     stm_status  err;
     stm_extent_conflicts *out;
     struct { uint64_t ds, ino, end; bool named; } now;
@@ -3999,7 +4018,7 @@ static int ex_twice_record_cb(uint64_t ds, uint64_t ino, uint64_t off,
     t->now.end = off + r->len;
     if (t->now.named) return 0;
     for (uint8_t i = 0; !hit && i < r->n_replicas; i++)
-        hit = ex_twice_has(t, r->paddrs[i]);
+        hit = ex_asked(t->devices, r->paddrs[i]) && ex_twice_has(t, r->paddrs[i]);
     if (!hit && r->kind == STM_EXTENT_KIND_COLD && t->n_chunks != 0)
         hit = bsearch(r->content_hash, t->chunks, t->n_chunks, sizeof *t->chunks,
                       ex_hash_cmp) != NULL;
@@ -4076,7 +4095,7 @@ stm_status stm_extent_index_mount_validate(stm_extent_index *idx, uint64_t devic
     if (!idx) return STM_EINVAL;
     if (found) memset(found, 0, sizeof *found);
     ex_validate_ctx m = { .devices = devices, .err = STM_OK };
-    ex_twice twice = { .err = STM_OK, .out = found };
+    ex_twice twice = { .devices = devices, .err = STM_OK, .out = found };
     /* Before the lock: they have locks of their own. */
     if (others) {
         const stm_status os = others(others_ctx, ex_validate_other, &m);
@@ -4108,8 +4127,10 @@ stm_status stm_extent_index_mount_validate(stm_extent_index *idx, uint64_t devic
     if (vs == STM_OK && m.max_write_gen > idx->current_txg) {
         idx->current_txg = m.max_write_gen;
     }
+    const bool goes_on = vs == STM_OK && (twice.n != 0 || m.overlap);
+    if (goes_on) idx->overlaps = true;
     must_unlock(&idx->lock);
-    if (vs == STM_OK && (twice.n != 0 || m.overlap)) {
+    if (goes_on) {
         found->places = twice.n;
         vs = ex_twice_name(idx, others, others_ctx, &twice);
     }
@@ -4398,7 +4419,7 @@ static stm_status ex_lookup_at_root_impl(stm_extent_index *idx,
 
     const ex_frozen_tree tree = { .ds_idx = ds_idx, .paddr = root_paddr,
                                   .gen = root_gen, .csum = root_csum };
-    ex_around_ctx c = { .ds = dataset_id, .off = off };
+    ex_around_ctx c = ex_around_at(idx, dataset_id, off);
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     c.hooked = true;
 #endif
