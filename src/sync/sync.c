@@ -209,11 +209,14 @@ _Static_assert(STM_SYNC_WRAPPED_KEY_LEN <= STM_KEYSCHEMA_WRAPPED_MAX,
  * ~100-120 MB (well under the byte cap: the cache was SLOT-bound again, the
  * same #343 signature one order up). 2048 slots puts the byte cap back in
  * charge. At 2048 the old linear-scan lookup would cost ~30us/read, so the
- * lookup goes through a chained hash (buckets + per-entry next; 1-based
- * indices so calloc-zero stays a valid empty cache); insert-side scans
- * (free slot, LRU victim) stay linear -- they run per-miss, not per-read. */
-#define STM_DCACHE_ENTRIES     2048u
-#define STM_DCACHE_HASH_BUCKETS 4096u                  /* 2x entries; power of 2 */
+ * lookup goes through a chained hash (buckets + per-entry next).
+ *
+ * Re-sized 2026-12-29 (measured on-device): every write takes an entry, a
+ * file of two bytes too, so a few thousand small files pushed 120 MB of long
+ * ones out of 2048. The one to let go is found in a heap, not by a walk, so
+ * the count costs little; pieces of 8 KiB on average fill the bytes first. */
+#define STM_DCACHE_ENTRIES     16384u
+#define STM_DCACHE_HASH_BUCKETS 32768u                 /* 2x entries; power of 2 */
 #define STM_DCACHE_BYTES_MAX   (128u * 1024u * 1024u)  /* 128 MiB per-sync cap */
 #define STM_DCACHE_LOG_EVERY   1024u                   /* STM_DCACHE_STATS dev log cadence */
 
@@ -221,7 +224,8 @@ _Static_assert(STM_SYNC_WRAPPED_KEY_LEN <= STM_KEYSCHEMA_WRAPPED_MAX,
  * EBR-pinned for LOCK-FREE READERS -- the first stage of retiring s->lock
  * from the extent data path. Entries are heap-allocated, IMMUTABLE ONCE
  * LINKED (identity + payload fields; lru_tick is advisory atomic metadata,
- * hnext is chain plumbing mutated only under dcache_wlock), and allocated
+ * hnext is chain plumbing mutated only under dcache_wlock, slot and
+ * slot_tick are the writers' own under it), and allocated
  * fresh per insert -- never rewritten in place, so a reader that matched an
  * entry's key can never copy a different key's bytes (the slot-reuse ABA is
  * designed out structurally, not guarded against). Readers walk the atomic
@@ -252,6 +256,8 @@ struct sync_dcache_entry {
     size_t   len;
     _Atomic uint64_t lru_tick;        /* advisory LRU; relaxed stores/loads */
     struct sync_dcache_entry *_Atomic hnext;  /* bucket chain; NULL == end */
+    size_t   slot;                    /* where it stands in dcache_slots */
+    uint64_t slot_tick;               /* the lru_tick it stands there by */
     uint8_t  plaintext[];             /* len bytes tail-allocated: one block,
                                        * one retire, one memzero+free */
 };
@@ -298,13 +304,15 @@ struct stm_sync {
      * order: s->lock -> dcache_wlock; the cache functions never take
      * s->lock. All-NULL heads/slots (from calloc) are a valid empty
      * cache; dcache_wlock is initialized with s->lock at sync_alloc.
-     * dcache_slots[] is the writer's bookkeeping index (free-slot +
-     * LRU-victim scans); readers never touch it. dcache_bytes counts
-     * LINKED bytes -- an evicted entry's bytes leave the budget at
-     * unlink, transiently before its EBR grace expires (the retire
-     * backlog is bounded by the try_advance driven from every insert). */
+     * dcache_slots[0 .. dcache_count) is the writer's index of what is
+     * linked, a heap with the smallest slot_tick at its top; readers
+     * never touch it. dcache_bytes counts LINKED bytes -- an evicted
+     * entry's bytes leave the budget at unlink, before its EBR grace
+     * expires. Whoever unlinks drives the epoch past that grace
+     * (dcache_reclaim): on a server at rest nobody else would. */
     struct sync_dcache_entry *_Atomic dcache_hash[STM_DCACHE_HASH_BUCKETS];
     struct sync_dcache_entry *dcache_slots[STM_DCACHE_ENTRIES];
+    size_t           dcache_count;
     pthread_mutex_t  dcache_wlock;
     _Atomic uint64_t dcache_tick;
     _Atomic size_t   dcache_bytes;
@@ -8780,12 +8788,12 @@ stm_status stm_sync_evict_dek(stm_sync *s, uint64_t dataset_id)
 
     /* RC-2: publishes a copy whose slot holds no key; the removed key's
      * bytes are scrubbed when the retired map is EBR-reclaimed
-     * (dek_map_destroy), not synchronously here — the COW hygiene
-     * window (audit F2): the raw DEK lingers in the unreachable
-     * retired map until the next epoch advance (driven at every
-     * publish), bounded and unreachable, matching the RC-1 retire
-     * posture. The dcache_drain below covers the PLAINTEXT the DEK
-     * protected. A failed copy (STM_ENOMEM) leaves the key installed. */
+     * (dek_map_destroy). The dcache_drain below covers the PLAINTEXT the
+     * DEK protected, and drives the epoch until both are wiped: nothing
+     * else may happen on this server for hours. stm_fs_evict_dek holds
+     * fs->global exclusive, so no op is pinned and holds them back; for a
+     * caller without that, a pinned reader does until a later reclaim. A
+     * failed copy (STM_ENOMEM) leaves the key installed. */
     sync_dek_slot *slot = sync_dek_find_any(s, dataset_id, key_id);
     if (!slot || !slot->locked) {
         size_t at = slot ? (size_t)(slot - dek_map_load(s)->slots) : 0;
@@ -10703,13 +10711,59 @@ static void dcache_entry_destroy(void *p) {
     free(e);
 }
 
-/* Unlink + retire the entry at dcache_slots[slot_idx]; dcache_wlock held. */
-static void dcache_evict_locked(stm_sync *s, size_t slot_idx) {
-    struct sync_dcache_entry *victim = s->dcache_slots[slot_idx];
+/* Free what was unlinked before this call: what is retired in one epoch goes
+ * with the third advance from there. A reader that is pinned meanwhile holds
+ * some back, for a later call to free. Not under dcache_wlock. */
+static void dcache_reclaim(void) {
+    for (int i = 0; i < 3; i++) (void)stm_ebr_try_advance();
+}
+
+/* Put `e` into the heap at the free slot `i`, or where it belongs above or
+ * below that; dcache_wlock held. */
+static void dcache_slot_put(stm_sync *s, size_t i, struct sync_dcache_entry *e) {
+    struct sync_dcache_entry **h = s->dcache_slots;
+    while (i > 0 && h[(i - 1u) / 2u]->slot_tick > e->slot_tick) {
+        h[i] = h[(i - 1u) / 2u];
+        h[i]->slot = i;
+        i = (i - 1u) / 2u;
+    }
+    for (;;) {
+        size_t c = 2u * i + 1u;
+        if (c + 1u < s->dcache_count && h[c + 1u]->slot_tick < h[c]->slot_tick) c++;
+        if (c >= s->dcache_count || h[c]->slot_tick >= e->slot_tick) break;
+        h[i] = h[c];
+        h[i]->slot = i;
+        i = c;
+    }
+    h[i] = e;
+    e->slot = i;
+}
+
+/* The entry used longest ago; dcache_wlock held, one entry at least. A hit
+ * only moves an entry's lru_tick, so a slot_tick is that or an earlier one:
+ * the top is the oldest of all where the two agree, and else goes down to
+ * where it belongs now. Hits that go on meanwhile do not keep us here: there
+ * are no more steps than entries. */
+static struct sync_dcache_entry *dcache_oldest_locked(stm_sync *s) {
+    for (size_t left = s->dcache_count; left > 0; left--) {
+        struct sync_dcache_entry *e = s->dcache_slots[0];
+        const uint64_t t = atomic_load_explicit(&e->lru_tick,
+                                                memory_order_relaxed);
+        if (t <= e->slot_tick) break;
+        e->slot_tick = t;
+        dcache_slot_put(s, 0, e);
+    }
+    return s->dcache_slots[0];
+}
+
+/* Unlink + retire a linked entry; dcache_wlock held. The caller calls
+ * dcache_reclaim behind the lock. */
+static void dcache_evict_locked(stm_sync *s, struct sync_dcache_entry *victim) {
     dcache_hash_unlink(s, victim);
     atomic_fetch_sub_explicit(&s->dcache_bytes, victim->len,
                               memory_order_relaxed);
-    s->dcache_slots[slot_idx] = NULL;
+    struct sync_dcache_entry *last = s->dcache_slots[--s->dcache_count];
+    if (last != victim) dcache_slot_put(s, victim->slot, last);
     if (stm_ebr_retire(victim, dcache_entry_destroy) != STM_OK) {
         /* Retire-record OOM (~32 bytes): leak the entry rather than free
          * under a possibly-pinned reader (the engine's posture). Already
@@ -10721,18 +10775,20 @@ static void dcache_evict_locked(stm_sync *s, size_t slot_idx) {
  * dcache_wlock held. The kill arm of the RC-6 commit-or-kill publish
  * (formerly the RC-3 self-remove repair, which ran as its own lock
  * hold and left the [insert, self-remove] span probe-visible -- the
- * audit-F1 residual RC-6 closes). The O(slots) walk is drain's own
- * shape and runs only on the pathological race path. */
+ * audit-F1 residual RC-6 closes). */
 static void dcache_remove_key_locked(stm_sync *s,
                                        const uint8_t key[STM_CAS_HASH_LEN],
                                        uint8_t kind_tag) {
-    for (size_t i = 0; i < STM_DCACHE_ENTRIES; i++) {
-        struct sync_dcache_entry *e = s->dcache_slots[i];
-        if (!e) continue;
+    struct sync_dcache_entry *e =
+        atomic_load_explicit(&s->dcache_hash[dcache_bucket(key, kind_tag)],
+                             memory_order_relaxed);
+    while (e != NULL) {
+        struct sync_dcache_entry *next =
+            atomic_load_explicit(&e->hnext, memory_order_relaxed);
         if (e->kind_tag == kind_tag
-                && memcmp(e->key, key, STM_CAS_HASH_LEN) == 0) {
-            dcache_evict_locked(s, i);
-        }
+                && memcmp(e->key, key, STM_CAS_HASH_LEN) == 0)
+            dcache_evict_locked(s, e);
+        e = next;
     }
 }
 
@@ -10830,61 +10886,41 @@ static void dcache_insert(stm_sync *s,
         }
     }
 
-    size_t free_slot = STM_DCACHE_ENTRIES;
-    for (;;) {
-        if (free_slot == STM_DCACHE_ENTRIES) {
-            for (size_t i = 0; i < STM_DCACHE_ENTRIES; i++) {
-                if (!s->dcache_slots[i]) { free_slot = i; break; }
-            }
-        }
-        if (free_slot != STM_DCACHE_ENTRIES
-            && atomic_load_explicit(&s->dcache_bytes, memory_order_relaxed)
-                   + len <= STM_DCACHE_BYTES_MAX)
-            break;
-        /* No free slot OR over budget: unlink + retire the least-
-         * recently-used linked entry and retry. Terminates: each pass
-         * removes one linked entry + reduces linked bytes; once empty,
-         * bytes==0 and len<=max (guarded above) guarantees a fit. */
-        size_t vi = STM_DCACHE_ENTRIES;
-        uint64_t vt = 0;
-        for (size_t i = 0; i < STM_DCACHE_ENTRIES; i++) {
-            struct sync_dcache_entry *e = s->dcache_slots[i];
-            if (!e) continue;
-            uint64_t t = atomic_load_explicit(&e->lru_tick,
-                                              memory_order_relaxed);
-            if (vi == STM_DCACHE_ENTRIES || t < vt) { vi = i; vt = t; }
-        }
-        if (vi == STM_DCACHE_ENTRIES) {        /* defensive: nothing linked */
-            pthread_mutex_unlock(&s->dcache_wlock);
-            return;
-        }
-        dcache_evict_locked(s, vi);
-        if (free_slot == STM_DCACHE_ENTRIES) free_slot = vi;
+    /* No slot left or over budget: let the one go that was used longest ago,
+     * until it fits. Each pass takes one entry and its bytes; with none left
+     * there is room for any len that is let in above. */
+    bool let_go = false;
+    while (s->dcache_count == STM_DCACHE_ENTRIES
+           || atomic_load_explicit(&s->dcache_bytes, memory_order_relaxed)
+                  > STM_DCACHE_BYTES_MAX - len) {
+        dcache_evict_locked(s, dcache_oldest_locked(s));
+        let_go = true;
     }
 
     struct sync_dcache_entry *e = malloc(sizeof *e + len);
     if (!e) {                                  /* best-effort: skip on OOM */
         pthread_mutex_unlock(&s->dcache_wlock);
+        if (let_go) dcache_reclaim();
         return;
     }
     memcpy(e->key, key, STM_CAS_HASH_LEN);
     e->kind_tag = kind_tag;
     atomic_init(&e->visible, visible_at_birth ? 1 : 0);
     e->len      = len;
-    atomic_init(&e->lru_tick,
-                atomic_fetch_add_explicit(&s->dcache_tick, 1,
-                                          memory_order_relaxed) + 1);
+    e->slot_tick = atomic_fetch_add_explicit(&s->dcache_tick, 1,
+                                             memory_order_relaxed) + 1;
+    atomic_init(&e->lru_tick, e->slot_tick);
     atomic_init(&e->hnext, NULL);
     memcpy(e->plaintext, plaintext, len);
+    dcache_slot_put(s, s->dcache_count++, e);
     /* Everything initialized -- NOW link (the release publish). */
     dcache_hash_link(s, e);
-    s->dcache_slots[free_slot] = e;
     atomic_fetch_add_explicit(&s->dcache_bytes, len, memory_order_relaxed);
     pthread_mutex_unlock(&s->dcache_wlock);
 
-    /* Drive reclamation from the retire-bearing path (the spec's
-     * pending-gated advance). Non-blocking; takes no stratum locks. */
-    (void)stm_ebr_try_advance();
+    /* Non-blocking; takes no stratum locks. */
+    if (let_go) dcache_reclaim();
+    else        (void)stm_ebr_try_advance();
 }
 
 /* RC-6 (#35): commit-or-kill a provisional HOT populate -- the exact-
@@ -10940,7 +10976,7 @@ static void dcache_publish_hot_gated(stm_sync *s, stm_ebr_thread *ebr,
         dcache_remove_key_locked(s, key, STM_EXTENT_KIND_HOT);
     }
     pthread_mutex_unlock(&s->dcache_wlock);
-    if (!alive) (void)stm_ebr_try_advance();
+    if (!alive) dcache_reclaim();
 }
 
 static void dcache_drain(stm_sync *s) {
@@ -10953,17 +10989,15 @@ static void dcache_drain(stm_sync *s) {
      * view; the EBR grace covers them until they exit. */
     for (size_t b = 0; b < STM_DCACHE_HASH_BUCKETS; b++)
         atomic_store_explicit(&s->dcache_hash[b], NULL, memory_order_release);
-    for (size_t i = 0; i < STM_DCACHE_ENTRIES; i++) {
-        struct sync_dcache_entry *e = s->dcache_slots[i];
-        if (!e) continue;
-        s->dcache_slots[i] = NULL;
+    while (s->dcache_count > 0) {
+        struct sync_dcache_entry *e = s->dcache_slots[--s->dcache_count];
         if (stm_ebr_retire(e, dcache_entry_destroy) != STM_OK) {
             /* leak -- safer than freeing under a pinned reader */
         }
     }
     atomic_store_explicit(&s->dcache_bytes, 0, memory_order_relaxed);
     pthread_mutex_unlock(&s->dcache_wlock);
-    (void)stm_ebr_try_advance();
+    dcache_reclaim();
 }
 
 static void dcache_account(stm_sync *s, bool hit) {

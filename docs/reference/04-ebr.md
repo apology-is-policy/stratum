@@ -146,7 +146,8 @@ or threads are involved.
 - Retire + advance + dtor invocation.
 - Advance blocked by a lagging reader; proceeds after its exit.
 - Heartbeat drops the pin so advance can proceed.
-- `pending_retires` / `current_epoch` observability.
+- `pending_retires` / `current_epoch` observability; the count is exact
+  again behind threads that retired and advanced at once.
 - Nested-enter is UB, so tested indirectly by "enter without exit is
   still reaped at thread_free" (not actually supported; behavior is
   caller-beware).

@@ -35,11 +35,12 @@ never looked up again.
 > lookup, and made the WRITE path populate it. **RC-1** (the RC arc,
 > `docs/rc-design.md` §4; modeled by `specs/dcache_ebr.tla`) reworked it onto
 > **EBR-pinned lock-free readers** — the first stage of retiring `s->lock`
-> from the extent data path. This section describes the RC-1 shape.
+> from the extent data path. This section describes the RC-1 shape, with the
+> writers' heap and the count of 2026-12-29.
 
 ```c
-#define STM_DCACHE_ENTRIES      2048u
-#define STM_DCACHE_HASH_BUCKETS 4096u                   /* 2x entries; power of 2 */
+#define STM_DCACHE_ENTRIES      16384u
+#define STM_DCACHE_HASH_BUCKETS 32768u                  /* 2x entries; power of 2 */
 #define STM_DCACHE_BYTES_MAX    (128u * 1024u * 1024u)  /* 128 MiB ceiling */
 
 struct sync_dcache_entry {
@@ -48,27 +49,35 @@ struct sync_dcache_entry {
     size_t   len;
     _Atomic uint64_t lru_tick;        /* advisory LRU; relaxed */
     struct sync_dcache_entry *_Atomic hnext;  /* bucket chain; NULL == end */
+    size_t   slot;                    /* where it stands in dcache_slots */
+    uint64_t slot_tick;               /* the lru_tick it stands there by */
     uint8_t  plaintext[];             /* len bytes tail-allocated */
 };
 ```
 
 Entries are **heap-allocated, immutable once linked** (identity + payload
 fields; `lru_tick` is advisory atomic metadata, `hnext` is chain plumbing
-mutated only under the writer lock), allocated **fresh per insert** — never
+mutated only under the writer lock, `slot` and `slot_tick` are the writers' own
+under it), allocated **fresh per insert** — never
 rewritten in place, so a reader that matched an entry's key can never copy a
 different key's bytes (the slot-reuse ABA is designed out structurally). The
 `stm_sync` side holds:
 
-- `dcache_hash[4096]` — `_Atomic` entry-pointer bucket heads (the lock-free
+- `dcache_hash[32768]` — `_Atomic` entry-pointer bucket heads (the lock-free
   readers' entry point);
-- `dcache_slots[2048]` — the **writer's** bookkeeping index (free-slot + LRU
-  victim scans; readers never touch it);
+- `dcache_slots[16384]`, the first `dcache_count` of them — the **writer's**
+  index of what is linked, a heap with the smallest `slot_tick` at its top;
+  readers never touch it. A hit stores a new `lru_tick` and nothing else, so a
+  `slot_tick` is the entry's `lru_tick` or an earlier one. The top is the entry
+  used longest ago where its two agree; where they do not, it takes the later
+  one and goes down to where that belongs, and the next top is looked at
+  (`dcache_oldest_locked`);
 - `dcache_wlock` — the writer mutex: insert / evict / drain serialize among
   **themselves only**; `s->lock` is not part of the cache's contract. Lock
   order: `s->lock → dcache_wlock`; the cache functions never take `s->lock`;
 - `dcache_tick` / `dcache_bytes` / `dcache_hits` / `dcache_misses` — atomics.
   `dcache_bytes` counts **linked** bytes: an evicted entry's bytes leave the
-  budget at unlink, transiently before its EBR grace expires.
+  budget at unlink, before its EBR grace expires.
 
 **Key canonicalization.** Both extent kinds reduce to a 32-byte key + a kind
 tag, so one cache and one key space serve HOT, COLD, and snap-view reads:
@@ -148,8 +157,8 @@ sits before the DEK resolution + AEAD decrypt; the insert sits after, before
 **The writer protocol:** `dcache_insert` self-serializes on `dcache_wlock`.
 It first DEDUPS (at RC-2 two readers can miss one key concurrently and both
 arrive post-decrypt; the loser drops its copy — a key names exactly one
-plaintext, so either copy is byte-identical), then finds a free slot,
-evicting LRU victims while over the slot or byte budget. An evict UNLINKS the
+plaintext, so either copy is byte-identical), then lets the entry go that was
+used longest ago while there is no slot left or the bytes are over budget. An evict UNLINKS the
 victim from its bucket (the victim's own `hnext` stays intact so pinned
 in-flight walkers keep a valid chain), THEN `stm_ebr_retire`s it; the
 destructor (memzero + free) runs only once every covering epoch pin has
@@ -158,8 +167,11 @@ store of the bucket head — the publish). `dcache_drain` (close, evict-dek,
 the test hook) clears every bucket head first, then retires every entry —
 same unlink-before-retire discipline; a reader arriving after the drain's
 stores finds empty buckets (the evict-dek fail-closed contract, CF-5a F1).
-Reclamation is driven by `stm_ebr_try_advance()` from the retire-bearing
-paths.
+Whoever unlinks also drives the epoch past the grace, behind the writer lock
+(`dcache_reclaim`: what is retired in one epoch goes with the third advance
+from there). Before 2026-12-29 each such path drove one advance, and the last
+entries to go, a whole cache's plaintext behind a logout, waited for whatever
+the server did next. A server at rest does nothing.
 
 The slice arithmetic is unchanged from `27-fs-read-path.md`: `slice_off = off −
 rec.off` (guarded `slice_off < rec.len`, else `out_read = 0`), `slice_len =
@@ -233,7 +245,9 @@ path — evict, drain, close (where `stm_sync_close` additionally runs
 `stm_ebr_drain()` so a final close reclaims rather than stranding retires
 until process exit). A retire-record OOM leaks the entry rather than freeing
 under a possibly-pinned reader (the engine's posture); it is already
-unlinked, so it can never be observed again.
+unlinked, so it can never be observed again. `stm_sync_evict_dek` returns with
+the plaintext and the key's old map wiped, not only out of reach:
+`stm_fs_evict_dek` holds `fs->global` exclusive across it, so no op is pinned.
 
 **I-dcache-4 — concurrency discipline (RC-1; replaces the retired
 "every accessor under `s->lock`" contract).** Readers are lock-free: pin →
@@ -253,11 +267,13 @@ insert/evict/drain-churns past the byte budget).
 at `STM_DCACHE_BYTES_MAX` and evicts the LRU entry until the new plaintext
 fits. The eviction loop terminates in ≤ `STM_DCACHE_ENTRIES` iterations (each
 pass unlinks one entry + reduces linked bytes; once empty, `0 + len ≤ MAX` is
-guaranteed by the entry guard). `dcache_bytes` is the exact sum of **linked**
-`len`s and cannot underflow (eviction subtracts a summand); retired-but-not-
-yet-reclaimed buffers transiently sit outside the budget, bounded by the EBR
-grace (`stm_ebr_try_advance` is driven from every insert). The linked
-plaintext is bounded by `min(2048 entries, 128 MiB)`. A provisional entry
+guaranteed by the entry guard), and finding each victim takes at most as many
+steps as there are entries, however many hits go on meanwhile. `dcache_bytes`
+is the exact sum of **linked** `len`s and cannot underflow (eviction subtracts
+a summand); what is retired sits outside the budget and is freed before the
+insert returns, except what a pinned reader holds back, which goes with a later
+insert, drain or tree write. The linked plaintext is bounded by
+`min(16384 entries, 128 MiB)`; an entry's own hundred bytes are not counted. A provisional entry
 (RC-6) occupies its slot + budget bytes while invisible — bounded by the
 same caps, evictable by the same LRU (the publish tolerates the entry
 vanishing), and never left provisional by any production path (the publish
@@ -337,7 +353,10 @@ cache eliminates `(N−1)/N` of the decrypt work.
 | `tests/test_fs.c::dcache_hit_serves_same_plaintext` | A re-read HITS (the `hits` counter advances, no second decrypt), serves byte-identical plaintext to the miss, and a **disjoint never-read slice** of the same extent also hits — proving the miss cached the *whole* plaintext. Non-vacuous: a disabled cache fails the hit-delta assert (proven by injection — `dcache_lookup → NULL` makes it FAIL). |
 | `tests/test_fs.c::dcache_cow_overwrite_serves_new_plaintext` | THE safety property: after a CoW overwrite (new commit → new `gen`), a re-read of the same offset is a **MISS** on the fresh key and serves the **NEW** bytes, never the stale cached plaintext. Non-vacuous: a gen-blind key (e.g. ino+offset) would hit + serve stale, failing both the miss-stat delta and the content compare. |
 | `tests/test_dcache_concurrent.c::dcache_semantics` | RC-1 single-thread contract: pinned lookup returns exact bytes (full + slice); len/kind participate in the match; dedup keeps one copy; drain empties fail-closed and the cache stays serviceable after it. |
-| `tests/test_dcache_concurrent.c::dcache_slot_lru_evict` | Slot-cap eviction is strictly LRU (fill past the cap: the oldest keys miss, the newest hit, bytes verify). |
+| `tests/test_dcache_concurrent.c::dcache_slot_lru_evict` | Slot-cap eviction is strictly LRU (fill past the cap: the oldest keys miss, one that was read since and the newest hit, bytes verify). |
+| `tests/test_dcache_concurrent.c::dcache_small_ones_leave_a_long_one` | 5000 entries of 2 bytes do not push a long one out while there is room for its bytes. |
+| `tests/test_dcache_concurrent.c::dcache_what_goes_is_freed` | What an insert or a drain unlinks is wiped and freed before it returns; behind a pinned reader, by the next insert. |
+| `tests/test_corvus_mount.c::corvus_logout_flushes_dirty_home_before_key_eviction` | Nothing waits to be wiped once a logout is answered (beside what its name says). |
 | `tests/test_dcache_concurrent.c::dcache_concurrent_hammer` | THE RC-1 concurrency witness: 4 pinned reader threads slice-verify key-derived patterns (byte-for-byte, zero tolerance) while a writer insert/evict/drain-churns the cache past its byte budget; ~2.3M verified hits per run. A torn entry, wrong-key copy, or freed-buffer read fails the content check. (The Linux TSan run of this hammer is owed to the GCP sanitizer pass — macOS TSan is broken at runtime-init on this host.) |
 | `tests/bench_crypto.c` | The throughput measurement reference (a bench, not a ctest). |
 
@@ -359,9 +378,10 @@ cache eliminates `(N−1)/N` of the decrypt work.
   is the cipher of a pool made for hardware *without* AES acceleration, where
   AEGIS-256 is about 18 times slower than it (a Raspberry Pi 400: 7 against 130
   MiB/s for a node). The data path there is bound by the AEAD.
-- **The dcache is per-`stm_sync` (per-pool), 2048 entries / 128 MiB linked**
-  (CF-5a sizing; the pre-CF-5a 16/64 MiB was slot-bound for a whole-build
-  working set). There is no cross-mount sharing (each pool's plaintext stays
+- **The dcache is per-`stm_sync` (per-pool), 16384 entries / 128 MiB linked.**
+  Every write takes an entry, however short, so with 2048 of them (CF-5a) a few
+  thousand small files pushed out 120 MB of long ones (measured on Thylacine,
+  2026-12-29). There is no cross-mount sharing (each pool's plaintext stays
   in its own sync). Retired-but-unreclaimed buffers transiently exceed the
   linked budget within an EBR grace (32.4 I-dcache-5).
 - **Write-populated since CF-5a**: `stm_sync_write_extent` inserts the

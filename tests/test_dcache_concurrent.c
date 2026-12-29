@@ -15,9 +15,13 @@
  *     (cached_bytes stable); drain empties (the evict-dek fail-closed
  *     shape) and re-insert works after it.
  *   - dcache_slot_lru_evict: filling past the entry cap evicts strictly
- *     least-recently-used (the oldest keys miss, the newest hit).
- *     Encodes the cap being < 2100 (STM_DCACHE_ENTRIES is 2048 today;
- *     bump the constant here if it is ever resized upward).
+ *     least-recently-used (the oldest keys miss, one that was read since
+ *     and the newest hit). LRU_CAP is STM_DCACHE_ENTRIES (sync.c).
+ *   - dcache_small_ones_leave_a_long_one: some thousand small entries do
+ *     not push a long one out while there is room for its bytes.
+ *   - dcache_what_goes_is_freed: what an insert or a drain unlinks is wiped
+ *     and freed before it returns, unless a reader is pinned: then by the
+ *     next one behind it.
  *   - dcache_concurrent_hammer: N pinned reader threads slice-verify
  *     pattern-filled entries while a writer insert/evict/drain-churns
  *     the cache past its byte budget. Every hit is verified
@@ -259,30 +263,107 @@ STM_TEST(dcache_slot_lru_evict) {
     struct dc_fixture f;
     dc_fixture_open(&f, "lru");
 
-    /* 2100 unique small keys against the 2048-entry cap: inserting the
-     * last 52 evicts exactly the 52 least-recently-used (== oldest;
-     * nothing re-touches them), keys 0..51. If STM_DCACHE_ENTRIES is
-     * ever raised past 2100, raise N here to keep the eviction real. */
-    enum { N = 2100, SLEN = 64 };
+    /* 52 more than there is room for. Key 7 is read once the cache is full,
+     * so the 52 used longest ago are 0..52 without it. */
+    enum { LRU_CAP = 16384, N = LRU_CAP + 52, READ = 7, SLEN = 64 };
     uint8_t key[32], src[SLEN], got[SLEN];
+    size_t bytes = 0;
 
     for (uint32_t id = 0; id < N; id++) {
+        if (id == LRU_CAP) {
+            stm_sync_dcache_stats(f.sync, NULL, NULL, &bytes);
+            STM_ASSERT_EQ(bytes, (size_t)LRU_CAP * SLEN);   /* none went yet */
+            dc_key(key, READ);
+            STM_ASSERT(dc_lookup_pinned(f.sync, key, SLEN, 0, SLEN, got));
+        }
         dc_key(key, id);
         dc_fill(src, id, SLEN);
         stm_sync_dcache_insert_for_test(f.sync, key, 1u, src, SLEN);
     }
+    stm_sync_dcache_stats(f.sync, NULL, NULL, &bytes);
+    STM_ASSERT_EQ(bytes, (size_t)LRU_CAP * SLEN);
 
-    dc_key(key, 0);
-    STM_ASSERT(!dc_lookup_pinned(f.sync, key, SLEN, 0, SLEN, got));
-    dc_key(key, 51);
-    STM_ASSERT(!dc_lookup_pinned(f.sync, key, SLEN, 0, SLEN, got));
-    dc_key(key, 52);
-    STM_ASSERT(dc_lookup_pinned(f.sync, key, SLEN, 0, SLEN, got));
-    STM_ASSERT_EQ(dc_verify(got, 52, 0, SLEN), (size_t)0);
+    for (uint32_t id = 0; id < 60; id++) {
+        dc_key(key, id);
+        const bool hit = dc_lookup_pinned(f.sync, key, SLEN, 0, SLEN, got);
+        STM_ASSERT_EQ(hit, id == READ || id > 52);
+        if (hit) STM_ASSERT_EQ(dc_verify(got, id, 0, SLEN), (size_t)0);
+    }
     dc_key(key, N - 1);
     STM_ASSERT(dc_lookup_pinned(f.sync, key, SLEN, 0, SLEN, got));
     STM_ASSERT_EQ(dc_verify(got, N - 1, 0, SLEN), (size_t)0);
 
+    dc_fixture_close(&f);
+}
+
+STM_TEST(dcache_small_ones_leave_a_long_one) {
+    struct dc_fixture f;
+    dc_fixture_open(&f, "small");
+
+    enum { LONG = 1u << 20, SMALL = 5000 };
+    uint8_t key[32], got[16];
+    uint8_t *src = malloc(LONG);
+    STM_ASSERT(src != NULL);
+    dc_key(key, SMALL);
+    dc_fill(src, SMALL, LONG);
+    stm_sync_dcache_insert_for_test(f.sync, key, 1u, src, LONG);
+    for (uint32_t id = 0; id < SMALL; id++) {
+        dc_key(key, id);
+        dc_fill(src, id, 2);
+        stm_sync_dcache_insert_for_test(f.sync, key, 1u, src, 2);
+    }
+    dc_key(key, SMALL);
+    STM_ASSERT(dc_lookup_pinned(f.sync, key, LONG, 4096, sizeof got, got));
+    STM_ASSERT_EQ(dc_verify(got, SMALL, 4096, sizeof got), (size_t)0);
+
+    free(src);
+    dc_fixture_close(&f);
+}
+
+/* ========================================================================= */
+/* What goes is wiped at once.                                                */
+/* ========================================================================= */
+
+/* Entries of 8 MiB, so the bytes run out: id 0, 1, ... each a new key. */
+static void dc_insert_long(stm_sync *s, uint32_t id, const uint8_t *src, size_t len)
+{
+    uint8_t key[32];
+    dc_key(key, id);
+    stm_sync_dcache_insert_for_test(s, key, 1u, src, len);
+}
+
+STM_TEST(dcache_what_goes_is_freed) {
+    struct dc_fixture f;
+    dc_fixture_open(&f, "freed");
+
+    enum { LEN = 8u << 20, FULL = 16 };
+    uint8_t *src = calloc(1, LEN);
+    STM_ASSERT(src != NULL);
+    uint32_t id = 0;
+    while (id < FULL) dc_insert_long(f.sync, id++, src, LEN);
+
+    /* The bytes are full: each insert lets one go. Nobody else moves the
+     * epoch here, as on a server where nothing happens. */
+    dc_insert_long(f.sync, id++, src, LEN);
+    STM_ASSERT_EQ(stm_ebr_pending_retires(), (uint64_t)0);
+    size_t bytes = 0;
+    stm_sync_dcache_stats(f.sync, NULL, NULL, &bytes);
+    STM_ASSERT_EQ(bytes, (size_t)FULL * LEN);
+
+    /* A pinned reader may still copy from what goes: it stays, and goes with
+     * the next once the reader has left. */
+    stm_ebr_thread *ebr = stm_ebr_thread_current();
+    stm_ebr_enter(ebr);
+    dc_insert_long(f.sync, id++, src, LEN);
+    STM_ASSERT_EQ(stm_ebr_pending_retires(), (uint64_t)1);
+    stm_ebr_exit(ebr);
+    dc_insert_long(f.sync, id++, src, LEN);
+    STM_ASSERT_EQ(stm_ebr_pending_retires(), (uint64_t)0);
+
+    stm_sync_dcache_drain_for_test(f.sync);
+    STM_ASSERT_EQ(stm_ebr_pending_retires(), (uint64_t)0);
+
+    free(src);
     dc_fixture_close(&f);
 }
 

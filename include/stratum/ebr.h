@@ -180,7 +180,8 @@ uint64_t stm_ebr_current_epoch(void);
  */
 bool stm_ebr_epoch_reclaimable(uint64_t retire_epoch);
 
-/* Approximate — reads atomics without locking. */
+/* Retired and not freed yet: while others retire and advance a little more
+ * than that, never less, and exact when none does. */
 uint64_t stm_ebr_pending_retires(void);
 
 /* Thread records allocated: about the most threads ever registered at

@@ -47,6 +47,7 @@
 #include <stratum/corvus_client.h>
 #include <stratum/crypto.h>
 #include <stratum/dataset.h>
+#include <stratum/ebr.h>
 #include <stratum/keyfile.h>
 #include <stratum/keyschema.h>
 #include <stratum/extent.h>
@@ -1380,6 +1381,9 @@ STM_TEST(corvus_logout_flushes_dirty_home_before_key_eviction) {
     uint8_t bytes[4096]; memset(bytes, 0x65, sizeof bytes);
     STM_ASSERT_OK(stm_fs_write(fs, ds, ino, 0, bytes, sizeof bytes));
     STM_ASSERT_OK(stm_fs_evict_dek(fs, ds));
+    /* The key's old map and the cached plaintext are wiped by the time the
+     * logout is answered: nothing else may happen here for hours. */
+    STM_ASSERT_EQ(stm_ebr_pending_retires(), (uint64_t)0);
     STM_ASSERT_OK(stm_fs_commit(fs)); // unrelated user's durability barrier
     STM_ASSERT_OK(stm_fs_install_dek(fs, ds, &cc));
     uint8_t got[4096]; size_t n = 0;

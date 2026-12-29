@@ -48,8 +48,7 @@
 /* Bounded rounds for stm_ebr_drain. Each round's try_advance moves the epoch
  * +1 when quiescent and reclaims two epochs back, so a handful clears anything
  * retired at or before drain entry; the extra headroom absorbs the +2 reclaim
- * distance with margin. Cheap short thread-list walks -- a fixed count is
- * robust to the best-effort pending_retires counter's skew. */
+ * distance with margin. Cheap short thread-list walks. */
 #define STM_EBR_DRAIN_ROUNDS 16
 
 /* Each thread's record owns 128 bytes, so no two threads' records share a
@@ -84,7 +83,8 @@ struct ebr_global {
     _Atomic(struct stm_ebr_thread *) threads;        /* lock-free list head */
     _Atomic(retired_obj *)         retired[3];       /* Treiber stacks */
     _Atomic uint32_t               thread_count;
-    _Atomic uint64_t               pending_retires;  /* best-effort counter */
+    _Atomic uint64_t               pending_retires;  /* those in the buckets, and those on
+                                                        * their way in or out */
     _Atomic bool                   initialized;
 };
 
@@ -266,13 +266,15 @@ stm_status stm_ebr_retire(void *ptr, stm_ebr_destructor destructor)
     r->retire_epoch = e;
     int bucket = (int)(e % 3);
 
+    /* Counted first: once it is in the bucket another thread may free it and
+     * take it off the count. */
+    atomic_fetch_add(&g.pending_retires, 1);
+
     /* CAS prepend. */
     retired_obj *old_head = atomic_load(&g.retired[bucket]);
     do {
         r->next = old_head;
     } while (!atomic_compare_exchange_weak(&g.retired[bucket], &old_head, r));
-
-    atomic_fetch_add(&g.pending_retires, 1);
     return STM_OK;
 }
 
@@ -376,16 +378,7 @@ int stm_ebr_try_advance(void)
     retired_obj *to_free = steal_bucket(bucket);
     int freed = drain_list_filtered(to_free, bucket, safe_before);
 
-    if (freed > 0) {
-        /* Best-effort: don't go negative if the counter is out of sync. */
-        uint64_t current = atomic_load(&g.pending_retires);
-        while (current > 0 && freed > 0) {
-            uint64_t sub = ((uint64_t)freed > current) ? current : (uint64_t)freed;
-            if (atomic_compare_exchange_weak(&g.pending_retires,
-                                             &current, current - sub))
-                break;
-        }
-    }
+    if (freed > 0) atomic_fetch_sub(&g.pending_retires, (uint64_t)freed);
     return freed;
 }
 

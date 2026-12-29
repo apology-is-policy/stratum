@@ -209,6 +209,36 @@ STM_TEST(ebr_drain_reclaims_all) {
     stm_ebr_thread_free(t);
 }
 
+/* Several threads retire and advance at once, so one frees what another has
+ * only just put into a bucket. Behind them everything is freed, and the count
+ * says so. */
+enum { COUNT_THREADS = 4, COUNT_EACH = 100000 };
+
+static void *retire_and_advance(void *arg) {
+    (void)arg;
+    for (int i = 0; i < COUNT_EACH; i++) {
+        int *obj = malloc(sizeof *obj);
+        if (!obj || stm_ebr_retire(obj, count_destroy) != STM_OK) return (void *)1;
+        (void)stm_ebr_try_advance();
+    }
+    return NULL;
+}
+
+STM_TEST(ebr_the_count_is_exact_behind_racing_retires) {
+    reset_and_init();
+    pthread_t t[COUNT_THREADS];
+    for (int i = 0; i < COUNT_THREADS; i++)
+        STM_ASSERT_EQ(pthread_create(&t[i], NULL, retire_and_advance, NULL), 0);
+    for (int i = 0; i < COUNT_THREADS; i++) {
+        void *failed = NULL;
+        STM_ASSERT_EQ(pthread_join(t[i], &failed), 0);
+        STM_ASSERT(failed == NULL);
+    }
+    stm_ebr_drain();
+    STM_ASSERT_EQ(atomic_load(&g_freed), COUNT_THREADS * COUNT_EACH);
+    STM_ASSERT_EQ(stm_ebr_pending_retires(), 0u);
+}
+
 /* A pinned reader must still block drain (drain is bounded-advance, never a
  * force-free): a lagging reader's object stays reachable and unreclaimed. */
 STM_TEST(ebr_drain_respects_pinned_reader) {
