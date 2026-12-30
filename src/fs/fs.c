@@ -484,6 +484,8 @@ struct stm_fs {
     uint32_t               admit_n, admit_cap;
     fs_iou                *admit_iou;
     uint32_t               admit_iou_n, admit_iou_cap;
+    uint32_t              *admit_iou_at;  /* where an inode's lies, plus 1; open addressing,
+                                           * twice admit_iou_cap slots, a power of 2 */
     fs_reach_ent           admit_reach[FS_REACH_SLOTS];
     fs_admit_ino          *admit_ino;     /* open addressing, a power of 2 */
     uint32_t               admit_ino_n, admit_ino_cap;
@@ -614,6 +616,7 @@ struct stm_fs {
     void *promote_step_hook_arg;
     bool inline_in_sealed_for_test;
     bool nothing_inline_for_test;
+    uint64_t iou_looks;              /* entries read by fs_iou_find; under admit_mu */
     bool clone_of_sealed_for_test;
 #endif
 };
@@ -3362,6 +3365,8 @@ static void fs_admit_reset(stm_fs *fs)
     if (fs->admit_ino_cap != 0u)
         memset(fs->admit_ino, 0, (size_t)fs->admit_ino_cap * sizeof *fs->admit_ino);
     fs->admit_ino_n = 0;
+    if (fs->admit_iou_n != 0u)
+        memset(fs->admit_iou_at, 0, (size_t)fs->admit_iou_cap * 2u * sizeof *fs->admit_iou_at);
     fs->admit_iou_n = 0;
     fs->admit_err = s;
     fs->admit_any = false;
@@ -4404,10 +4409,43 @@ static uint64_t fs_sat_sub(uint64_t a, uint64_t b)
 /* Caller holds admit_mu. */
 static fs_iou *fs_iou_find(stm_fs *fs, uint64_t ds, uint64_t ino)
 {
-    for (uint32_t i = 0; i < fs->admit_iou_n; i++)
-        if (fs->admit_iou[i].c.ds == ds && fs->admit_iou[i].c.ino == ino)
-            return &fs->admit_iou[i];
+    if (fs->admit_iou_n == 0u) return NULL;
+    const uint32_t slots = fs->admit_iou_cap * 2u;
+    for (size_t i = fs_admit_ino_slot(ds, ino, slots); fs->admit_iou_at[i] != 0u;
+         i = (i + 1u) & (slots - 1u)) {
+        fs_iou *u = &fs->admit_iou[fs->admit_iou_at[i] - 1u];
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+        fs->iou_looks++;
+#endif
+        if (u->c.ds == ds && u->c.ino == ino) return u;
+    }
     return NULL;
+}
+
+/* Into the first empty slot from its own on: `at` is never more than half full. */
+static void fs_iou_place(const fs_iou *iou, uint32_t i, uint32_t *at, uint32_t slots)
+{
+    size_t k = fs_admit_ino_slot(iou[i].c.ds, iou[i].c.ino, slots);
+    while (at[k] != 0u) k = (k + 1u) & (slots - 1u);
+    at[k] = i + 1u;
+}
+
+/* Room for one more; what lies there may move. */
+static bool fs_iou_room(stm_fs *fs)
+{
+    if (fs->admit_iou_n < fs->admit_iou_cap) return true;
+    if (fs->admit_iou_cap > UINT32_MAX / 8u) return false;
+    const uint32_t cap = fs->admit_iou_cap ? fs->admit_iou_cap * 2u : 64u;
+    fs_iou *nt = realloc(fs->admit_iou, (size_t)cap * sizeof *nt);
+    if (!nt) return false;
+    fs->admit_iou = nt;
+    uint32_t *at = calloc((size_t)cap * 2u, sizeof *at);
+    if (!at) return false;
+    for (uint32_t i = 0; i < fs->admit_iou_n; i++) fs_iou_place(nt, i, at, cap * 2u);
+    free(fs->admit_iou_at);
+    fs->admit_iou_at  = at;
+    fs->admit_iou_cap = cap;
+    return true;
 }
 
 /* Note that a buffered insert of inode x->ino has x admitted in this epoch,
@@ -4418,17 +4456,12 @@ static bool fs_iou_note_locked(stm_fs *fs, const fs_ext_claim *x)
 {
     fs_iou *u = fs_iou_find(fs, x->ds, x->ino);
     if (!u) {
-        if (fs->admit_iou_n == fs->admit_iou_cap) {
-            uint32_t cap = fs->admit_iou_cap ? fs->admit_iou_cap * 2u : 64u;
-            fs_iou *nt = realloc(fs->admit_iou, (size_t)cap * sizeof *nt);
-            if (!nt) return false;
-            fs->admit_iou = nt;
-            fs->admit_iou_cap = cap;
-        }
-        u = &fs->admit_iou[fs->admit_iou_n++];
+        if (!fs_iou_room(fs)) return false;
+        u = &fs->admit_iou[fs->admit_iou_n];
         memset(u, 0, sizeof *u);
         u->c.ds = x->ds;
         u->c.ino = x->ino;
+        fs_iou_place(fs->admit_iou, fs->admit_iou_n++, fs->admit_iou_at, fs->admit_iou_cap * 2u);
     }
     fs_ext_add(&u->c, x);
     return true;
@@ -4713,6 +4746,7 @@ stm_status stm_fs_unmount(stm_fs *fs)
     pthread_mutex_destroy(&fs->admit_mu);
     free(fs->admit_eng);
     free(fs->admit_iou);
+    free(fs->admit_iou_at);
     free(fs->admit_ino);
     free(fs->keyfile_path);
     free(fs->janus_socket);
@@ -5015,6 +5049,14 @@ static stm_status stm_fs_commit_inner(stm_fs *fs,
 #define FS_WIPE_NAP_MAX_NS 1000000000ull
 
 #ifdef STRATUM_BUILD_TESTING_HOOKS
+uint64_t stm_fs_claim_looks_for_test(stm_fs *fs)
+{
+    pthread_mutex_lock(&fs->admit_mu);
+    const uint64_t n = fs->iou_looks;
+    pthread_mutex_unlock(&fs->admit_mu);
+    return n;
+}
+
 uint64_t stm_fs_dirty_since_for_test(stm_fs *fs)
 {
     pthread_mutex_lock(&fs->admit_mu);

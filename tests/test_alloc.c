@@ -1239,6 +1239,293 @@ static uint64_t alloc_len(stm_alloc *a, uint64_t paddr)
     return len;
 }
 
+/* ------------------------------------------------------------------------- */
+/* Every reserve beside a walk over every range: in this build the allocator   */
+/* makes both and ends the program where they differ.                          */
+/* ------------------------------------------------------------------------- */
+
+enum { WK_RANGES = 4096 };
+
+typedef struct {
+    stm_alloc *a;
+    uint64_t   seed;
+    uint64_t   first, last;                 /* the data area */
+    uint64_t   at[WK_RANGES];               /* the ranges that are held */
+    bool       fresh[WK_RANGES];            /* reserved since the last commit */
+    unsigned   n;
+    uint64_t   gen;
+    uint64_t   most;                        /* 0, or what the next request may be at most */
+    unsigned   spares, full, passed, cuts, busy, joined, long_ones, short_of_room, loads;
+} walk;
+
+static uint64_t wk_rnd(walk *w, uint64_t n)
+{
+    w->seed ^= w->seed << 13;
+    w->seed ^= w->seed >> 7;
+    w->seed ^= w->seed << 17;
+    return (w->seed >> 11) % n;
+}
+
+static bool wk_taken(walk *w, uint64_t block)
+{
+    bool in = true;
+    if (block >= w->first && block <= w->last)
+        STM_ASSERT_OK(stm_alloc_is_allocated(w->a, stm_paddr_make(0, block), &in));
+    return in;
+}
+
+static void wk_free_runs(walk *w)
+{
+    uint64_t runs = 0, n = 0;
+    bool taken = true;
+    for (uint64_t b = w->first; b <= w->last; b++) {
+        const bool now = wk_taken(w, b);
+        runs += taken && !now;
+        taken = now;
+    }
+    STM_ASSERT_OK(stm_alloc_free_runs(w->a, &n));
+    STM_ASSERT_EQ(n, runs);
+}
+
+static uint64_t wk_longest(walk *w)
+{
+    uint64_t longest = 0, len = 0;
+    for (uint64_t b = w->first; b <= w->last; b++) {
+        len = wk_taken(w, b) ? 0u : len + 1u;
+        if (len > longest) longest = len;
+    }
+    return longest;
+}
+
+static void wk_reserve(walk *w)
+{
+    if (w->n == WK_RANGES) return;
+    stm_alloc *a = w->a;
+    const uint64_t kind = wk_rnd(w, 12u);
+    uint64_t n = wk_rnd(w, 3u) == 0u ? 1u + wk_rnd(w, 6u) : 2u + wk_rnd(w, 34u);
+    if (wk_rnd(w, 20u) == 0u) n = 60u + wk_rnd(w, 8u);
+    if (w->most != 0u && n > w->most) n = w->most;
+    if (wk_rnd(w, 10u) == 0u) {
+        /* One less than the longest gap has: mostly there is no better one for it. */
+        const uint64_t longest = wk_longest(w);
+        if (longest > 2u && longest < 200u) n = longest - 1u;
+    }
+    const uint64_t near = w->n != 0u && wk_rnd(w, 2u) == 0u
+                        ? w->at[wk_rnd(w, w->n)] + wk_rnd(w, 40u) : 0u;
+    uint64_t p = 0, got = 0;
+    stm_status s;
+    bool exact = false;
+    const bool drain = kind >= 8u && kind < 11u;
+    if (kind < 4u) {
+        s = stm_alloc_reserve(a, n, near, &p);
+        exact = true;
+    } else if (kind < 6u) {
+        s = stm_alloc_reserve_upto(a, n, &p, &got);
+    } else if (kind == 6u) {
+        s = stm_alloc_reserve_netfree(a, n, near, &p);
+        exact = true;
+    } else if (kind == 7u) {
+        s = stm_alloc_reserve_upto_netfree(a, n, &p, &got);
+    } else if (kind < 10u) {
+        s = stm_alloc_reserve_for_drain(a, n, 0, &p);
+        exact = true;
+    } else if (kind == 10u) {
+        s = stm_alloc_reserve_upto_for_drain(a, n, &p, &got);
+    } else {
+        s = stm_alloc_peek_upto(a, n, false, wk_rnd(w, 2u) == 0u, &got);
+        STM_ASSERT_TRUE(s == STM_OK || s == STM_ENOSPC);
+        return;
+    }
+    if (s != STM_OK) {
+        STM_ASSERT_ERR(s, STM_ENOSPC);
+        w->full++;
+        w->most = n > 4u ? n - 1u - wk_rnd(w, 3u) : 0u;     /* a shorter one next */
+        if (stm_alloc_avail_blocks(a) == 2u) w->short_of_room++;
+        return;
+    }
+    w->most = 0u;
+    const uint64_t len = alloc_len(a, p);
+    if (exact) STM_ASSERT_TRUE(len == n || len == n + 1u);
+    w->spares    += exact && n > 1u && len == n + 1u;
+    w->long_ones += len > 62u;
+    if (stm_alloc_avail_blocks(a) <= 2u) w->short_of_room++;
+    w->at[w->n]      = p;
+    w->fresh[w->n++] = true;
+    if (!drain || wk_rnd(w, 3u) != 0u) return;
+    /* The drain passes by where it was, and gives the range back or not. */
+    if (!stm_alloc_drain_pass(a, p, p + len) && wk_rnd(w, 2u) == 0u) {
+        stm_alloc_drain_cut(a);
+        w->cuts++;
+    }
+    w->passed++;
+    if (wk_rnd(w, 4u) == 0u) stm_alloc_drain_landed(a);
+    if (wk_rnd(w, 2u) == 0u) {
+        STM_ASSERT_OK(stm_alloc_unreserve_for_drain(a, p));
+        w->n--;
+    }
+}
+
+static void wk_give(walk *w)
+{
+    if (w->n == 0u) return;
+    const uint64_t i = wk_rnd(w, w->n);
+    const uint64_t p = w->at[i];
+    if (w->fresh[i] && wk_rnd(w, 3u) != 0u) {
+        const uint64_t b = stm_paddr_offset(p), len = alloc_len(w->a, p);
+        const bool between = wk_taken(w, b - 1u) && wk_taken(w, b + len);
+        stm_status s = wk_rnd(w, 2u) == 0u ? stm_alloc_unreserve(w->a, p)
+                                           : stm_alloc_unreserve_joining(w->a, p);
+        if (s == STM_EBUSY) {
+            STM_ASSERT_TRUE(between);
+            w->busy++;
+            return;
+        }
+        STM_ASSERT_OK(s);
+        w->joined++;
+    } else {
+        STM_ASSERT_OK(stm_alloc_free(w->a, p, w->gen));
+    }
+    w->n--;
+    w->at[i]    = w->at[w->n];
+    w->fresh[i] = w->fresh[w->n];
+}
+
+/* What the last commit holds is read again, on top of all that came after it. */
+static void wk_load(walk *w)
+{
+    /* With its own generation: a commit that found nothing changed left the root of an older one. */
+    stm_tree_image_root root;
+    STM_ASSERT_OK(stm_alloc_get_tree_root(w->a, &root));
+    if (root.paddr == 0u) return;
+    STM_ASSERT_OK(stm_alloc_load(w->a, &root));
+    w->n = 0;
+    w->loads++;
+    for (uint64_t from = w->first, p = 0, len = 0;
+         stm_alloc_first_allocated_from(w->a, from, &p, &len) == STM_OK && w->n < WK_RANGES;
+         from = stm_paddr_offset(p) + len) {
+        w->fresh[w->n] = false;
+        w->at[w->n++]  = p;
+    }
+}
+
+STM_TEST(alloc_the_map_finds_what_a_scan_finds) {
+    walk *w = calloc(1, sizeof *w);
+    STM_ASSERT_TRUE(w != NULL);
+    if (!w) return;
+    for (uint64_t seed = 1; seed <= 4u; seed++) {
+        make_tmp("walk");
+        stm_bdev *d = open_fresh_device();
+        STM_ASSERT_OK(stm_bdev_resize(d, TEST_DEVICE_BYTES + seed % 3u * (UINT64_C(5) << 20)));
+        w->a     = make_fresh_alloc(d);
+        w->seed  = seed * UINT64_C(0x9E3779B97F4A7C15);
+        w->first = TEST_DATA_FIRST_BLOCK;
+        w->n     = 0;
+        w->gen   = 0;
+        w->most  = 0;
+        w->last  = w->first + stm_alloc_data_free_blocks(w->a) - 1u;
+        stm_alloc_set_guarded(w->a, seed % 2u == 0u);
+        for (unsigned i = 0; i < 4200u; i++) {
+            /* Full for a while, then half empty, and so on; the room that is left is short in
+             * between. */
+            const uint64_t fill = i / 700u % 2u == 0u ? 65u : 42u;
+            if (wk_rnd(w, 100u) < fill) wk_reserve(w);
+            else wk_give(w);
+            if (seed % 2u == 0u && wk_rnd(w, 40u) == 0u) {
+                const uint64_t f = stm_alloc_data_free_blocks(w->a), held = wk_rnd(w, 90u);
+                stm_alloc_dirty_set(w->a, wk_rnd(w, 2u) == 0u && f > held ? f - held : 0u);
+            }
+            if (wk_rnd(w, 60u) == 0u) {
+                STM_ASSERT_OK(ta_commit(w->a, ++w->gen));
+                for (unsigned k = 0; k < w->n; k++) w->fresh[k] = false;
+            }
+            if (wk_rnd(w, 400u) == 0u) wk_load(w);
+            if (i % 250u == 0u) wk_free_runs(w);
+        }
+        stm_alloc_close(w->a);
+        stm_bdev_close(d);
+        unlink(g_tmp_path);
+    }
+    if (w->spares < 20u || w->full < 20u || w->passed < 20u || w->cuts < 20u || w->busy < 20u ||
+        w->joined < 20u || w->long_ones < 20u || w->short_of_room < 5u || w->loads < 5u) {
+        fprintf(stderr, "spares %u, full %u, passed %u, cuts %u, busy %u, joined %u, long %u, short of "
+                "room %u, loads %u\n", w->spares, w->full, w->passed, w->cuts, w->busy, w->joined,
+                w->long_ones, w->short_of_room, w->loads);
+        STM_ASSERT(false);
+    }
+    free(w);
+}
+
+/* With room for 2 blocks a gap of 3 is of no use, for 1 would stay; one of 4 is, and comes before a
+ * longer one. */
+STM_TEST(alloc_with_room_for_two_the_first_gap_of_four_is_cut) {
+    make_tmp("roomtwo");
+    stm_bdev *d = open_fresh_device();
+    stm_alloc *a = make_fresh_alloc(d);
+    uint64_t p[6], q = 0, got = 0, rest = 0;
+    const uint64_t len[6] = { 5u, 3u, 5u, 4u, 5u, 60u };
+    for (unsigned i = 0; i < 6u; i++) STM_ASSERT_OK(stm_alloc_reserve(a, len[i], 0, &p[i]));
+    STM_ASSERT_OK(stm_alloc_reserve(a, stm_alloc_data_free_blocks(a), 0, &rest));
+    for (unsigned i = 1; i < 6u; i += 2u) STM_ASSERT_OK(stm_alloc_unreserve(a, p[i]));
+    stm_alloc_set_guarded(a, true);
+    stm_alloc_dirty_set(a, stm_alloc_avail_blocks(a) - 2u);
+    STM_ASSERT_EQ(stm_alloc_avail_blocks(a), 2u);
+    STM_ASSERT_OK(stm_alloc_reserve_upto(a, 8u, &q, &got));
+    STM_ASSERT_EQ(q, p[3]);
+    STM_ASSERT_EQ(got, 2u);
+    stm_alloc_close(a);
+    stm_bdev_close(d);
+    unlink(g_tmp_path);
+}
+
+/* A gap 1 block longer than the request spends that block: with room for the request alone it is
+ * refused, though the gap is there. */
+STM_TEST(alloc_a_gap_a_block_longer_needs_the_room_too) {
+    make_tmp("sparerm");
+    stm_bdev *d = open_fresh_device();
+    stm_alloc *a = make_fresh_alloc(d);
+    uint64_t p[12], q = 0, rest = 0;
+    for (unsigned i = 0; i < 12u; i++) STM_ASSERT_OK(stm_alloc_reserve(a, i % 2u == 0u ? 5u : 9u, 0, &p[i]));
+    STM_ASSERT_OK(stm_alloc_reserve(a, stm_alloc_data_free_blocks(a), 0, &rest));
+    for (unsigned i = 1; i < 12u; i += 2u) STM_ASSERT_OK(stm_alloc_unreserve(a, p[i]));
+    stm_alloc_set_guarded(a, true);
+    const uint64_t avail = stm_alloc_avail_blocks(a);
+    STM_ASSERT_TRUE(avail > 9u);
+    stm_alloc_dirty_set(a, avail - 8u);
+    STM_ASSERT_ERR(stm_alloc_reserve(a, 8u, 0, &q), STM_ENOSPC);
+    stm_alloc_dirty_set(a, avail - 9u);
+    STM_ASSERT_OK(stm_alloc_reserve(a, 8u, 0, &q));
+    STM_ASSERT_EQ(q, p[1]);
+    STM_ASSERT_EQ(alloc_len(a, q), 9u);
+    stm_alloc_close(a);
+    stm_bdev_close(d);
+    unlink(g_tmp_path);
+}
+
+/* The map tells lengths up to 63 one by one: a gap 1 block longer than the request is found, and
+ * comes behind one that fits, on both sides of that. */
+STM_TEST(alloc_a_gap_a_block_longer_about_the_maps_limit) {
+    for (uint64_t n = 60u; n <= 67u; n++) {
+        make_tmp("limit");
+        stm_bdev *d = open_fresh_device();
+        stm_alloc *a = make_fresh_alloc(d);
+        uint64_t p[6], q = 0, rest = 0;
+        const uint64_t len[6] = { 5u, n + 1u, 5u, n + 1u, 5u, n };
+        for (unsigned i = 0; i < 6u; i++) STM_ASSERT_OK(stm_alloc_reserve(a, len[i], 0, &p[i]));
+        STM_ASSERT_OK(stm_alloc_reserve(a, stm_alloc_data_free_blocks(a), 0, &rest));
+        for (unsigned i = 1; i < 6u; i += 2u) STM_ASSERT_OK(stm_alloc_unreserve(a, p[i]));
+        const uint64_t want[3] = { p[5], p[1], p[3] };
+        for (unsigned i = 0; i < 3u; i++) {
+            STM_ASSERT_OK(stm_alloc_reserve(a, n, 0, &q));
+            STM_ASSERT_EQ(q, want[i]);
+            STM_ASSERT_EQ(alloc_len(a, q), i == 0u ? n : n + 1u);
+        }
+        STM_ASSERT_EQ(stm_alloc_data_free_blocks(a), 0u);
+        stm_alloc_close(a);
+        stm_bdev_close(d);
+        unlink(g_tmp_path);
+    }
+}
+
 /* No allocation leaves a 1-block gap, which no extent could use: on 3-block
  * gaps a 2-block (or 1-block) request takes a whole gap, so every free
  * block stays usable and a 2-block request fails only once fewer than 2

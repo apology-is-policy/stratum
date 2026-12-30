@@ -1,251 +1,41 @@
-# Stratum CI workflow.
-#
-# Jobs:
-#   build-linux   — gcc/clang × off/asan/tsan sanitizer matrix; runs ctest.
-#   build-macos   — clang × off/asan/tsan; POSIX backend only.
-#   manager       -- dist/stratum, the manager's tests, a volume end to end,
-#                    the manager's keys in a terminal; Linux and macOS.
-#   tlc-specs     -- TLC on every cfg in specs/ but the HEAVY, a job for each
-#                    slow module and five for the others (tools/tlc-matrix.py);
-#                    tlc-heavy.yml runs the HEAVY.
-#
-name: ci
-
+# A throwaway run: the allocator's search by the map.
+name: faults
 on:
   push:
-    # ci/<name>: a branch pushed to hear what CI says of it before it reaches main.
-    branches: [main, 'ci/**']
-  pull_request:
-
+    branches: ['ci/cache-faults-**']
 jobs:
-  build-linux:
-    name: Linux / ${{ matrix.compiler }} / ${{ matrix.sanitizer }}${{ matrix.mode != 'isolated' && format(' / {0}', matrix.mode) || '' }}
+  cost:
+    name: cost-${{ matrix.what }}-${{ matrix.files }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        compiler: [gcc, clang]
-        sanitizer: [off, asan, tsan]
-        mode: [isolated]
-        # Every test in one process, as before each ran in a child: a
-        # fixture a test leaves in a global is then overwritten by the next
-        # and the leak check sees it, which an isolated child cannot.
-        include:
-          - compiler: gcc
-            sanitizer: asan
-            mode: in-process
-          # The flags a daemon ships with (-O3 -DNDEBUG), which draw other
-          # warnings from gcc and leave out every assert().
-          - compiler: gcc
-            sanitizer: off
-            mode: release
-          # Every pool in the cipher this runner would not choose: the one for a
-          # processor without AES instructions.
-          - compiler: clang
-            sanitizer: asan
-            mode: xchacha20-siv
+        files: [60, 100]
+        what: [before, after]
     steps:
       - uses: actions/checkout@v4
-
-      - name: install deps
+        with: { path: src, fetch-depth: 2 }
+      - name: deps
         run: |
-          # The runner image's Microsoft source, which nothing here uses, has
-          # failed apt-get update before any test ran (OPEN-BUGS (ec)).
-          { sudo grep -rl packages.microsoft.com /etc/apt/sources.list.d || true; } \
-              | sudo xargs -r rm -f
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-              build-essential pkg-config cmake ninja-build \
-              liburing-dev
-
-      - name: install libsodium
-        run: |
-          # ubuntu-24.04's apt ships libsodium 1.0.18; we need 1.0.19+ for
-          # AEGIS-256. Build from source if apt's version is too old.
-          if apt list --installed 2>/dev/null | grep -q libsodium; then
-              sudo apt-get remove -y libsodium-dev libsodium23 || true
-          fi
-          curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 -o /tmp/libsodium.tar.gz \
-              https://download.libsodium.org/libsodium/releases/libsodium-1.0.20.tar.gz
+          { sudo grep -rl packages.microsoft.com /etc/apt/sources.list.d || true; } | sudo xargs -r rm -f
+          sudo apt-get update > /dev/null
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config cmake ninja-build liburing-dev > /dev/null
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 -o /tmp/libsodium.tar.gz https://download.libsodium.org/libsodium/releases/libsodium-1.0.20.tar.gz
           tar xzf /tmp/libsodium.tar.gz -C /tmp
-          cd /tmp/libsodium-1.0.20
-          ./configure --prefix=/usr/local --disable-debug
-          make -j$(nproc)
-          sudo make install
+          (cd /tmp/libsodium-1.0.20 && ./configure --prefix=/usr/local --disable-debug > /dev/null && make -j"$(nproc)" > /dev/null && sudo make install > /dev/null)
           sudo ldconfig
-          pkg-config --modversion libsodium
-
-      - name: install liboqs
-        run: |
-          sudo apt-get install -y --no-install-recommends liboqs-dev || true
-          if ! pkg-config --exists liboqs; then
-              echo "liboqs not available via apt; building from source"
-              # 0.11.0 uses the final FIPS 203 symbol names
-              # (OQS_KEM_ml_kem_768_*); 0.10.0 had them as _ipd_ only.
-              git clone --depth 1 --branch 0.11.0 https://github.com/open-quantum-safe/liboqs.git /tmp/liboqs
-              cmake -S /tmp/liboqs -B /tmp/liboqs/build -GNinja \
-                    -DCMAKE_INSTALL_PREFIX=/usr/local \
-                    -DOQS_BUILD_ONLY_LIB=ON -DOQS_USE_OPENSSL=OFF
-              sudo cmake --build /tmp/liboqs/build --target install
-          fi
-
-      - name: configure
-        env:
-          CC: ${{ matrix.compiler }}
-        run: |
-          cmake -B build -S . -GNinja \
-              -DCMAKE_BUILD_TYPE=${{ matrix.mode == 'release' && 'Release' || '' }} \
-              -DSTM_SANITIZE=${{ matrix.sanitizer }} \
-              -DSTM_ENABLE_IOURING=ON \
-              -DSTM_ENABLE_PQ=ON \
-              -DSTM_WERROR=ON
-
       - name: build
-        run: cmake --build build
-
-      - name: test
-        env:
-          STM_TEST_NOFORK: ${{ matrix.mode == 'in-process' && '1' || '0' }}
-          STM_TEST_CIPHER: ${{ matrix.mode == 'xchacha20-siv' && matrix.mode || '' }}
-        run: ctest --test-dir build --output-on-failure
-
-  build-macos:
-    name: macOS / clang / ${{ matrix.sanitizer }}
-    runs-on: macos-15
-    strategy:
-      fail-fast: false
-      matrix:
-        sanitizer: [off, asan, tsan]
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: install deps
+        env: { CC: clang }
         run: |
-          brew update
-          brew install cmake ninja pkg-config libsodium
-          # liboqs is optional on macOS — fall back to classical-only wrap.
-
-      - name: configure
+          cp src/.fault/cost4.c /tmp/zz_cost.c
+          if [ ${{ matrix.what }} = before ]; then (cd src && git checkout -q HEAD~1 -- src include tests); rm -f src/src/alloc/free_map.c src/src/alloc/free_map.h src/tests/test_free_map.c; ! grep -q free_map src/src/alloc/alloc.c; else sed -i 's/^    reserve_check_by_scan_locked(a, before, ctx);$/    (void)before; (void)reserve_check_by_scan_locked;/' src/src/alloc/alloc.c; [ "$(grep -c 'reserve_check_by_scan_locked(a, before' src/src/alloc/alloc.c)" = 0 ] && grep -q stm_free_map_first src/src/alloc/alloc.c; fi
+          sed -i 's/^    \*out_collision = false;$/    *out_collision = false; if (n != SIZE_MAX) return STM_OK;/' src/src/extent/extent_index.c
+          [ "$(grep -c 'n != SIZE_MAX) return STM_OK' src/src/extent/extent_index.c)" = 1 ]
+          cp /tmp/zz_cost.c src/tests/zz_cost.c; echo 'stm_add_test(zz_cost zz_cost.c test_fs_common.c)' >> src/tests/CMakeLists.txt
+          cmake -S src -B b -GNinja -DSTM_SANITIZE=off -DSTM_ENABLE_PQ=OFF -DCMAKE_BUILD_TYPE=RelWithDebInfo > /dev/null && cmake --build b --target zz_cost | tail -3
+      - name: cost
+        env: { COST_FILES: "${{ matrix.files }}" }
         run: |
-          cmake -B build -S . -GNinja \
-              -DSTM_SANITIZE=${{ matrix.sanitizer }} \
-              -DSTM_ENABLE_IOURING=OFF \
-              -DSTM_ENABLE_PQ=OFF \
-              -DSTM_WERROR=ON
-
-      - name: build
-        run: cmake --build build
-
-      - name: test
-        run: ctest --test-dir build --output-on-failure
-
-  manager:
-    name: Manager / ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        # Linux too: its optimized gcc build is what found T0.37, and ext4 lists
-        # a directory in hash order, which the key legs must not assume away.
-        os: [ubuntu-24.04, macos-15]
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: install deps (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          # The runner image's Microsoft source, which nothing here uses, has
-          # failed apt-get update before any test ran (OPEN-BUGS (ec)).
-          { sudo grep -rl packages.microsoft.com /etc/apt/sources.list.d || true; } \
-              | sudo xargs -r rm -f
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-              build-essential pkg-config cmake liburing-dev
-          # As in build-linux: apt's libsodium lacks AEGIS-256.
-          curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 -o /tmp/libsodium.tar.gz \
-              https://download.libsodium.org/libsodium/releases/libsodium-1.0.20.tar.gz
-          tar xzf /tmp/libsodium.tar.gz -C /tmp
-          (cd /tmp/libsodium-1.0.20 && ./configure --prefix=/usr/local --disable-debug \
-              && make -j"$(nproc)" && sudo make install)
-          sudo ldconfig
-
-      - name: install deps (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          brew update
-          brew install cmake pkg-config libsodium
-          # liboqs is optional on macOS, as in build-macos.
-
-      - name: build dist/stratum
-        run: ./dist.sh
-
-      - name: test the manager
-        working-directory: tools/stratum
-        env:
-          STM_BIN: ${{ github.workspace }}/dist/stratum
-          STM_BUILD_DIR: ${{ github.workspace }}/build-dist
-        run: cargo test --release
-
-      - name: a file-based volume end to end
-        # The runner has sudo without a password, which the checks of another user's
-        # key and key link need; asked for and not to be had, the run fails.
-        env:
-          STRATUM_TEST_SUDO: 1
-        run: bash tests/volume_smoke.sh dist/stratum
-
-      - name: a disk end to end
-        # RAM disks on macOS; loop devices on Linux, made with the runner's sudo. Run
-        # after a failed file-based run too, which says nothing of a disk.
-        if: success() || failure()
-        env:
-          STRATUM_TEST_SUDO: 1
-        run: bash tests/mkfs_disk_smoke.sh dist/stratum
-
-      - name: a daemon's stop with clients still connected
-        run: python3 tests/stop_with_clients.py dist/stratum
-
-      - name: the manager's keys in a terminal
-        run: python3 tests/manager_keys.py dist/stratum
-
-  tlc-matrix:
-    name: TLC / matrix
-    runs-on: ubuntu-24.04
-    outputs:
-      modules: ${{ steps.m.outputs.modules }}
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: every cfg has a module and well-formed EXPECT and HEAVY lines
-        run: python3 tools/tlc-matrix.py lint
-
-      - id: m
-        name: the modules with a cfg run per push
-        run: echo "modules=$(python3 tools/tlc-matrix.py matrix)" >> "$GITHUB_OUTPUT"
-
-  tlc-specs:
-    name: TLC / ${{ matrix.job }}
-    needs: tlc-matrix
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.tlc-matrix.outputs.modules) }}
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '21'
-
-      - name: tla2tools v1.7.4
-        run: |
-          curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 -o /tmp/tla2tools.jar \
-              https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
-          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  /tmp/tla2tools.jar" \
-              | sha256sum -c -
-
-      # 900 s a cfg: the slowest light cfg took 295 s on 4 cores. One past
-      # the cap fails here until it is marked HEAVY.
-      - name: every cfg but the HEAVY of ${{ matrix.modules }}
-        run: python3 tools/tlc-matrix.py run /tmp/tla2tools.jar "${{ matrix.modules }}" 900
+          timeout 1000 b/tests/zz_cost > out.txt 2>&1 || echo "rc $?"
+          grep -aE "COST|FAIL|passed" out.txt

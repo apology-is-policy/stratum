@@ -225,7 +225,7 @@ Measure each one with T1.10 first and again afterwards.
 | T3.5 | **No deep clone per commit.** Each open engine's resident tree is cloned on every commit, even clean. Copy only the path that changes, and skip clean engines | | M |
 | T3.6 | **Node eviction,** so resident memory stops growing with touched metadata | ARC, page cache | L |
 | T3.7 | **Mount without the walk.** First stop re-reading shared subtrees per snapshot, using birth generations. Then record what a crash could orphan, so a clean mount walks nothing | ZFS, btrfs | S, then M |
-| T3.8 | **Allocator:** by-size index and regions in place of first-fit from the start of the device; statistics kept incrementally rather than O(entries) per commit | Metaslabs, block groups | L |
+| T3.8 | **Allocator:** by-size index and regions in place of first-fit from the start of the device; statistics kept incrementally rather than O(entries) per commit. DONE but for what follows, 2026-12-30: a map of the free runs over regions finds the same first gap in O(log n) (`05-bootstrap-alloc.md`). Left: @@LEFT@@ | Metaslabs, block groups | L |
 | T3.9 | **Epochs per pool, and no pin across device I/O.** One stalled reader stops all reclamation process-wide | | M |
 | T3.10 | Writer contention: the global dirty-buffer mutex, then the single chain head | | M, then L |
 | T3.11 | **Fail like a peer.** Lack of room refuses the operation and keeps the pool. A real I/O failure goes read-only and stays readable (T0.6) | btrfs goes read-only, ZFS suspends | M |
