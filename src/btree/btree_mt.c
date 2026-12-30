@@ -3,9 +3,9 @@
  * Concurrent Bε-tree — Phase 2 fallback implementation.
  *
  * Strategy: tree-wide rwlock (stm_rwlock, writer-preferring on every C
- * library). Readers (lookup, scan) take a
- * shared lock; mutators (insert, delete) take exclusive. Scan's
- * flush-all-before-walk step is a MUTATION in the single-threaded tree,
+ * library). Readers (lookup) take a
+ * shared lock; mutators (insert, delete) take exclusive. A scan moves
+ * the pending messages on its way down first, which is a MUTATION in the single-threaded tree,
  * so stm_btree_mt_scan must hold the exclusive lock. We accept the
  * throughput hit at Phase 2 — this is explicitly the fallback per
  * ARCHITECTURE §3.8, chosen for correctness over performance.
@@ -99,7 +99,7 @@ stm_status stm_btree_mt_scan(stm_btree_mt *t,
                              stm_btree_scan_cb cb, void *ctx)
 {
     if (!t) return STM_EINVAL;
-    /* Scan flush-all mutates, so take exclusive lock. */
+    /* A scan moves messages down, so take the exclusive lock. */
     stm_rwlock_wrlock(&t->lock);
     stm_status s = stm_btree_scan(t->inner, lo_key, lo_key_len,
                                    hi_key, hi_key_len, cb, ctx);
