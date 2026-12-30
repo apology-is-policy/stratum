@@ -4796,11 +4796,15 @@ static stm_status scan_subtree(stm_btree_engine *eng, eng_node *node,
         s = load_child(eng, node, i, /*use_cache=*/!concurrent, &child,
                        concurrent ? stale : NULL);
         if (s != STM_OK && salv && !concurrent) {
-            if (salv->on_bad(node->children[i].paddr, s, salv->ctx) != 0) break;
+            const stm_status why = s;
+            if (salv->on_bad(node->children[i].paddr, why, salv->ctx) != 0) break;
             s = leaf_merge_emit(&eng_salvage_empty_leaf, false, bounded,
                                 lo, lo_len, hi, hi_len,
                                 win ? win + wbeg : NULL, w - wbeg,
                                 cb, ctx, stopped);
+            if (s == STM_OK && w != wbeg &&
+                salv->on_bad(node->children[i].paddr, why, salv->ctx) != 0)
+                s = why;
             if (s != STM_OK || *stopped) break;
             continue;
         }
@@ -4984,17 +4988,14 @@ stm_status stm_btree_engine_scan_range(stm_btree_engine *eng,
     return s;
 }
 
-stm_status stm_btree_engine_scan_range_salvage(stm_btree_engine *eng,
+/* Caller holds serial_mu. */
+static stm_status engine_scan_range_salvage_locked(stm_btree_engine *eng,
                                         const void *lo_key, size_t lo_key_len,
                                         const void *hi_key, size_t hi_key_len,
                                         stm_btree_engine_iter_cb cb,
                                         stm_btree_engine_unreadable_cb on_bad,
                                         void *ctx)
 {
-    if (!eng || !cb || !on_bad) return STM_EINVAL;
-    if (lo_key_len && !lo_key)  return STM_EINVAL;
-    if (hi_key_len && !hi_key)  return STM_EINVAL;
-    pthread_mutex_lock(&eng->serial_mu);
     serial_read_window(eng);
     eng_node *root = NULL;
     stm_status s = load_root_locked(eng, &root);
@@ -5010,6 +5011,23 @@ stm_status stm_btree_engine_scan_range_salvage(stm_btree_engine *eng,
                       &salv, &restart);
         if (s == STM_OK && restart) s = STM_EBUSY;
     }
+    return s;
+}
+
+stm_status stm_btree_engine_scan_range_salvage(stm_btree_engine *eng,
+                                        const void *lo_key, size_t lo_key_len,
+                                        const void *hi_key, size_t hi_key_len,
+                                        stm_btree_engine_iter_cb cb,
+                                        stm_btree_engine_unreadable_cb on_bad,
+                                        void *ctx)
+{
+    if (!eng || !cb || !on_bad) return STM_EINVAL;
+    if (lo_key_len && !lo_key)  return STM_EINVAL;
+    if (hi_key_len && !hi_key)  return STM_EINVAL;
+    pthread_mutex_lock(&eng->serial_mu);
+    stm_status s = engine_scan_range_salvage_locked(eng, lo_key, lo_key_len,
+                                                    hi_key, hi_key_len, cb,
+                                                    on_bad, ctx);
     pthread_mutex_unlock(&eng->serial_mu);
     return s;
 }
@@ -5398,6 +5416,25 @@ stm_status stm_btree_engine_delete_or_trylock(stm_btree_engine *eng,
     if (!trylocked_leg_enter(eng, &outer)) return STM_EBUSY;
     s = stm_btree_engine_delete_concurrent(eng, ebr, key, key_len);
     return locked_leg_exit(eng, outer, s);
+}
+
+stm_status stm_btree_engine_scan_range_salvage_or_trylock(
+                                        stm_btree_engine *eng,
+                                        const void *lo_key, size_t lo_key_len,
+                                        const void *hi_key, size_t hi_key_len,
+                                        stm_btree_engine_iter_cb cb,
+                                        stm_btree_engine_unreadable_cb on_bad,
+                                        void *ctx)
+{
+    if (!eng || !cb || !on_bad) return STM_EINVAL;
+    if (lo_key_len && !lo_key)  return STM_EINVAL;
+    if (hi_key_len && !hi_key)  return STM_EINVAL;
+    bool outer = false;
+    if (!trylocked_leg_enter(eng, &outer)) return STM_EBUSY;
+    return locked_leg_exit(eng, outer,
+                           engine_scan_range_salvage_locked(eng, lo_key, lo_key_len,
+                                                            hi_key, hi_key_len, cb,
+                                                            on_bad, ctx));
 }
 
 /* Both legs run under the caller's one pin, so the filter's pin check

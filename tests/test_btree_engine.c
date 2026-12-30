@@ -5318,6 +5318,37 @@ STM_TEST(engine_trylocked_forms_answer_busy_only_while_serial_mu_is_held) {
 
 /* The trylocked scan's leg goes on after the last key its wait-free leg
  * delivered, under the caller's one pin: each key once, in order. */
+static int dz_stops_at_damage(uint64_t paddr, stm_status why, void *ctx)
+{
+    (void)paddr; (void)why; (void)ctx;
+    return 1;
+}
+
+/* The salvage scan has no wait-free try: with serial_mu held elsewhere it gives nothing and
+ * answers STM_EBUSY, and does not wait. */
+STM_TEST(engine_a_trylocked_salvage_scan_waits_for_nobody) {
+    memstore ms; memstore_init(&ms);
+    stm_btree_crypt_ctx cx = test_cx();
+    stm_btree_engine *eng = NULL;
+    STM_ASSERT_OK(stm_btree_engine_create(&g_memstore_vt, &ms, &cx, 0, &eng));
+    be9_build_tree(eng, 1000u, 1);
+    dz_scan sc = { .in_order = true };
+    pthread_mutex_lock(&eng->serial_mu);
+    const stm_status held = stm_btree_engine_scan_range_salvage_or_trylock(
+        eng, "be9-key-00000", 13, "be9-key-00099", 13, dz_scan_cb, dz_stops_at_damage, &sc);
+    pthread_mutex_unlock(&eng->serial_mu);
+    STM_ASSERT_ERR(held, STM_EBUSY);
+    STM_ASSERT_EQ(sc.n, 0u);
+    STM_ASSERT_OK(stm_btree_engine_scan_range_salvage_or_trylock(
+        eng, "be9-key-00000", 13, "be9-key-00099", 13, dz_scan_cb, dz_stops_at_damage, &sc));
+    STM_ASSERT_EQ(sc.n, 100u);
+    STM_ASSERT_TRUE(sc.in_order);
+    STM_ASSERT_ERR(stm_btree_engine_scan_range_salvage_or_trylock(
+        eng, "be9-key-00000", 13, "be9-key-00099", 13, dz_scan_cb, NULL, &sc), STM_EINVAL);
+    stm_btree_engine_destroy(eng);
+    memstore_destroy(&ms);
+}
+
 STM_TEST(engine_scan_range_or_trylock_resumes_after_the_last_key_given) {
     STM_ASSERT_OK(stm_ebr_init());
     stm_ebr_thread *me = stm_ebr_register();

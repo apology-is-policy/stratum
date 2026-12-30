@@ -173,6 +173,19 @@ _Static_assert(EX_KEY_LEN == STM_EXTENT_RECORD_KEY_BYTES &&
                EX_VAL_LEN == STM_EXTENT_RECORD_VALUE_BYTES,
                "extent.h's record sizes are the index's");
 
+/* Whether extents of a file of a captured tree overlap, of those that begin in one
+ * window of it or in the one before: no other reaches a place of that window. The
+ * checksum of the tree's root names what is in it, whichever datasets have it. */
+typedef struct {
+    uint8_t  root[32];
+    uint64_t ino;           /* 0 for none */
+    uint64_t window;
+    bool     overlaps;
+    bool     partial;       /* none of those that read; some did not */
+} ex_captured;
+#define EX_WINDOW ((uint64_t)EX_LEN_MAX_24BIT + 1u)
+#define EX_CAPTURED_KEPT 1024u
+
 struct stm_extent_index {
     pthread_mutex_t       lock;
     uint64_t              current_txg;
@@ -185,6 +198,10 @@ struct stm_extent_index {
     /* The mount found records that contradict each other and goes on, to be read
      * only: extents of one file may overlap. Set before anybody looks one up. */
     bool                  overlaps;
+    /* No mount looks into the trees of snapshots. What was found where files of them
+     * were read, under a lock of its own that nothing is taken under. */
+    pthread_mutex_t       captured_lock;
+    ex_captured           captured[EX_CAPTURED_KEPT];
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     unsigned              shift_fail_del;
     unsigned              shift_fail_put;
@@ -436,6 +453,19 @@ typedef struct {
 static stm_extent_walk_hook walk_hook;
 static void *walk_hook_arg;
 static _Atomic(uint64_t) around_visits;     /* records the lookups read */
+static _Atomic(uint64_t) captured_walks;    /* windows of captured trees walked for overlaps */
+
+static uint32_t captured_places = EX_CAPTURED_KEPT;
+
+void stm_extent_set_captured_places_for_test(uint32_t n)
+{
+    captured_places = n ? n : EX_CAPTURED_KEPT;
+}
+
+uint64_t stm_extent_captured_walks_for_test(void)
+{
+    return atomic_load_explicit(&captured_walks, memory_order_relaxed);
+}
 
 uint64_t stm_extent_lookup_visits_for_test(void)
 {
@@ -492,10 +522,13 @@ static stm_status ex_range_keys(uint64_t ino, uint64_t first, uint64_t last,
  * here suppresses the mini-consolidation under the pool; cf-2-design.md section
  * 6a). A seal the wait-free walk gives up on is waited out by the trylocked scan
  * and the backoff, with a fresh EBR pin per try, and `again` takes back what the
- * try before gave ctx: it may have been a part. */
+ * try before gave ctx: it may have been a part.
+ *
+ * With `on_bad` a node that does not read is put to it and passed over, serially. */
 static stm_status ex_walk_locked(stm_extent_index *idx, uint64_t ds, uint64_t ino,
                                  uint64_t first, uint64_t last,
-                                 stm_btree_engine_iter_cb cb, void *ctx,
+                                 stm_btree_engine_iter_cb cb,
+                                 stm_btree_engine_unreadable_cb on_bad, void *ctx,
                                  void (*again)(void *ctx))
 {
     uint8_t lo[EX_KEY_LEN], hi[EX_KEY_LEN];
@@ -510,8 +543,10 @@ static stm_status ex_walk_locked(stm_extent_index *idx, uint64_t ds, uint64_t in
         stm_status s = ex_get_engine_pinned(idx, ebr, ds, &eng);
         const bool gone = s == STM_ENOENT;
         if (s == STM_OK)
-            s = stm_btree_engine_scan_range_or_trylock(eng, ebr, lo, EX_KEY_LEN,
-                                                       hi, EX_KEY_LEN, cb, ctx);
+            s = on_bad ? stm_btree_engine_scan_range_salvage_or_trylock(
+                                 eng, lo, EX_KEY_LEN, hi, EX_KEY_LEN, cb, on_bad, ctx)
+                       : stm_btree_engine_scan_range_or_trylock(
+                                 eng, ebr, lo, EX_KEY_LEN, hi, EX_KEY_LEN, cb, ctx);
         stm_ebr_exit(ebr);
         if (gone) return STM_OK;
         if (s != STM_EBUSY) return s;
@@ -539,7 +574,7 @@ static stm_status ex_collect_range_locked(stm_extent_index *idx, uint64_t ds,
                                           uint64_t last, size_t max,
                                           ex_collect_ctx *out) {
     *out = (ex_collect_ctx){ .ds = ds, .max = max };
-    stm_status s = ex_walk_locked(idx, ds, ino, first, last, ex_collect_cb, out,
+    stm_status s = ex_walk_locked(idx, ds, ino, first, last, ex_collect_cb, NULL, out,
                                   ex_collect_again);
     if (s == STM_OK) s = out->err;
     if (s != STM_OK) ex_collect_free(out);
@@ -567,6 +602,9 @@ typedef struct {
     bool               met;
     uint64_t           next;    /* where the first past it starts */
     stm_status         err;
+    bool               over;    /* what does not read is passed over */
+    stm_status         passed;  /* why, where it was */
+    stm_status         near;    /* the same, of what came behind `last` */
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     bool               hooked;
 #endif
@@ -578,6 +616,21 @@ static ex_around_ctx ex_around_at(const stm_extent_index *idx, uint64_t ds, uint
 
 static bool ex_covers(const ex_around_ctx *c) {
     return c->met && c->off - c->last.off < c->last.len;
+}
+
+/* c->err, of one record, ends the scan or is passed over. */
+static int ex_unread(ex_around_ctx *c) {
+    if (!c->over) return 1;
+    c->passed = c->near = c->err;
+    c->err = STM_OK;
+    return 0;
+}
+
+static int ex_scan_unreadable(uint64_t paddr, stm_status why, void *ctx) {
+    ex_around_ctx *c = ctx;
+    (void)paddr;
+    c->passed = c->near = why;
+    return !stm_dataset_status_is_damage(why);
 }
 
 static int ex_around_cb(const void *k, size_t klen, const void *v, size_t vlen,
@@ -592,15 +645,18 @@ static int ex_around_cb(const void *k, size_t klen, const void *v, size_t vlen,
 #endif
     uint64_t ino = 0, off = 0;
     c->err = ex_decode_key(k, klen, &ino, &off);
-    if (c->err != STM_OK) return 1;
+    if (c->err != STM_OK) return ex_unread(c);
     if (off > c->off) {
         c->next = off;
         return 1;
     }
     memset(&c->last, 0, sizeof c->last);
+    c->met = false;
     c->err = ex_decode_value(v, vlen, c->ds, ino, off, &c->last);
-    c->met = c->err == STM_OK;
-    return c->err != STM_OK || ex_covers(c);
+    if (c->err != STM_OK) return ex_unread(c);
+    c->met = true;
+    c->near = STM_OK;
+    return ex_covers(c);
 }
 
 /* One scan of a tree, however the caller holds it. */
@@ -624,6 +680,7 @@ static void ex_around_again(void *ctx) {
     c->met  = false;
     c->next = UINT64_MAX;
     c->err  = STM_OK;
+    c->passed = c->near = STM_OK;
 }
 
 /* The record of `ino` that covers c->off (ex_covers), or where the next one starts.
@@ -655,8 +712,8 @@ static stm_status ex_scan_live(const void *tree, uint64_t ino, uint64_t first,
                                ex_around_ctx *c)
 {
     stm_extent_index *idx = (stm_extent_index *)tree;
-    return ex_walk_locked(idx, c->ds, ino, first, UINT64_MAX, ex_around_cb, c,
-                          ex_around_again);
+    return ex_walk_locked(idx, c->ds, ino, first, UINT64_MAX, ex_around_cb,
+                          c->over ? ex_scan_unreadable : NULL, c, ex_around_again);
 }
 
 /* Collect the records of (ds, ino) that overlap [off, end). Caller holds
@@ -813,9 +870,12 @@ typedef stm_status (*ex_damage_cb)(uint64_t ds, stm_status why, void *ctx);
 
 /* A DAMAGED dataset (stm_dataset_index_mark_damaged) is never walked:
  * its tree is not read, and what a walk learns of the pool leaves its
- * records out. With `on_damage`, a dataset whose walk fails with damage
- * goes to it instead of ending the walk. */
+ * records out; but with `marked`, by the root that the pool has for it: the
+ * next open begins without marks. With `on_damage`, a dataset whose walk
+ * fails with damage goes to it instead of ending the walk. `without` is one
+ * that is not walked, 0 for none. */
 static stm_status ex_global_walk_damage_locked(stm_extent_index *idx,
+                                               uint64_t without, bool marked,
                                                ex_global_record_cb cb,
                                                void *ctx,
                                                bool concurrent_retry,
@@ -848,12 +908,22 @@ static stm_status ex_global_walk_damage_locked(stm_extent_index *idx,
 
     for (size_t i = 0; i < dc.n; i++) {
         uint64_t ds = dc.ids[i];
-        if (stm_dataset_index_damaged(idx->ds_idx, ds)) continue;
+        const bool damaged = stm_dataset_index_damaged(idx->ds_idx, ds);
+        if (ds == without || (damaged && !marked)) continue;
         ex_global_scan_ctx gc = { .user_cb = cb, .user_ctx = ctx,
                                     .ds = ds, .user_signal = 0,
                                     .err = STM_OK };
         stm_status ss;
-        if (!concurrent_retry) {
+        if (damaged) {
+            stm_dataset_entry e;
+            ss = stm_dataset_lookup(idx->ds_idx, ds, &e);
+            if (ss == STM_ENOENT) continue;
+            if (ss == STM_OK)
+                ss = stm_dataset_index_scan_engine_range_at(
+                        idx->ds_idx, ds, e.di_tree_root, e.di_root_gen,
+                        e.di_root_csum, lo, EX_KEY_LEN, hi, EX_KEY_LEN,
+                        ex_global_scan_adapter, &gc);
+        } else if (!concurrent_retry) {
             stm_btree_engine *eng = NULL;
             stm_status es = ex_get_engine_locked(idx, ds, &eng);
             if (es == STM_ENOENT) continue;    /* concurrent destroy; skip */
@@ -904,7 +974,7 @@ static stm_status ex_global_walk_locked(stm_extent_index *idx,
                                         ex_global_record_cb cb,
                                         void *ctx,
                                         bool concurrent_retry) {
-    return ex_global_walk_damage_locked(idx, cb, ctx, concurrent_retry,
+    return ex_global_walk_damage_locked(idx, 0u, false, cb, ctx, concurrent_retry,
                                         NULL, NULL);
 }
 
@@ -1062,7 +1132,7 @@ static stm_status any_paddr_in_use_global_locked(stm_extent_index *idx,
     gc.skip_keys    = skip_keys;
     gc.n_skip       = n_skip;
     gc.cohabit_ok   = true;
-    stm_status ss = ex_global_walk_damage_locked(idx, ex_check_record_cb,
+    stm_status ss = ex_global_walk_damage_locked(idx, 0u, false, ex_check_record_cb,
                                                  &gc,
                                                  /*concurrent_retry=*/true,
                                                  ex_oracle_pass_damage,
@@ -1094,7 +1164,7 @@ static stm_status cohabit_check_global_locked(stm_extent_index *idx,
     gc.cand_origin_ino    = origin_ino;
     gc.cand_origin_off    = origin_off;
     gc.cohabit_ok         = true;
-    stm_status ss = ex_global_walk_damage_locked(idx, ex_check_record_cb,
+    stm_status ss = ex_global_walk_damage_locked(idx, 0u, false, ex_check_record_cb,
                                                  &gc,
                                                  /*concurrent_retry=*/true,
                                                  ex_oracle_pass_damage,
@@ -1128,6 +1198,10 @@ stm_status stm_extent_index_create(uint64_t current_txg,
         return STM_ENOMEM;
     }
     int mr = pthread_mutex_init(&idx->lock, &attr);
+    if (mr == 0) {
+        mr = pthread_mutex_init(&idx->captured_lock, &attr);
+        if (mr != 0) pthread_mutex_destroy(&idx->lock);
+    }
     pthread_mutexattr_destroy(&attr);
     if (mr != 0) {
         free(idx);
@@ -1142,6 +1216,7 @@ stm_status stm_extent_index_create(uint64_t current_txg,
 void stm_extent_index_close(stm_extent_index *idx) {
     if (!idx) return;
     pthread_mutex_destroy(&idx->lock);
+    pthread_mutex_destroy(&idx->captured_lock);
     /* 9.7-impl-1c-v: the per-dataset engines aren't ours to close —
      * they live on the borrowed ds_idx and are closed by
      * stm_dataset_index_close at its lifecycle end. We just drop the
@@ -2773,8 +2848,16 @@ static stm_status ex_lookup_at_impl(const stm_extent_index *idx,
         return STM_EINVAL;
     }
 
+    /* A node that does not read has only its own records: one that covers the offset is its
+     * answer, and what the node hid before the last that begins at or before the offset ends
+     * before that one, but where extents overlap. */
     ex_around_ctx a = ex_around_at(idx, dataset_id, off);
     stm_status cs = ex_around(ex_scan_live, m, ino, &a);
+    if (stm_dataset_status_is_damage(cs)) {
+        a.over = true;
+        cs = ex_around(ex_scan_live, m, ino, &a);
+        if (cs == STM_OK && !ex_covers(&a)) cs = a.overlaps ? a.passed : a.near;
+    }
     must_unlock(lock);
     return ex_answer(&a, cs, out_extent, out_next);
 }
@@ -3401,7 +3484,7 @@ static stm_status ex_count_upto(const stm_extent_index *idx,
     }
     ex_count_upto_ctx c = { .limit = limit };
     stm_status ss = ex_walk_locked(m, dataset_id, ino, 0u, UINT64_MAX,
-                                   ex_count_upto_cb, &c, ex_count_upto_again);
+                                   ex_count_upto_cb, NULL, &c, ex_count_upto_again);
     must_unlock(lock);
     if (ss != STM_OK) return ss;
     if (c.err != STM_OK) return c.err;
@@ -3756,6 +3839,8 @@ typedef struct {
     uint64_t   max_write_gen;
     bool       overlap;         /* two extents of a file do */
     uint64_t   devices;         /* whose blocks are asked: a bit for each */
+    stm_extent_held_fn held;    /* asked of each record too, or NULL */
+    void      *held_ctx;
     stm_status err;
     /* Of the dataset that is walked now. It counts once that has been walked whole. */
     struct {
@@ -3856,6 +3941,8 @@ static int ex_validate_record_cb(uint64_t ds, uint64_t ino, uint64_t off,
     m->now.ino = ino;
     m->now.end = off + r->len;
     if (r->gen > m->now.max_write_gen) m->now.max_write_gen = r->gen;
+    if (m->held) m->err = m->held(m->held_ctx, r, ex_run_blocks(r->len));
+    if (m->err != STM_OK) return 1;
     if (r->n_replicas == 0) return 0;
     ex_run run = { .nblocks = ex_run_blocks(r->len) };
     ex_write_digest(r, run.write);
@@ -4060,7 +4147,7 @@ static stm_status ex_twice_name(stm_extent_index *idx, stm_extent_others_fn othe
     }
     ex_twice_damage_ctx dmg = { .ds_idx = idx->ds_idx, .t = t };
     must_lock(&idx->lock);
-    const stm_status ws = ex_global_walk_damage_locked(idx, ex_twice_record_cb, t,
+    const stm_status ws = ex_global_walk_damage_locked(idx, 0u, false, ex_twice_record_cb, t,
                                                        /*concurrent_retry=*/false,
                                                        ex_twice_damaged_cb, &dmg);
     must_unlock(&idx->lock);
@@ -4073,19 +4160,42 @@ static stm_status ex_twice_name(stm_extent_index *idx, stm_extent_others_fn othe
  * walked whole. */
 typedef struct {
     stm_dataset_index *ds_idx;
+    bool               marks;           /* it, or nothing: a question */
     ex_validate_ctx   *m;
 } ex_validate_damage_ctx;
 
 static stm_status ex_validate_damaged_cb(uint64_t ds, stm_status why,
                                          void *ctx_) {
     ex_validate_damage_ctx *dc = ctx_;
-    stm_status ms = stm_dataset_index_mark_damaged(dc->ds_idx, ds, why);
+    /* What a device does not give now it may give the next open, which then compares this
+     * tree. One that is marked was read by this open, and gave nothing better then. */
+    stm_status ms = dc->marks ? stm_dataset_index_mark_damaged(dc->ds_idx, ds, why)
+                  : why == STM_EIO && !stm_dataset_index_damaged(dc->ds_idx, ds) ? why : STM_OK;
     if (ms != STM_OK) return ms;
     if (dc->m->now.ds == ds) {
         dc->m->n = dc->m->now.n;
         memset(&dc->m->now, 0, sizeof dc->m->now);
     }
     return STM_OK;
+}
+
+/* The runs that no extent record has. Before the index's lock: `others` has its own. */
+static stm_status ex_validate_name(stm_extent_others_fn others, void *others_ctx,
+                                   ex_validate_ctx *m) {
+    if (!others) return STM_OK;
+    const stm_status s = others(others_ctx, ex_validate_other, m);
+    return s != STM_OK ? s : m->err;
+}
+
+/* Those of all live trees, but of `without`'s. */
+static stm_status ex_validate_live_locked(stm_extent_index *idx, uint64_t without,
+                                          bool marks, ex_validate_ctx *m) {
+    ex_validate_damage_ctx dmg = { .ds_idx = idx->ds_idx, .marks = marks, .m = m };
+    const stm_status s = ex_global_walk_damage_locked(idx, without, /*marked=*/!marks,
+                                                      ex_validate_record_cb, m,
+                                                      /*concurrent_retry=*/false,
+                                                      ex_validate_damaged_cb, &dmg);
+    return s != STM_OK ? s : m->err;
 }
 
 stm_status stm_extent_index_mount_validate(stm_extent_index *idx, uint64_t devices,
@@ -4096,33 +4206,10 @@ stm_status stm_extent_index_mount_validate(stm_extent_index *idx, uint64_t devic
     if (found) memset(found, 0, sizeof *found);
     ex_validate_ctx m = { .devices = devices, .err = STM_OK };
     ex_twice twice = { .devices = devices, .err = STM_OK, .out = found };
-    /* Before the lock: they have locks of their own. */
-    if (others) {
-        const stm_status os = others(others_ctx, ex_validate_other, &m);
-        if (os != STM_OK || m.err != STM_OK) {
-            ex_validate_free(&m);
-            return os != STM_OK ? os : m.err;
-        }
-    }
+    stm_status vs = ex_validate_name(others, others_ctx, &m);
     must_lock(&idx->lock);
-    if (idx->ds_idx == NULL) {
-        ex_validate_free(&m);
-        must_unlock(&idx->lock);
-        return STM_EINVAL;
-    }
-
-    ex_validate_damage_ctx dmg = { .ds_idx = idx->ds_idx, .m = &m };
-    stm_status ws = ex_global_walk_damage_locked(idx, ex_validate_record_cb,
-                                                 &m,
-                                                 /*concurrent_retry=*/false,
-                                                 ex_validate_damaged_cb,
-                                                 &dmg);
-    if (ws != STM_OK || m.err != STM_OK) {
-        ex_validate_free(&m);
-        must_unlock(&idx->lock);
-        return ws != STM_OK ? ws : m.err;
-    }
-    stm_status vs = ex_validate_cross_records(&m, found ? &twice : NULL);
+    if (vs == STM_OK) vs = ex_validate_live_locked(idx, 0u, /*marks=*/true, &m);
+    if (vs == STM_OK) vs = ex_validate_cross_records(&m, found ? &twice : NULL);
     ex_validate_free(&m);
     if (vs == STM_OK && m.max_write_gen > idx->current_txg) {
         idx->current_txg = m.max_write_gen;
@@ -4136,6 +4223,38 @@ stm_status stm_extent_index_mount_validate(stm_extent_index *idx, uint64_t devic
     }
     ex_twice_free(&twice);
     return vs;
+}
+
+stm_status stm_extent_index_validate_with(stm_extent_index *idx, uint64_t devices,
+                                          stm_extent_others_fn others, void *others_ctx,
+                                          uint64_t without, uint64_t dataset_id,
+                                          uint64_t root_paddr, uint64_t root_gen,
+                                          const uint8_t root_csum[32],
+                                          stm_extent_held_fn held, void *held_ctx) {
+    if (!idx || !root_csum || dataset_id == 0) return STM_EINVAL;
+    ex_validate_ctx m = { .devices = devices, .err = STM_OK };
+    stm_status s = ex_validate_name(others, others_ctx, &m);
+    must_lock(&idx->lock);
+    if (s == STM_OK) s = ex_validate_live_locked(idx, without, /*marks=*/false, &m);
+    must_unlock(&idx->lock);
+    ex_validate_settle(&m);             /* the last of them may be the dataset's own */
+    m.held = held;
+    m.held_ctx = held_ctx;
+
+    uint8_t lo[EX_KEY_LEN], hi[EX_KEY_LEN];
+    if (s == STM_OK) s = ex_encode_key(0u, 0u, lo);
+    if (s == STM_OK) s = ex_encode_key(UINT64_MAX, UINT64_MAX, hi);
+    if (s == STM_OK) {
+        ex_global_scan_ctx gc = { .user_cb = ex_validate_record_cb, .user_ctx = &m,
+                                  .ds = dataset_id, .err = STM_OK };
+        s = stm_dataset_index_scan_engine_range_at(ex_ds_idx(idx), dataset_id, root_paddr,
+                                                   root_gen, root_csum, lo, EX_KEY_LEN,
+                                                   hi, EX_KEY_LEN, ex_global_scan_adapter, &gc);
+        if (s == STM_OK) s = gc.err != STM_OK ? gc.err : m.err;
+    }
+    if (s == STM_OK) s = ex_validate_cross_records(&m, NULL);
+    ex_validate_free(&m);
+    return s;
 }
 
 stm_status stm_extent_index_verify(const stm_extent_index *idx) {
@@ -4171,6 +4290,7 @@ typedef struct {
     stm_extent_paddr_cb user_cb;
     void               *user_ctx;
     uint64_t            ds;            /* the tree's dataset id        */
+    uint64_t            born_lo;
     stm_status          err;
 } ex_collect_data_ctx;
 
@@ -4193,7 +4313,7 @@ static int ex_collect_data_adapter(const void *k, size_t klen,
     memset(&r, 0, sizeof r);
     stm_status vs = ex_decode_value(v, vlen, gc->ds, ino, off, &r);
     if (vs != STM_OK) { gc->err = vs; return 1; }
-    if (r.kind == STM_EXTENT_KIND_HOT) {
+    if (r.kind == STM_EXTENT_KIND_HOT && r.gen >= gc->born_lo) {
         for (uint8_t i = 0; i < r.n_replicas; i++) {
             if (gc->user_cb(r.paddrs[i], gc->user_ctx) != 0)
                 return 1;          /* user cb halted the scan */
@@ -4205,7 +4325,7 @@ static int ex_collect_data_adapter(const void *k, size_t klen,
 stm_status stm_extent_index_collect_engine_data_paddrs_at(
         stm_extent_index *idx, uint64_t dataset_id,
         uint64_t root_paddr, uint64_t root_gen, const uint8_t root_csum[32],
-        stm_extent_paddr_cb cb, void *cb_ctx) {
+        uint64_t born_lo, stm_extent_paddr_cb cb, void *cb_ctx) {
     if (!idx || !cb) return STM_EINVAL;
     if (dataset_id == 0) return STM_EINVAL;
 
@@ -4219,8 +4339,8 @@ stm_status stm_extent_index_collect_engine_data_paddrs_at(
     stm_status k2 = ex_encode_key(UINT64_MAX, UINT64_MAX, hi);
     if (k1 != STM_OK || k2 != STM_OK) return k1 != STM_OK ? k1 : k2;
 
-    ex_collect_data_ctx gc = { .user_cb = cb, .user_ctx = cb_ctx,
-                                 .ds = dataset_id, .err = STM_OK };
+    ex_collect_data_ctx gc = { .user_cb = cb, .user_ctx = cb_ctx, .ds = dataset_id,
+                                 .born_lo = born_lo, .err = STM_OK };
     /* Delegate the throwaway-engine open + bounded scan to the dataset
      * index; no lock is held across it (the caller keeps the tree). */
     stm_status rc = stm_dataset_index_scan_engine_range_at(
@@ -4390,10 +4510,112 @@ static stm_status ex_scan_frozen(const void *tree, uint64_t ino, uint64_t first,
     const ex_frozen_tree *t = tree;
     uint8_t lo[EX_KEY_LEN], hi[EX_KEY_LEN];
     stm_status s = ex_range_keys(ino, first, UINT64_MAX, lo, hi);
-    return s != STM_OK ? s
-         : stm_dataset_index_scan_engine_range_at(t->ds_idx, c->ds, t->paddr, t->gen,
+    if (s != STM_OK) return s;
+    if (c->over)
+        return stm_dataset_index_scan_engine_range_salvage_at(t->ds_idx, c->ds, t->paddr,
+                                                              t->gen, t->csum,
+                                                              lo, EX_KEY_LEN, hi, EX_KEY_LEN,
+                                                              ex_around_cb,
+                                                              ex_scan_unreadable, c);
+    return stm_dataset_index_scan_engine_range_at(t->ds_idx, c->ds, t->paddr, t->gen,
                                                   t->csum, lo, EX_KEY_LEN,
                                                   hi, EX_KEY_LEN, ex_around_cb, c);
+}
+
+typedef struct {
+    uint64_t   ds, end;     /* where the record before ends */
+    bool       overlaps, partial;
+    stm_status err;
+} ex_captured_ctx;
+
+/* What does not read, a node or a record, is passed over. */
+static int ex_captured_unreadable(uint64_t paddr, stm_status why, void *ctx) {
+    ex_captured_ctx *c = ctx;
+    (void)paddr;
+    c->partial = true;
+    return !stm_dataset_status_is_damage(why);
+}
+
+static int ex_captured_cb(const void *k, size_t klen, const void *v, size_t vlen,
+                          void *ctx)
+{
+    ex_captured_ctx *c = ctx;
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (walk_hook) {
+        c->err = walk_hook(c->ds, NULL, walk_hook_arg);
+        if (c->err != STM_OK) return 1;
+    }
+#endif
+    uint64_t ino = 0, off = 0;
+    stm_extent_record r;
+    if (ex_decode_key(k, klen, &ino, &off) != STM_OK ||
+        ex_decode_value(v, vlen, c->ds, ino, off, &r) != STM_OK) {
+        c->partial = true;
+        return 0;
+    }
+    c->overlaps = off < c->end;
+    c->end = off + r.len;
+    return c->overlaps;
+}
+
+/* The windows of one file have places side by side. */
+static size_t ex_captured_place(const uint8_t root[32], uint64_t ino, uint64_t window)
+{
+    uint64_t h;
+    memcpy(&h, root, sizeof h);
+    h = ((h ^ ino) * UINT64_C(0x9E3779B97F4A7C15) >> 32) + window;
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    return (size_t)(h % captured_places);
+#else
+    return (size_t)(h % EX_CAPTURED_KEPT);
+#endif
+}
+
+/* Whether a lookup at `off` has to ask all that can reach it, since extents near it
+ * overlap: one walk of the records of two windows when a place in the later one is
+ * first asked for behind EX_STEP; then remembered, until another window wants the
+ * room. What does not read is passed over, and `partial` says so: near a damaged place
+ * a file is not taken for one whose extents overlap, so that its holes stay holes. */
+static stm_status ex_captured_overlaps(stm_extent_index *idx, const ex_frozen_tree *t,
+                                       uint64_t ds, uint64_t ino, uint64_t off,
+                                       bool *overlaps, bool *partial)
+{
+    const uint64_t window = off / EX_WINDOW;
+    ex_captured *e = &idx->captured[ex_captured_place(t->csum, ino, window)];
+    must_lock(&idx->captured_lock);
+    const bool known = e->ino == ino && e->window == window &&
+                       memcmp(e->root, t->csum, sizeof e->root) == 0;
+    *overlaps = e->overlaps;
+    *partial = e->partial;
+    must_unlock(&idx->captured_lock);
+    if (known) return STM_OK;
+
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    atomic_fetch_add_explicit(&captured_walks, 1u, memory_order_relaxed);
+#endif
+    ex_captured_ctx c = { .ds = ds, .err = STM_OK };
+    uint8_t lo[EX_KEY_LEN], hi[EX_KEY_LEN];
+    stm_status s = ex_range_keys(ino, window ? (window - 1u) * EX_WINDOW : 0u,
+                                 window * EX_WINDOW + (EX_WINDOW - 1u), lo, hi);
+    if (s == STM_OK)
+        s = stm_dataset_index_scan_engine_range_salvage_at(t->ds_idx, ds, t->paddr,
+                                                           t->gen, t->csum,
+                                                           lo, EX_KEY_LEN, hi, EX_KEY_LEN,
+                                                           ex_captured_cb,
+                                                           ex_captured_unreadable, &c);
+    if (s == STM_OK) s = c.err;
+    if (s != STM_OK) return s;
+
+    must_lock(&idx->captured_lock);
+    memcpy(e->root, t->csum, sizeof e->root);
+    e->ino = ino;
+    e->window = window;
+    e->overlaps = c.overlaps;
+    e->partial = c.partial;
+    must_unlock(&idx->captured_lock);
+    *overlaps = c.overlaps;
+    *partial = c.partial;
+    return STM_OK;
 }
 
 static stm_status ex_lookup_at_root_impl(stm_extent_index *idx,
@@ -4420,11 +4642,27 @@ static stm_status ex_lookup_at_root_impl(stm_extent_index *idx,
     const ex_frozen_tree tree = { .ds_idx = ds_idx, .paddr = root_paddr,
                                   .gen = root_gen, .csum = root_csum };
     ex_around_ctx c = ex_around_at(idx, dataset_id, off);
+    bool partial = false;
+    /* A scan that begins with the file has met all that can reach the offset. */
+    if (!c.overlaps && off > EX_STEP) {
+        const stm_status s = ex_captured_overlaps(idx, &tree, dataset_id, ino, off,
+                                                  &c.overlaps, &partial);
+        if (s != STM_OK) return s;
+    }
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     c.hooked = true;
 #endif
-    return ex_answer(&c, ex_around(ex_scan_frozen, &tree, ino, &c), out_extent,
-                     out_next);
+    /* A record that covers the offset is its answer, whatever does not read. Without one that
+     * may have been it: anywhere, where extents overlap or the file's beginning does not say;
+     * else only behind the last record that begins at or before the offset. */
+    const bool anywhere = c.overlaps || off <= EX_STEP;
+    /* What the walk of the window could not read may read by now, and overlap: then the first
+     * that covers is the answer here too. */
+    c.overlaps = c.overlaps || partial;
+    c.over = true;
+    stm_status s = ex_around(ex_scan_frozen, &tree, ino, &c);
+    if (s == STM_OK && !ex_covers(&c)) s = anywhere ? c.passed : c.near;
+    return ex_answer(&c, s, out_extent, out_next);
 }
 
 stm_status stm_extent_index_lookup_at_root(stm_extent_index *idx,
