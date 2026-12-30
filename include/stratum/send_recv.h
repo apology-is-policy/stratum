@@ -325,9 +325,10 @@ typedef struct stm_send_handle stm_send_handle;
  *     its origin's), or if a collected COLD record names a locked dataset
  *     as its origin, until its DEK is installed. (The origin cases are
  *     dormant: a clone cannot be sent until it can be snapshotted, (ds).)
- *   STM_ECORRUPT if a collected record names no block the pool's
- *     allocators hold, or its key is a RETIRED one the mount could not
- *     unwrap, among others. Best-effort: a block given out
+ *   STM_ECORRUPT if two extents of a file in the snapshot overlap (a
+ *     receiver would drop the first of them), if a collected record names
+ *     no block the pool's allocators hold, or its key is a RETIRED one the
+ *     mount could not unwrap, among others. Best-effort: a block given out
  *     again since is pinned on the new write's run, and the stream
  *     fails its tag check instead (STM_EBADTAG from stm_send_next).
  *
@@ -467,7 +468,8 @@ stm_status stm_recv_init(stm_sync *sync,
  *   STM_EINVAL — NULL / zero-len record.
  *   STM_ECORRUPT — malformed framing, body_len mismatch, unknown type,
  *                  out-of-order (HEADER not first, EXTENT after END,
- *                  etc.).
+ *                  an EXTENT that begins before the end of the one before
+ *                  it, in the order of (ino, off), etc.).
  *   STM_EBADVERSION — header magic or version doesn't match.
  *   STM_EBADTAG — END's csum doesn't match recv's running BLAKE3.
  *   plus any error from the underlying stm_sync_write_extent.

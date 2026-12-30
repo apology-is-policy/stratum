@@ -4743,11 +4743,29 @@ static stm_status leaf_merge_emit(const eng_node *leaf, bool concurrent,
  * ancestors' pending messages routed into this subtree, key-sorted
  * and unique per key.
  */
-/* A salvage scan's handler for a node that does not read (serial only). */
+/* A salvage scan's handler for a node that does not read (serial only), and the keys of
+ * the node that is scanned. */
 typedef struct {
-    stm_btree_engine_unreadable_cb on_bad;
-    void                          *ctx;
+    stm_btree_engine_unscanned_cb on_bad;
+    void                         *ctx;
+    stm_btree_engine_keys         keys;
 } eng_salvage;
+
+/* The same for child `i` of `node`. */
+static eng_salvage eng_salvage_under(const eng_salvage *salv, const eng_node *node,
+                                     uint32_t i)
+{
+    eng_salvage c = *salv;
+    if (i > 0) {
+        c.keys.from     = node->pivots[i - 1u].key;
+        c.keys.from_len = node->pivots[i - 1u].key_len;
+    }
+    if (i < node->n_pivots) {
+        c.keys.to     = node->pivots[i].key;
+        c.keys.to_len = node->pivots[i].key_len;
+    }
+    return c;
+}
 
 /* What a passed-over node's keys merge with: nothing, so the window the
  * ancestors carry for them is all that is known of them. */
@@ -4793,10 +4811,12 @@ static stm_status scan_subtree(stm_btree_engine *eng, eng_node *node,
                eng_pivot_child_for(node, win[w]->key, win[w]->key_len) == i)
             w++;
         eng_node *child = NULL;
+        const eng_salvage under = salv ? eng_salvage_under(salv, node, i)
+                                       : (eng_salvage){ 0 };
         s = load_child(eng, node, i, /*use_cache=*/!concurrent, &child,
                        concurrent ? stale : NULL);
         if (s != STM_OK && salv && !concurrent) {
-            if (salv->on_bad(node->children[i].paddr, s, salv->ctx) != 0) break;
+            if (salv->on_bad(node->children[i].paddr, &under.keys, s, salv->ctx) != 0) break;
             s = leaf_merge_emit(&eng_salvage_empty_leaf, false, bounded,
                                 lo, lo_len, hi, hi_len,
                                 win ? win + wbeg : NULL, w - wbeg,
@@ -4809,7 +4829,7 @@ static stm_status scan_subtree(stm_btree_engine *eng, eng_node *node,
         s = scan_subtree(eng, child, concurrent, bounded,
                          lo, lo_len, hi, hi_len,
                          win ? win + wbeg : NULL, w - wbeg,
-                         cb, ctx, salv, depth + 1u, stopped, stale);
+                         cb, ctx, salv ? &under : NULL, depth + 1u, stopped, stale);
         if (s != STM_OK || *stopped || (concurrent && *stale)) break;
     }
     free(merged);
@@ -4984,24 +5004,22 @@ stm_status stm_btree_engine_scan_range(stm_btree_engine *eng,
     return s;
 }
 
-stm_status stm_btree_engine_scan_range_salvage(stm_btree_engine *eng,
+/* Caller holds serial_mu. */
+static stm_status engine_scan_range_salvage_locked(stm_btree_engine *eng,
                                         const void *lo_key, size_t lo_key_len,
                                         const void *hi_key, size_t hi_key_len,
                                         stm_btree_engine_iter_cb cb,
-                                        stm_btree_engine_unreadable_cb on_bad,
+                                        stm_btree_engine_unscanned_cb on_bad,
                                         void *ctx)
 {
-    if (!eng || !cb || !on_bad) return STM_EINVAL;
-    if (lo_key_len && !lo_key)  return STM_EINVAL;
-    if (hi_key_len && !hi_key)  return STM_EINVAL;
-    pthread_mutex_lock(&eng->serial_mu);
     serial_read_window(eng);
     eng_node *root = NULL;
     stm_status s = load_root_locked(eng, &root);
     /* A root that does not read carries no chain: nothing of the tree is
      * known. */
     if (s != STM_OK && eng->has_durable_root)
-        s = on_bad(eng->root_paddr, s, ctx) != 0 ? s : STM_OK;
+        s = on_bad(eng->root_paddr, &(const stm_btree_engine_keys){ 0 }, s, ctx) != 0
+                ? s : STM_OK;
     else if (s == STM_OK) {
         const eng_salvage salv = { .on_bad = on_bad, .ctx = ctx };
         bool restart = false;
@@ -5010,6 +5028,23 @@ stm_status stm_btree_engine_scan_range_salvage(stm_btree_engine *eng,
                       &salv, &restart);
         if (s == STM_OK && restart) s = STM_EBUSY;
     }
+    return s;
+}
+
+stm_status stm_btree_engine_scan_range_salvage(stm_btree_engine *eng,
+                                        const void *lo_key, size_t lo_key_len,
+                                        const void *hi_key, size_t hi_key_len,
+                                        stm_btree_engine_iter_cb cb,
+                                        stm_btree_engine_unscanned_cb on_bad,
+                                        void *ctx)
+{
+    if (!eng || !cb || !on_bad) return STM_EINVAL;
+    if (lo_key_len && !lo_key)  return STM_EINVAL;
+    if (hi_key_len && !hi_key)  return STM_EINVAL;
+    pthread_mutex_lock(&eng->serial_mu);
+    stm_status s = engine_scan_range_salvage_locked(eng, lo_key, lo_key_len,
+                                                    hi_key, hi_key_len, cb,
+                                                    on_bad, ctx);
     pthread_mutex_unlock(&eng->serial_mu);
     return s;
 }
@@ -5398,6 +5433,25 @@ stm_status stm_btree_engine_delete_or_trylock(stm_btree_engine *eng,
     if (!trylocked_leg_enter(eng, &outer)) return STM_EBUSY;
     s = stm_btree_engine_delete_concurrent(eng, ebr, key, key_len);
     return locked_leg_exit(eng, outer, s);
+}
+
+stm_status stm_btree_engine_scan_range_salvage_or_trylock(
+                                        stm_btree_engine *eng,
+                                        const void *lo_key, size_t lo_key_len,
+                                        const void *hi_key, size_t hi_key_len,
+                                        stm_btree_engine_iter_cb cb,
+                                        stm_btree_engine_unscanned_cb on_bad,
+                                        void *ctx)
+{
+    if (!eng || !cb || !on_bad) return STM_EINVAL;
+    if (lo_key_len && !lo_key)  return STM_EINVAL;
+    if (hi_key_len && !hi_key)  return STM_EINVAL;
+    bool outer = false;
+    if (!trylocked_leg_enter(eng, &outer)) return STM_EBUSY;
+    return locked_leg_exit(eng, outer,
+                           engine_scan_range_salvage_locked(eng, lo_key, lo_key_len,
+                                                            hi_key, hi_key_len, cb,
+                                                            on_bad, ctx));
 }
 
 /* Both legs run under the caller's one pin, so the filter's pin check

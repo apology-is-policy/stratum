@@ -325,9 +325,11 @@ typedef struct {
     bool            again;      /* go on at `at` */
 } dt_reading;
 
-static int dt_read_bad(uint64_t paddr, stm_status why, void *ctx)
+static int dt_read_bad(uint64_t paddr, const stm_btree_engine_keys *of, stm_status why,
+                       void *ctx)
 {
     (void)paddr;
+    (void)of;
     dt_reading *r = ctx;
     if (why != STM_ECORRUPT) return 1;
     if (r->passed) {
@@ -441,18 +443,23 @@ stm_status stm_dead_tree_read(stm_dead_tree *t, const stm_dead_range *r,
                    cap, n);
 }
 
-stm_status stm_dead_tree_read_nodes(stm_dead_tree *t, stm_dead_place *at,
-                                    uint64_t *passed, stm_dead_entry *out,
-                                    size_t cap, size_t *n)
+stm_status stm_dead_tree_read_kind(stm_dead_tree *t, uint8_t kind, stm_dead_place *at,
+                                   uint64_t *passed, stm_dead_entry *out,
+                                   size_t cap, size_t *n)
 {
-    static const uint8_t after[1] = { STM_DEAD_NODE + 1u };
+    const uint8_t after[1] = { (uint8_t)(kind + 1u) };
     if (at->len == 0) {
-        at->key[0] = STM_DEAD_NODE;
+        at->key[0] = kind;
         at->len = 1u;
     }
     uint64_t seeks = 1u;
     return dt_read(t, after, sizeof after, 0u, at, &seeks, STM_DEAD_PASS, passed,
                    out, cap, n);
+}
+
+void stm_dead_tree_forget_leaves(stm_dead_tree *t)
+{
+    if (t->eng) (void)stm_btree_engine_drop_leaves(t->eng, UINT64_MAX);
 }
 
 /* ---- The commit. ---------------------------------------------------------- */
