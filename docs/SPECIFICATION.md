@@ -238,7 +238,7 @@ chain into the root's message buffer, down one level per size-triggered flush, a
 | Design | What Stratum gains | What Stratum pays |
 |---|---|---|
 | btrfs: path-COW B-trees, 16 KiB nodes, fsync log tree, extent tree | A small commit can dirty only the root rather than a whole path. No reader tree locks in the engine. Every node AEAD-sealed with a Merkle parent link | No log tree, so fsync is a pool commit. Allocator rewritten whole rather than an incremental extent tree |
-| ZFS: indirect block trees, transaction groups, ZIL, space maps, ARC | One keyed, uniformly encrypted tree; nothing is left in plaintext for dedup tables or file sizes | No ZIL. No metaslabs: reserve is a first-fit scan. No ARC, so memory grows with touched metadata. Mount is a walk of all metadata. No cross-device metadata copies |
+| ZFS: indirect block trees, transaction groups, ZIL, space maps, ARC | One keyed, uniformly encrypted tree; nothing is left in plaintext for dedup tables or file sizes | No ZIL. No metaslabs: reserve is first-fit over the whole device, with an index of the free runs in RAM. No ARC, so memory grows with touched metadata. Mount is a walk of all metadata. No cross-device metadata copies |
 | bcachefs: log-structured 128-256 KiB nodes, one ordered journal, six-locks | Nothing to replay; one commit point; no reader tree locks | No cheap durable log path; whole nodes are rewritten at commit |
 | Bw-tree: mapping table, per-page chains | Far less machinery, no log-structured store, ordinary COW on disk | One chain means one contention point. A seal briefly blocks writers, so it is not lock-free in the formal sense |
 | B-epsilon trees: BetrFS, TokuDB | Buffered inserts with ordinary COW | Epsilon of 1/4 in 16 KiB nodes batches shallowly. A flush delivers the whole buffer rather than the heaviest child. Measured benefit is 1.0-2.0x node writes, far below the literature's order of magnitude and below this project's own 20-50x target |
@@ -390,9 +390,10 @@ one engine node. A data write adds at least 32 KiB for the allocator and its roo
 
 ## 7. Space allocation
 
-**Data area.** The truth is an in-memory tree under the allocator's one lock, keyed by start block. Reserve is a **first-fit
-scan from the start of the device**, with a minimum of 2 blocks to avoid unusable gaps. There is no equivalent of ZFS
-metaslabs or btrfs block groups.
+**Data area.** The truth is an in-memory tree under the allocator's one lock, keyed by start block. Reserve is **first-fit
+from the start of the device**, with a minimum of 2 blocks to avoid unusable gaps. A map of the free runs over regions of
+the area finds the place in O(log n) and reads the ranges of one region, or of two (`05-bootstrap-alloc.md`). Regions are
+an index alone: nothing is allocated by region, as from ZFS metaslabs or btrfs block groups.
 
 **Elias-Fano and xor filters** sit over the allocator's start blocks: a compressed sorted set and an xor8 filter with
 about 0.4% false positives. They are worth noting because they are unusual, and they are narrower than they sound: they
