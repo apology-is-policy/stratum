@@ -293,6 +293,18 @@ stm_status stm_snapshot_forget_past_rollback(stm_snapshot_index *idx,
                                              uint64_t snapshot_id);
 
 /*
+ * `fn` for every block on a list, of every dataset, with the generations it was born and
+ * died in; an answer that is not STM_OK ends it and is given back. The entries of a damaged node
+ * are passed over; one that a device does not give ends it too (STM_EIO). The index's lock is held
+ * across the calls.
+ */
+typedef stm_status (*stm_snapshot_listed_fn)(void *ctx, uint64_t dataset_id, uint64_t paddr,
+                                             uint64_t born, uint64_t died);
+STM_MUST_USE
+stm_status stm_snapshot_index_each_block(stm_snapshot_index *idx,
+                                         stm_snapshot_listed_fn fn, void *ctx);
+
+/*
  * A block or node born at `birth_gen` is outside a snapshot's view when it was
  * written after the capture. A snapshot's extent_txg is the gen captured after its
  * own commit, so everything in its view has birth_gen < extent_txg and a birth equal

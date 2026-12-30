@@ -1069,6 +1069,10 @@ stm_status stm_extent_migrate_whole_ino_to_cold(
  * Look up the live extent of (ds, ino) covering byte offset `off`.
  * On STM_OK, *out_extent is filled. STM_ENOENT if `off` falls in a
  * hole (no extent covers it). STM_EINVAL on bad args.
+ *
+ * A node of the tree that does not read (stm_dataset_status_is_damage) takes the
+ * records away that are in it and no other: its status only where one of them may
+ * cover `off`, or, for the lookup below, where the hole may end with one.
  */
 STM_MUST_USE
 stm_status stm_extent_lookup_at(const stm_extent_index *idx,
@@ -1129,7 +1133,8 @@ stm_status stm_extent_lookup_or_next(const stm_extent_index *idx,
  *     may lack one: a caller beside such a writer has to notice it.
  *
  * Returns the same status codes as stm_extent_lookup_at, plus
- * STM_EINVAL if `ebr` is NULL.
+ * STM_EINVAL if `ebr` is NULL. But a node that does not read ends it wherever it
+ * comes to one: a caller asks stm_extent_lookup_at then, outside the pin.
  */
 STM_MUST_USE
 stm_status stm_extent_lookup_at_concurrent(const stm_extent_index *idx,
@@ -1448,6 +1453,39 @@ stm_status stm_extent_index_mount_validate(stm_extent_index *idx, uint64_t devic
                                            stm_extent_others_fn others,
                                            void *others_ctx,
                                            stm_extent_conflicts *found);
+
+/*
+ * Asked of each record of one tree, whether what it names is there: each replica of a HOT one
+ * has `nblocks` blocks at the least. An answer that is not STM_OK ends the walk and is given
+ * back.
+ */
+typedef stm_status (*stm_extent_held_fn)(void *ctx, const stm_extent_record *r,
+                                         uint32_t nblocks);
+
+/*
+ * Whether a mount that writes would take the pool with one more tree live: the one at
+ * (root_paddr, root_gen, root_csum), of dataset `dataset_id`, which a clone or a rollback is
+ * about to make so. It asks of all live trees and of this one what mount_validate asks with
+ * `found` NULL, and changes nothing. A dataset that is marked damaged is asked too, since the
+ * next open begins without marks. One whose tree does not read leaves the comparison, as it
+ * would there; but where a device does not give a tree that is not marked, STM_EIO: the next
+ * open may read it. `without` is a dataset whose own tree goes for this one, 0 for none. With
+ * `held`, that is asked of each record of this tree. It costs what the check of a mount does, and
+ * as much memory.
+ *
+ * STM_ECORRUPT where it would not, or where this tree does not read (STM_EBADTAG, STM_EIO as
+ * well); STM_ENOMEM; what `others` or `held` answers; STM_EINVAL for a NULL argument,
+ * dataset 0, or pre-attach.
+ *
+ * Concurrency: the caller lets no writer in, and keeps the tree's nodes from reuse.
+ */
+STM_MUST_USE
+stm_status stm_extent_index_validate_with(stm_extent_index *idx, uint64_t devices,
+                                          stm_extent_others_fn others, void *others_ctx,
+                                          uint64_t without, uint64_t dataset_id,
+                                          uint64_t root_paddr, uint64_t root_gen,
+                                          const uint8_t root_csum[32],
+                                          stm_extent_held_fn held, void *held_ctx);
 
 /*
  * Re-verify on a live index. Same shape as mount_validate but used as
