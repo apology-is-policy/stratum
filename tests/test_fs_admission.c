@@ -1282,6 +1282,43 @@ STM_TEST(fs_adjacent_buffered_writes_drain_on_what_they_claimed) {
     unlink(g_key_path);
 }
 
+/* What a buffered write and its drain cost does not grow with the files that have buffered writes:
+ * what each has admitted is found at its own place, before the table grows and after, and in the
+ * next epoch. */
+STM_TEST(fs_a_files_claims_are_found_beside_many_others) {
+    enum { FILES = 400 };
+    const uint64_t K = 4096u;
+    uint64_t x = 0, dir = 0, y[FILES];
+    stm_fs *fs = bclaim_pool("bclaim_many", &x);
+    if (!fs) return;
+    STM_ASSERT_OK(raw_dir_alloc(fs, stm_sync_inode_index(stm_fs_sync(fs)), &dir));
+    uint8_t b[4096];
+    for (unsigned i = 0; i < FILES; i++) {
+        char nm[16];
+        const int n = snprintf(nm, sizeof nm, "f%u", i);
+        STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)nm, (uint8_t)n, 0644u, 0, 0, &y[i]));
+    }
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    for (unsigned round = 0; round < 2u; round++) {
+        const uint64_t before = stm_fs_claim_looks_for_test(fs);
+        for (unsigned at = 0; at < 2u; at++)
+            for (unsigned i = 0; i < FILES; i++) {
+                memset(b, (int)(i + at + round), sizeof b);
+                STM_ASSERT_OK(stm_fs_write(fs, 1, y[i], (64u + 2u * at) * K, b, sizeof b));
+            }
+        STM_ASSERT_OK(stm_fs_commit(fs));
+        const uint64_t looks = stm_fs_claim_looks_for_test(fs) - before;
+        STM_ASSERT_TRUE(looks >= 3u * FILES);       /* each write but the first, each drain */
+        STM_ASSERT_TRUE(looks <= 12u * FILES);
+        for (unsigned i = 0; i < FILES; i += 7u)
+            for (unsigned at = 0; at < 2u; at++)
+                STM_ASSERT_EQ(fs_byte_at(fs, y[i], (64u + 2u * at) * K + 9u), (uint8_t)((i + at + round) & 0xffu));
+    }
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
 static unsigned bclaim_commits;
 
 static void bclaim_count_commit(bool locked, void *arg)
