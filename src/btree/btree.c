@@ -207,7 +207,7 @@ static stm_status node_split(stm_bt_node *node, uint8_t **out_sep,
      * entry (the #35 allocator-tree corruption: the gap-finder then
      * proposes an occupied start and every extent write fails
      * STM_ECORRUPT). A split-with-live-buffer is reachable because
-     * flush_all_recursive flushes a child directly (growing its pivot
+     * flush_range_recursive flushes a child directly (growing its pivot
      * count past target with no split), and the parent's next flush pass
      * buffers fresh messages into that child before its overflow-split
      * runs. Move (not copy) so ownership transfers; relative order
@@ -488,32 +488,25 @@ static int scan_leaf(const stm_bt_node *leaf, scan_state *st)
     return 0;
 }
 
+/* The children that may have keys in [lo, hi): from the first one on, as long as a child's own
+ * first key lies in front of hi. */
+static uint32_t first_in_range(const stm_bt_node *node, const scan_state *st)
+{
+    return st->lo_key ? stm_bt_pivot_child_for(node->pivots, node->npivots, st->lo_key, st->lo_len) : 0;
+}
+
+static bool begins_in_range(const stm_bt_node *node, uint32_t i, const scan_state *st)
+{
+    return !st->hi_key ||
+           stm_bt_key_cmp(node->pivots[i].key, node->pivots[i].key_len, st->hi_key, st->hi_len) < 0;
+}
+
+/* Messages are not seen here: flush_range_recursive has moved them down. */
 static int scan_internal(const stm_bt_node *node, scan_state *st)
 {
-    /* Determine which children overlap [lo, hi).
-     *
-     * Phase 2a simplification: scan IGNORES pending messages in the
-     * buffer. This means scan may report stale values for keys whose
-     * buffered messages haven't been flushed. Callers should flush before
-     * scanning, or we'll revisit this in Phase 2b alongside delta chains.
-     */
-    uint32_t start_ci = st->lo_key
-        ? stm_bt_pivot_child_for(node->pivots, node->npivots,
-                                  st->lo_key, st->lo_len)
-        : 0;
-    for (uint32_t i = start_ci; i < node->npivots; i++) {
-        /* Early-exit if child's keys can't overlap [lo, hi). */
-        if (st->hi_key && i + 1 < node->npivots) {
-            const stm_bt_pivot *next = &node->pivots[i + 1];
-            int c = stm_bt_key_cmp(next->key, next->key_len,
-                                    st->hi_key, st->hi_len);
-            if (c > 0) {
-                /* This child may straddle hi_key; still recurse but the
-                 * leaf-level range check terminates. */
-            }
-        }
+    const uint32_t start_ci = first_in_range(node, st);
+    for (uint32_t i = start_ci; i < node->npivots && begins_in_range(node, i, st); i++)
         if (scan_node(node->pivots[i].child, st) || st->stop) return 1;
-    }
     return 0;
 }
 
@@ -523,9 +516,10 @@ static int scan_node(const stm_bt_node *node, scan_state *st)
 }
 
 /*
- * Recursively drain every internal node's message buffer so that leaves
- * carry the canonical state. After this, scan can walk the tree without
- * worrying about pending messages.
+ * Drain the message buffer of every internal node on the way to the range, so
+ * that its leaves carry the canonical state and the scan of it can walk the
+ * tree without worrying about pending messages. What is buffered beside the
+ * range stays there, and no node beside it is read.
  *
  * Mutates the tree — logically const (same key/value mapping) but
  * physically a structural change. The public scan API is declared `const
@@ -533,15 +527,16 @@ static int scan_node(const stm_bt_node *node, scan_state *st)
  * is safe. The concurrent layer in a later phase will need a different
  * strategy (route messages during the scan traversal).
  */
-static stm_status flush_all_recursive(stm_bt_node *node)
+static stm_status flush_range_recursive(stm_bt_node *node, const scan_state *st)
 {
     if (!node || stm_bt_node_is_leaf(node)) return STM_OK;
     if (node->nmsgs > 0) {
         stm_status s = flush_messages(node);
         if (s != STM_OK) return s;
     }
-    for (uint32_t i = 0; i < node->npivots; i++) {
-        stm_status s = flush_all_recursive(node->pivots[i].child);
+    for (uint32_t i = first_in_range(node, st);
+         i < node->npivots && begins_in_range(node, i, st); i++) {
+        stm_status s = flush_range_recursive(node->pivots[i].child, st);
         if (s != STM_OK) return s;
     }
     return STM_OK;
@@ -555,16 +550,15 @@ stm_status stm_btree_scan(const stm_btree *t,
     if (!t || !cb) return STM_EINVAL;
     if (t->root == NULL) return STM_OK;    /* empty tree */
 
-    /* Drain pending messages so scan sees a flat view. Single-threaded
-     * only — see note on flush_all_recursive. */
-    stm_status fs = flush_all_recursive(t->root);
-    if (fs != STM_OK) return fs;
-
     scan_state st = {
         .lo_key = lo_key, .lo_len = lo_key_len,
         .hi_key = hi_key, .hi_len = hi_key_len,
         .cb = cb, .ctx = ctx, .stop = 0,
     };
+    /* Drain pending messages so scan sees a flat view. Single-threaded
+     * only — see note on flush_range_recursive. */
+    stm_status fs = flush_range_recursive(t->root, &st);
+    if (fs != STM_OK) return fs;
     (void)scan_node(t->root, &st);
     return STM_OK;
 }
