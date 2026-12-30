@@ -329,12 +329,23 @@ static void write_record_hdr(uint8_t *p, uint32_t type, uint64_t body_len) {
 
 typedef struct {
     stm_send_handle *h;
+    uint64_t         ino, end;      /* where the extent before ends */
     stm_status       err;
 } send_collect_ctx;
 
 static bool send_collect_cb(const stm_extent_record *e, void *ctx_) {
     send_collect_ctx *cc = ctx_;
     stm_send_handle *h = cc->h;
+
+    /* A receiver writes one after the other, and a write drops whatever it
+     * touches whole: of two that overlap the first would be lost there, all of
+     * it, and nothing say so. */
+    if (e->ino == cc->ino && e->off < cc->end) {
+        cc->err = STM_ECORRUPT;
+        return false;
+    }
+    cc->ino = e->ino;
+    cc->end = e->off + e->len;
 
     /* R48 P0-1: filter by link_gen (the gen at which this record was
      * inserted into the live index), NOT the AEAD gen. Reflinked

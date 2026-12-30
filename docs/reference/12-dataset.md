@@ -105,10 +105,12 @@ infallible by construction on a freshly-created leaf + a hold-we-
 own).
 
 Before anything is minted the clone walks its snapshot's whole tree
-(`stm_dataset_index_verify_engine_at`) and decodes every extent record
-in it (`stm_extent_index_collect_engine_data_paddrs_at`): nothing checks
+(`stm_dataset_index_verify_engine_at`), decodes every extent record
+in it, and asks whether the next mount that writes would take the pool
+with that tree live (`stm_sync_may_go_live`, 14-extent.md): nothing checks
 a snapshot's tree at mount, and the clone would make a node that does not
-read, or a record that does not decode, live. With both, a snapshot of a
+read, a record that does not decode, or a block or chunk that is not its
+own any more, live. With both, a snapshot of a
 DAMAGED dataset clones as any other does (vote 182: recover from the last
 good snapshot, as ZFS clones one).
 

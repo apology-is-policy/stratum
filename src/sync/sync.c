@@ -4621,6 +4621,103 @@ static uint64_t sync_devices_asked(const stm_pool *p)
     return asked;
 }
 
+/* A run of the tree that is to go live, on a device that is asked. */
+typedef struct {
+    uint64_t paddr, gen;
+    uint32_t nblocks;
+} sync_view_run;
+
+typedef struct {
+    const stm_sync *s;
+    uint64_t        asked;          /* the devices */
+    sync_view_run  *v;
+    size_t          n, cap;
+    uint64_t        dataset_id;     /* of the entries that the rollback takes: those that */
+    uint64_t        died;           /* died from here on; dataset 0: it is a clone */
+} sync_view;
+
+static stm_status sync_view_keep(sync_view *c, uint64_t paddr, uint64_t gen, uint32_t nblocks)
+{
+    if (c->n == c->cap) {
+        const size_t cap = c->cap ? c->cap * 2u : 1024u;
+        sync_view_run *v = cap > SIZE_MAX / sizeof *v ? NULL : realloc(c->v, cap * sizeof *v);
+        if (!v) return STM_ENOMEM;
+        c->v = v;
+        c->cap = cap;
+    }
+    c->v[c->n++] = (sync_view_run){ .paddr = paddr, .gen = gen, .nblocks = nblocks };
+    return STM_OK;
+}
+
+/* (stm_extent_held_fn) A write takes its run as one entry of the allocator, so a shorter one
+ * at its first block is another write's, and the rest of the run is anybody's. */
+static stm_status sync_view_held(void *ctx, const stm_extent_record *r, uint32_t nblocks)
+{
+    sync_view *c = ctx;
+    if (r->kind == STM_EXTENT_KIND_COLD) {
+        stm_cas_record chunk;
+        const stm_status st = stm_cas_lookup(c->s->cas_idx, r->content_hash, &chunk);
+        return st == STM_ENOENT || (st == STM_OK && chunk.refcount == 0) ? STM_ECORRUPT : st;
+    }
+    stm_status st = STM_OK;
+    for (uint8_t i = 0; st == STM_OK && i < r->n_replicas; i++) {
+        const uint16_t dev = stm_paddr_device(r->paddrs[i]);
+        if (dev < 64u && (c->asked >> dev & 1u) == 0) continue;
+        stm_alloc *a = stm_sync_alloc(c->s, dev);
+        uint64_t len = 0;
+        uint32_t rc = 0;
+        if (!a) continue;
+        st = stm_alloc_lookup(a, r->paddrs[i], &len, &rc);
+        if (st == STM_ENOENT || (st == STM_OK && (rc == 0 || len < nblocks))) st = STM_ECORRUPT;
+        if (st == STM_OK) st = sync_view_keep(c, r->paddrs[i], r->gen, nblocks);
+    }
+    return st;
+}
+
+static int sync_view_by_block(const void *x, const void *y)
+{
+    const sync_view_run *a = x, *b = y;
+    return a->paddr < b->paddr ? -1 : a->paddr > b->paddr;
+}
+
+/* (stm_snapshot_listed_fn) Every record of a block has the generation it was written in, and
+ * its entry too (a reflink keeps it): with another one the entry is another write's, and frees
+ * the block one day under the tree. Records that begin at one block are of one write by now. */
+static stm_status sync_view_listed(void *ctx, uint64_t dataset_id, uint64_t paddr,
+                                   uint64_t born, uint64_t died)
+{
+    const sync_view *c = ctx;
+    if (dataset_id == c->dataset_id && died >= c->died) return STM_OK;
+    size_t lo = 0, hi = c->n;                   /* the first that begins behind it */
+    while (lo < hi) {
+        const size_t mid = lo + (hi - lo) / 2u;
+        if (c->v[mid].paddr <= paddr) lo = mid + 1u;
+        else hi = mid;
+    }
+    return lo != 0 && paddr - c->v[lo - 1u].paddr < c->v[lo - 1u].nblocks &&
+           c->v[lo - 1u].gen != born ? STM_ECORRUPT : STM_OK;
+}
+
+stm_status stm_sync_may_go_live(stm_sync *s, const stm_snapshot_entry *snap, bool instead)
+{
+    if (!s || !snap || snap->dataset_id == 0) return STM_EINVAL;
+    stm_pool_lock_shared(s->pool);
+    sync_view view = { .s = s, .asked = sync_devices_asked(s->pool),
+                       .dataset_id = instead ? snap->dataset_id : 0u,
+                       .died = snap->extent_txg };
+    stm_pool_unlock_shared(s->pool);
+    stm_status st = stm_extent_index_validate_with(
+            s->extent_idx, view.asked, sync_name_chunks, s->cas_idx, view.dataset_id,
+            snap->dataset_id, snap->tree_root_paddr, snap->root_gen, snap->root_csum,
+            sync_view_held, &view);
+    if (st == STM_OK && view.n != 0) {
+        qsort(view.v, view.n, sizeof *view.v, sync_view_by_block);
+        st = stm_snapshot_index_each_block(s->snap_idx, sync_view_listed, &view);
+    }
+    free(view.v);
+    return st;
+}
+
 /* stm_sync_open_ex, and with `dead` stm_sync_open_dead up to its claim:
  * the slots of `dead` FAULTED, the session writable. */
 static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
