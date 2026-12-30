@@ -995,19 +995,21 @@ STM_TEST(fs_two_files_whose_runs_overlap_do_not_mount) { dmg_one_block_in_two_fi
 /* The first one's plaintext is in the cache when the second one is read. */
 STM_TEST(fs_two_files_with_one_nonce_do_not_read_each_other) { dmg_one_block_in_two_files(DMG_WITH_ITS_NONCE); }
 
-/* A file has an extent within another of its own, one long before it. A mount that is only read
- * gives the long one's bytes, in reads of any size, and no zeros behind the short one. */
-STM_TEST(fs_a_file_whose_extents_overlap_reads_whole) {
-    enum { LONG = 1024 * 1024 };
-    static uint8_t data[LONG], back[LONG];
-    dmg_pool_ids id;
-    dmg_build("fs_overlap", 0, &id);
+/* A file has an extent within another of its own, one long before it. */
+enum { DMG_LONG = 1024 * 1024 };
+static uint8_t dmg_long[DMG_LONG];
+
+static stm_fs *dmg_one_place_twice(const char *tag, dmg_pool_ids *ids)
+{
+    dmg_build(tag, 0, ids);
+    const dmg_pool_ids id = *ids;
     stm_status ms = STM_OK;
     stm_fs *fs = dmg_mount(false, &ms);
     STM_ASSERT_OK(ms);
-    if (!fs) return;
-    for (size_t i = 0; i < sizeof data; i++) data[i] = (uint8_t)(1u + (i / 4096u * 7u + i) % 255u);
-    STM_ASSERT_OK(stm_fs_write(fs, id.b, id.fc, 0, data, sizeof data));
+    if (!fs) return NULL;
+    uint8_t *data = dmg_long;
+    for (size_t i = 0; i < DMG_LONG; i++) data[i] = (uint8_t)(1u + (i / 4096u * 7u + i) % 255u);
+    STM_ASSERT_OK(stm_fs_write(fs, id.b, id.fc, 0, data, DMG_LONG));
     STM_ASSERT_OK(stm_fs_commit(fs));
     STM_ASSERT_OK(stm_fs_write(fs, id.b, id.fd, 0, data + 4096, 4096u));
     STM_ASSERT_OK(stm_fs_commit(fs));
@@ -1015,15 +1017,28 @@ STM_TEST(fs_a_file_whose_extents_overlap_reads_whole) {
     stm_extent_record c, d;
     STM_ASSERT_OK(stm_extent_lookup_at(idx, id.b, id.fc, 0, &c));
     STM_ASSERT_OK(stm_extent_lookup_at(idx, id.b, id.fd, 0, &d));
-    STM_ASSERT_EQ(c.len, (uint64_t)LONG);
+    STM_ASSERT_EQ(c.len, (uint64_t)DMG_LONG);
     STM_ASSERT_EQ(d.len, 4096u);
     d.ino = id.fc;                              /* the same write, as a reflink names it */
-    d.off = LONG / 2;
+    d.off = DMG_LONG / 2;
     raw_claim(fs, id.b, 4u, 4u);
     STM_ASSERT_OK(stm_extent_put_for_test(idx, &d));
     STM_ASSERT_OK(stm_fs_commit(fs));
+    return fs;
+}
+
+/* A mount that is only read gives the long one's bytes, in reads of any size, and no zeros
+ * behind the short one. */
+STM_TEST(fs_a_file_whose_extents_overlap_reads_whole) {
+    enum { LONG = DMG_LONG };
+    static uint8_t back[LONG];
+    const uint8_t *data = dmg_long;
+    dmg_pool_ids id;
+    stm_fs *fs = dmg_one_place_twice("fs_overlap", &id);
+    if (!fs) return;
     STM_ASSERT_OK(stm_fs_unmount(fs));
 
+    stm_status ms = STM_OK;
     STM_ASSERT(dmg_mount(false, &ms) == NULL);
     STM_ASSERT_ERR(ms, STM_ECORRUPT);
     fs = dmg_mount(true, &ms);
@@ -1046,6 +1061,40 @@ STM_TEST(fs_a_file_whose_extents_overlap_reads_whole) {
         STM_ASSERT_MEM_EQ(back, data, sizeof back);
     }
     STM_ASSERT(dmg_reads(fs, id.b, id.fd, data + 4096, 64));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
+/* Only a snapshot has such a file still. No mount looks into it, so the pool is written as
+ * any, and the snapshot's file reads whole. */
+STM_TEST(fs_a_snapshots_file_whose_extents_overlap_reads_whole) {
+    static uint8_t back[DMG_LONG];
+    dmg_pool_ids id;
+    stm_fs *fs = dmg_one_place_twice("fs_overlap_snap", &id);
+    if (!fs) return;
+    STM_ASSERT_OK(stm_fs_create_snapshot(fs, id.b, "two", 3, &id.snap));
+    STM_ASSERT_OK(stm_fs_unlink(fs, id.b, id.rb, (const uint8_t *)"fc", 2));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+
+    stm_status ms = STM_OK;
+    fs = dmg_mount(false, &ms);
+    STM_ASSERT_OK(ms);
+    if (!fs) return;
+    stm_sync *s = stm_fs_sync_for_test(fs);
+    stm_snapshot_entry e;
+    STM_ASSERT_OK(stm_snapshot_lookup(stm_sync_snapshot_index(s), id.snap, &e));
+    for (size_t at = 0; at < sizeof back;) {
+        const size_t want = sizeof back - at < 65536u ? sizeof back - at : 65536u;
+        size_t got = 0;
+        STM_ASSERT_OK(stm_sync_read_extent_at_snap(s, id.b, e.tree_root_paddr, e.root_gen,
+                                                   e.root_csum, id.fc, at, back + at, want, &got));
+        STM_ASSERT_TRUE(got != 0u && got <= want);
+        if (got == 0u) break;
+        at += got;
+    }
+    STM_ASSERT_MEM_EQ(back, dmg_long, sizeof back);
     STM_ASSERT_OK(stm_fs_unmount(fs));
     unlink(g_tmp_path);
     unlink(g_key_path);

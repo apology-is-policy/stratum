@@ -2096,7 +2096,7 @@ STM_TEST(ex_where_extents_overlap_the_one_that_begins_first_is_read) {
     stm_extent_index *idx = ex_test_idx(9);
     static ex_run r[FILES][RUNS];
     uint64_t x = 88172645463325252u, paddr = 100u;
-    uint64_t overlap = 0, hidden[EX_WAYS] = { 0 }, holes[EX_WAYS] = { 0 };
+    uint64_t overlap = 0;
     for (unsigned f = 0; f < FILES; f++) {
         for (unsigned n = 0; n < RUNS;) {
             const uint64_t off = 4096u * (uint64_t)ex_draw(&x, BLOCKS);
@@ -2116,11 +2116,17 @@ STM_TEST(ex_where_extents_overlap_the_one_that_begins_first_is_read) {
         overlap += two;
     }
     ex_commit_tree(10u);
-    stm_extent_conflicts got;
-    STM_ASSERT_ERR(stm_extent_index_mount_validate(idx, UINT64_MAX, NULL, NULL, NULL), STM_ECORRUPT);
-    STM_ASSERT_OK(stm_extent_index_mount_validate(idx, UINT64_MAX, NULL, NULL, &got));
-    STM_ASSERT_TRUE(got.places == 0u && got.files == overlap && overlap > FILES / 2u);
-    for (ex_way w = EX_LOCKED; w < EX_WAYS; w++) {
+    /* First the captured tree alone, which no mount looks into. */
+    for (unsigned pass = 0; pass <= EX_WAYS; pass++) {
+        const ex_way w = pass == 0 ? EX_FROZEN : (ex_way)(pass - 1u);
+        uint64_t hidden = 0, holes = 0;
+        if (pass == 1u) {
+            stm_extent_conflicts got;
+            STM_ASSERT_ERR(stm_extent_index_mount_validate(idx, UINT64_MAX, NULL, NULL, NULL), STM_ECORRUPT);
+            STM_ASSERT_OK(stm_extent_index_mount_validate(idx, UINT64_MAX, NULL, NULL, &got));
+            STM_ASSERT_TRUE(got.places == 0u && got.files == overlap && overlap > FILES / 2u);
+        }
+        const uint64_t walks = stm_extent_captured_walks_for_test();
         for (unsigned f = 0; f < FILES; f++) {
             for (unsigned i = 0; i < RUNS; i += w == EX_FROZEN ? 3u : 1u) {
                 const uint64_t a = r[f][i].off, z = a + r[f][i].len;
@@ -2134,13 +2140,63 @@ STM_TEST(ex_where_extents_overlap_the_one_that_begins_first_is_read) {
                      * and that is further back than a sound file's lookup goes at first. */
                     for (unsigned k = 0; s == STM_OK && k < RUNS; k++)
                         if (probe[p] - e.off > 128u * 1024u && r[f][k].off <= probe[p] &&
-                            probe[p] - r[f][k].off <= 128u * 1024u) { hidden[w]++; break; }
-                    holes[w] += s == STM_ENOENT;
+                            probe[p] - r[f][k].off <= 128u * 1024u) { hidden++; break; }
+                    holes += s == STM_ENOENT;
                 }
             }
         }
-        STM_ASSERT_TRUE(hidden[w] >= 30u && holes[w] >= 10u);
+        STM_ASSERT_TRUE(hidden >= 30u && holes >= 10u);
+        STM_ASSERT_EQ(stm_extent_captured_walks_for_test() - walks, pass == 0 ? (uint64_t)FILES : 0u);
     }
+    ex_test_idx_close(idx);
+}
+
+static stm_status ex_fail_once(uint64_t ds, const struct stm_btree_engine *eng, void *arg) {
+    (void)ds; (void)eng;
+    unsigned *left = arg;
+    return *left != 0u && (*left)-- == 1u ? STM_EIO : STM_OK;
+}
+
+/* A file of a captured tree is walked for that once, and not for its first 128 KiB, which a
+ * lookup sees whole. Of many files those that are still read stay known. A walk that fails takes
+ * no answer away and is made again. Another tree is asked for itself. */
+STM_TEST(ex_a_file_of_a_captured_tree_is_compared_once) {
+    enum { KEPT = 64, FILES = KEPT + 6, STEP = 128 * 1024 };
+    stm_extent_index *idx = ex_test_idx(0);
+    for (uint64_t f = 0; f < FILES; f++)
+        for (uint64_t i = 0; i < 3u; i++)
+            STM_ASSERT_OK(EX_WRITE1(idx, 1, f + 1u, i * STEP, STEP, 1u + (f * 3u + i) * 64u, 0));
+    ex_commit_tree(1u);
+    const uint64_t was = stm_extent_captured_walks_for_test();
+    stm_extent_record e;
+    uint64_t next = 0;
+#define EX_LOOKS(file, at, begins, walks) do { \
+        STM_ASSERT_OK(ex_ask(idx, EX_FROZEN, (file), (at), &e, &next)); \
+        STM_ASSERT_EQ(e.off, (uint64_t)(begins)); \
+        STM_ASSERT_EQ(stm_extent_captured_walks_for_test() - was, (uint64_t)(walks)); \
+    } while (0)
+    EX_LOOKS(1u, 0u, 0u, 0u);
+    EX_LOOKS(1u, STEP, STEP, 0u);
+    unsigned left = 1u;             /* the walk's first record; the lookup after it reads on */
+    stm_extent_set_walk_hook_for_test(ex_fail_once, &left);
+    EX_LOOKS(1u, STEP + 1u, STEP, 1u);
+    STM_ASSERT_EQ(left, 0u);
+    stm_extent_set_walk_hook_for_test(NULL, NULL);
+    EX_LOOKS(1u, STEP + 1u, STEP, 2u);
+    EX_LOOKS(1u, 3u * STEP - 1u, 2u * STEP, 2u);
+    for (uint64_t f = 1; f < FILES; f++) {
+        EX_LOOKS(f + 1u, 2u * STEP, 2u * STEP, 2u + f);
+        EX_LOOKS(1u, 2u * STEP, 2u * STEP, 2u + f);
+    }
+    EX_LOOKS(FILES - KEPT + 2u, 2u * STEP, 2u * STEP, 1u + FILES);  /* the oldest that is kept */
+    EX_LOOKS(2u, 2u * STEP, 2u * STEP, 2u + FILES);
+    /* One extent more, from the second's middle over the whole third. */
+    stm_extent_record more = ex_lone(1u, 1u, STEP + 4096u, 1000000u, 1u);
+    more.len = 2u * STEP - 4096u;
+    STM_ASSERT_OK(stm_extent_put_for_test(idx, &more));
+    ex_commit_tree(2u);
+    EX_LOOKS(1u, 2u * STEP + 4096u, STEP + 4096u, 3u + FILES);
+#undef EX_LOOKS
     ex_test_idx_close(idx);
 }
 

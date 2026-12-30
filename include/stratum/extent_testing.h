@@ -56,6 +56,9 @@ void stm_extent_set_walk_hook_for_test(stm_extent_walk_hook fn, void *arg);
 /* The records the lookups at an offset have read, of every index. */
 uint64_t stm_extent_lookup_visits_for_test(void);
 
+/* How often a file of a captured tree was walked to see whether its extents overlap. */
+uint64_t stm_extent_captured_walks_for_test(void);
+
 /* Call `fn` before each further scan of a lookup at an offset, of every index;
  * NULL clears it. Set it only while no lookup runs. */
 void stm_extent_set_around_hook_for_test(void (*fn)(void *), void *arg);

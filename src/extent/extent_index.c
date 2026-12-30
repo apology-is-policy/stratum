@@ -173,6 +173,16 @@ _Static_assert(EX_KEY_LEN == STM_EXTENT_RECORD_KEY_BYTES &&
                EX_VAL_LEN == STM_EXTENT_RECORD_VALUE_BYTES,
                "extent.h's record sizes are the index's");
 
+/* Whether extents of a file of a captured tree overlap. The checksum of the tree's
+ * root names what is in it, whichever datasets have it. */
+typedef struct {
+    uint8_t  root[32];
+    uint64_t ino;
+    uint64_t asked;         /* when it was last wanted, by a count; 0 for none */
+    bool     overlaps;
+} ex_captured;
+#define EX_CAPTURED_KEPT 64u
+
 struct stm_extent_index {
     pthread_mutex_t       lock;
     uint64_t              current_txg;
@@ -185,6 +195,11 @@ struct stm_extent_index {
     /* The mount found records that contradict each other and goes on, to be read
      * only: extents of one file may overlap. Set before anybody looks one up. */
     bool                  overlaps;
+    /* No mount looks into the trees of snapshots. The last files of them that were
+     * read, under a lock of their own that nothing is taken under. */
+    pthread_mutex_t       captured_lock;
+    uint64_t              captured_asked;
+    ex_captured           captured[EX_CAPTURED_KEPT];
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     unsigned              shift_fail_del;
     unsigned              shift_fail_put;
@@ -436,6 +451,12 @@ typedef struct {
 static stm_extent_walk_hook walk_hook;
 static void *walk_hook_arg;
 static _Atomic(uint64_t) around_visits;     /* records the lookups read */
+static _Atomic(uint64_t) captured_walks;    /* files of captured trees walked for overlaps */
+
+uint64_t stm_extent_captured_walks_for_test(void)
+{
+    return atomic_load_explicit(&captured_walks, memory_order_relaxed);
+}
 
 uint64_t stm_extent_lookup_visits_for_test(void)
 {
@@ -1128,6 +1149,10 @@ stm_status stm_extent_index_create(uint64_t current_txg,
         return STM_ENOMEM;
     }
     int mr = pthread_mutex_init(&idx->lock, &attr);
+    if (mr == 0) {
+        mr = pthread_mutex_init(&idx->captured_lock, &attr);
+        if (mr != 0) pthread_mutex_destroy(&idx->lock);
+    }
     pthread_mutexattr_destroy(&attr);
     if (mr != 0) {
         free(idx);
@@ -1142,6 +1167,7 @@ stm_status stm_extent_index_create(uint64_t current_txg,
 void stm_extent_index_close(stm_extent_index *idx) {
     if (!idx) return;
     pthread_mutex_destroy(&idx->lock);
+    pthread_mutex_destroy(&idx->captured_lock);
     /* 9.7-impl-1c-v: the per-dataset engines aren't ours to close —
      * they live on the borrowed ds_idx and are closed by
      * stm_dataset_index_close at its lifecycle end. We just drop the
@@ -4396,6 +4422,76 @@ static stm_status ex_scan_frozen(const void *tree, uint64_t ino, uint64_t first,
                                                   hi, EX_KEY_LEN, ex_around_cb, c);
 }
 
+typedef struct {
+    uint64_t   ds, end;     /* where the record before ends */
+    bool       overlaps;
+    stm_status err;
+} ex_captured_ctx;
+
+static int ex_captured_cb(const void *k, size_t klen, const void *v, size_t vlen,
+                          void *ctx)
+{
+    ex_captured_ctx *c = ctx;
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (walk_hook) {
+        c->err = walk_hook(c->ds, NULL, walk_hook_arg);
+        if (c->err != STM_OK) return 1;
+    }
+#endif
+    uint64_t ino = 0, off = 0;
+    c->err = ex_decode_key(k, klen, &ino, &off);
+    if (c->err != STM_OK) return 1;
+    stm_extent_record r;
+    c->err = ex_decode_value(v, vlen, c->ds, ino, off, &r);
+    if (c->err != STM_OK) return 1;
+    c->overlaps = off < c->end;
+    c->end = off + r.len;
+    return c->overlaps;
+}
+
+/* Whether extents of `ino` overlap in this tree: one walk of the file's records, up to
+ * the first two that do, when it is first read behind EX_STEP; then remembered. What
+ * cannot be walked is read as if none did, so that damage in one place of a file takes
+ * no other place from it, and is asked about again. */
+static bool ex_captured_overlaps(stm_extent_index *idx, const ex_frozen_tree *t,
+                                 uint64_t ds, uint64_t ino)
+{
+    must_lock(&idx->captured_lock);
+    for (unsigned i = 0; i < EX_CAPTURED_KEPT; i++) {
+        ex_captured *e = &idx->captured[i];
+        if (e->asked == 0u || e->ino != ino ||
+            memcmp(e->root, t->csum, sizeof e->root) != 0) continue;
+        e->asked = ++idx->captured_asked;
+        const bool overlaps = e->overlaps;
+        must_unlock(&idx->captured_lock);
+        return overlaps;
+    }
+    must_unlock(&idx->captured_lock);
+
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    atomic_fetch_add_explicit(&captured_walks, 1u, memory_order_relaxed);
+#endif
+    ex_captured_ctx c = { .ds = ds, .err = STM_OK };
+    uint8_t lo[EX_KEY_LEN], hi[EX_KEY_LEN];
+    if (ex_range_keys(ino, 0u, UINT64_MAX, lo, hi) != STM_OK ||
+        stm_dataset_index_scan_engine_range_at(t->ds_idx, ds, t->paddr, t->gen,
+                                               t->csum, lo, EX_KEY_LEN, hi, EX_KEY_LEN,
+                                               ex_captured_cb, &c) != STM_OK ||
+        c.err != STM_OK) return false;
+
+    /* Two that walked at once keep it twice, and both say the same. */
+    must_lock(&idx->captured_lock);
+    ex_captured *oldest = &idx->captured[0];
+    for (unsigned i = 1; i < EX_CAPTURED_KEPT; i++)
+        if (idx->captured[i].asked < oldest->asked) oldest = &idx->captured[i];
+    memcpy(oldest->root, t->csum, sizeof oldest->root);
+    oldest->ino = ino;
+    oldest->overlaps = c.overlaps;
+    oldest->asked = ++idx->captured_asked;
+    must_unlock(&idx->captured_lock);
+    return c.overlaps;
+}
+
 static stm_status ex_lookup_at_root_impl(stm_extent_index *idx,
                                          uint64_t dataset_id,
                                          uint64_t root_paddr,
@@ -4420,6 +4516,9 @@ static stm_status ex_lookup_at_root_impl(stm_extent_index *idx,
     const ex_frozen_tree tree = { .ds_idx = ds_idx, .paddr = root_paddr,
                                   .gen = root_gen, .csum = root_csum };
     ex_around_ctx c = ex_around_at(idx, dataset_id, off);
+    /* A scan that begins with the file has met all that can reach the offset. */
+    if (!c.overlaps && off > EX_STEP)
+        c.overlaps = ex_captured_overlaps(idx, &tree, dataset_id, ino);
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     c.hooked = true;
 #endif
