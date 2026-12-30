@@ -1820,7 +1820,12 @@ stm_status stm_fs_provision_corvus_dataset(stm_fs *fs, uint64_t parent_id,
  * origin_snap_id / bad name / zero parent_id. STM_ENOENT if origin
  * snap is not PRESENT OR parent dataset is not PRESENT.
  * STM_EEXIST on sibling-name collision. STM_ENOTSUPPORTED for a
- * user-sealed origin. Errors propagate from
+ * user-sealed origin. STM_ECORRUPT, and STM_EBADTAG or STM_EIO, where the
+ * snapshot's tree does not read; STM_ECORRUPT too where the next mount that
+ * writes would refuse the pool with that tree live (stm_sync_may_go_live):
+ * two of its extents overlap, or a block that it names belongs to another
+ * write, in it or in a live tree, or to none. All of that is asked before
+ * anything is made, and reads every live tree once, as a mount does. Errors propagate from
  * `stm_snapshot_hold`, `stm_dataset_create_clone`,
  * `stm_dataset_index_set_engine_root`, `stm_sync_add_dataset_key` and
  * `stm_sync_dataset_key_user_sealed`.
@@ -2444,7 +2449,8 @@ const stm_extent_conflicts *stm_fs_conflicts(const stm_fs *fs);
  *
  * Refusals: STM_EINVAL (NULL fs / dataset_id == 0 / snapshot_id == 0),
  * STM_ECORRUPT (snapshot index unavailable, a captured triple that fails to
- * verify, a view naming a free block), STM_EBADTAG (the triple's verify),
+ * verify, a view naming a free block, or one with which the next mount that
+ * writes would refuse the pool: stm_sync_may_go_live), STM_EBADTAG (the triple's verify),
  * STM_ENOENT (snapshot unknown / belongs to a different dataset),
  * STM_ECOMPROMISED (marked + not forced), STM_EBUSY (a newer snapshot this
  * rollback would destroy is held or cloned), STM_EWEDGED, STM_EROFS, and

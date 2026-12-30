@@ -3546,6 +3546,12 @@ static void fs_admit_check_stores(stm_fs *fs)
 }
 #endif
 
+static int fs_rb_paddr_cmp(const void *a, const void *b)
+{
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return (x > y) - (x < y);
+}
+
 /* What only deleted snapshots named goes back by who allocated it, freed in the
  * generation being written. One that cannot go stays allocated, and is counted
  * (stm_snapshot_index_note_retained). */
@@ -3553,11 +3559,17 @@ typedef struct {
     stm_fs             *fs;
     stm_snapshot_index *idx;
     uint64_t            gen;
+    const uint64_t     *view;       /* of a rollback: what is live again, sorted */
+    size_t              n_view;
 } fs_reclaim;
 
 static void fs_reclaim_block(void *ctx, uint64_t paddr)
 {
     const fs_reclaim *c = ctx;
+    /* No sound list has a block of the view born since: this entry is of another write, which
+     * was given a block that the view has. The view's record is live now, with its count. */
+    if (c->n_view != 0 && bsearch(&paddr, c->view, c->n_view, sizeof paddr, fs_rb_paddr_cmp))
+        return;
     const uint16_t dev = stm_paddr_device(paddr);
     stm_alloc *a = stm_sync_alloc(c->fs->sync, dev);
     /* A device that left took its blocks along. */
@@ -15684,13 +15696,6 @@ stm_status stm_fs_provision_corvus_dataset(stm_fs *fs, uint64_t parent_id,
 /* Clones (9.7-impl-6e).                                                      */
 /* ========================================================================= */
 
-/* The clone's record walk wants each record decoded, not its blocks. */
-static int fs_clone_paddr_ignore(uint64_t paddr, void *ctx)
-{
-    (void)paddr; (void)ctx;
-    return 0;
-}
-
 stm_status stm_fs_create_clone(stm_fs *fs, uint64_t parent_id,
                                   const char *name,
                                   uint64_t origin_snap_id,
@@ -15786,22 +15791,20 @@ stm_status stm_fs_create_clone(stm_fs *fs, uint64_t parent_id,
                                                origin.tree_root_paddr,
                                                origin.root_gen,
                                                origin.root_csum, NULL);
-    /* And every record in it decodes, of every kind: an extent record that
+    /* And the next mount takes the pool with it, whose records nothing has yet
+     * compared with each other nor with the live ones; and every record in it
+     * decodes, of every kind: an extent record that
      * does not is what marks a dataset damaged with its nodes whole, and
      * the clone would serve whichever does not. With both, a snapshot of a
      * damaged dataset clones as any other does (vote 182: recover from the
      * last good snapshot). */
     if (s == STM_OK) {
-        stm_extent_index *eidx = stm_sync_extent_index(fs->sync);
         stm_inode_index  *iidx = stm_sync_inode_index(fs->sync);
         stm_dirent_index *dirx = stm_sync_dirent_index(fs->sync);
         stm_xattr_index  *xidx = stm_sync_xattr_index(fs->sync);
-        if (!eidx || !iidx || !dirx || !xidx) s = STM_ECORRUPT;
+        if (!iidx || !dirx || !xidx) s = STM_ECORRUPT;
         if (s == STM_OK)
-            s = stm_extent_index_collect_engine_data_paddrs_at(
-                    eidx, origin.dataset_id, origin.tree_root_paddr,
-                    origin.root_gen, origin.root_csum, fs_clone_paddr_ignore,
-                    NULL);
+            s = stm_sync_may_go_live(fs->sync, &origin, /*instead=*/false);
         if (s == STM_OK)
             s = stm_inode_verify_engine_at(iidx, origin.dataset_id,
                     origin.tree_root_paddr, origin.root_gen, origin.root_csum);
@@ -16558,12 +16561,6 @@ static int fs_rb_paddr_collect_cb(uint64_t paddr, void *ctx)
     return 0;
 }
 
-static int fs_rb_paddr_cmp(const void *a, const void *b)
-{
-    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
-    return (x > y) - (x < y);
-}
-
 /*
  * Reclaim the pre-rollback live tree's metadata-node divergence — every
  * engine NODE / large-value spill-chain block reachable from the OLD
@@ -17318,6 +17315,7 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
                                           entry.tree_root_paddr, entry.root_gen,
                                           entry.root_csum, &view_data);
         if (s != STM_OK) {
+            free(view_data.v);
             fs_rollback_newer_release(sidx, newer_ids, n_newer);
             stm_rwlock_unlock(&fs->global);
             return s;
@@ -17376,7 +17374,10 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
     fs_rb_paddr_set diverged = {0};
     uint64_t price_kept = 0;
     uint64_t entries = 0;
-    s = stm_snapshot_rollback_measure(sidx, snapshot_id, &entries);
+    /* And the next mount takes the pool with that tree in place of this one. Asked of what the
+     * drain left: a drop in it may have freed what the view names, or put it on a list. */
+    s = eidx_view ? stm_sync_may_go_live(fs->sync, &entry, /*instead=*/true) : STM_OK;
+    if (s == STM_OK) s = stm_snapshot_rollback_measure(sidx, snapshot_id, &entries);
     if (s == STM_OK) {
         fs_rollback_claim(fs, n_newer, entries);
         s = fs_rollback_admit(fs, didx, dataset_id, entry.tree_root_paddr,
@@ -17541,15 +17542,16 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
                 entry.tree_root_paddr, entry.root_gen, entry.root_csum);
         }
     }
-    free(view_data.v);
     free(newer_ids);
 
     /* What the live tree had let go of since the capture. */
     {
         fs_reclaim rc = {
             .fs = fs, .idx = sidx, .gen = stm_sync_current_gen(fs->sync),
+            .view = view_data.v, .n_view = view_data.n,
         };
         s = stm_snapshot_rollback_lists(sidx, snapshot_id, &fs_reclaim_ops, &rc);
+        free(view_data.v);
         if (s != STM_OK) {
             /* Some entries are gone and some not: in RAM only, so the wedge is
              * crash-equivalent as above. */
