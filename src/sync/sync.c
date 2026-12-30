@@ -4621,6 +4621,45 @@ static uint64_t sync_devices_asked(const stm_pool *p)
     return asked;
 }
 
+typedef struct {
+    const stm_sync *s;
+    uint64_t        asked;
+    stm_status      err;
+} sync_held_ctx;
+
+/* (stm_extent_paddr_cb) */
+static int sync_held_block(uint64_t paddr, void *ctx)
+{
+    sync_held_ctx *c = ctx;
+    const uint16_t dev = stm_paddr_device(paddr);
+    if (dev < 64u && (c->asked >> dev & 1u) == 0) return 0;
+    stm_alloc *a = stm_sync_alloc(c->s, dev);
+    uint64_t len = 0;
+    uint32_t rc = 0;
+    if (!a) return 0;
+    c->err = stm_alloc_lookup(a, paddr, &len, &rc);
+    if (c->err == STM_ENOENT || (c->err == STM_OK && rc == 0)) c->err = STM_ECORRUPT;
+    return c->err != STM_OK;
+}
+
+stm_status stm_sync_may_go_live(stm_sync *s, uint64_t without, uint64_t dataset_id,
+                                uint64_t root_paddr, uint64_t root_gen,
+                                const uint8_t root_csum[32])
+{
+    if (!s) return STM_EINVAL;
+    stm_pool_lock_shared(s->pool);
+    sync_held_ctx held = { .s = s, .asked = sync_devices_asked(s->pool), .err = STM_OK };
+    stm_pool_unlock_shared(s->pool);
+    stm_status st = stm_extent_index_collect_engine_data_paddrs_at(
+            s->extent_idx, dataset_id, root_paddr, root_gen, root_csum, sync_held_block, &held);
+    if (st == STM_OK) st = held.err;
+    if (st == STM_OK)
+        st = stm_extent_index_validate_with(s->extent_idx, held.asked, sync_name_chunks,
+                                            s->cas_idx, without, dataset_id,
+                                            root_paddr, root_gen, root_csum);
+    return st;
+}
+
 /* stm_sync_open_ex, and with `dead` stm_sync_open_dead up to its claim:
  * the slots of `dead` FAULTED, the session writable. */
 static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,

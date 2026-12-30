@@ -138,7 +138,10 @@ The fs-level surface is `stm_fs_{mark,unmark}_snapshot_compromised`
   refuses `STM_ECORRUPT` (a true no-op, fs not wedged), an all-zero
   "empty dataset" triple verifies trivially; read the view's data
   blocks, whose counts the rollback sets, refusing if the walk fails or
-  a view names a free block; (3) drain every dirty
+  a view names a free block; ask whether the next mount that writes would
+  take the pool with this tree in place of the dataset's own
+  (`stm_sync_may_go_live`, 14-extent.md), refusing `STM_ECORRUPT` if not;
+  (3) drain every dirty
   buffer (`fs_flush_all_locked`) — the FIRST destructive step, so
   every refusal above is a true no-op (R160 P1-1: validating *after*
   the drain would silently destroy the caller's un-committed writes);

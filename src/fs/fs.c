@@ -15684,13 +15684,6 @@ stm_status stm_fs_provision_corvus_dataset(stm_fs *fs, uint64_t parent_id,
 /* Clones (9.7-impl-6e).                                                      */
 /* ========================================================================= */
 
-/* The clone's record walk wants each record decoded, not its blocks. */
-static int fs_clone_paddr_ignore(uint64_t paddr, void *ctx)
-{
-    (void)paddr; (void)ctx;
-    return 0;
-}
-
 stm_status stm_fs_create_clone(stm_fs *fs, uint64_t parent_id,
                                   const char *name,
                                   uint64_t origin_snap_id,
@@ -15786,22 +15779,22 @@ stm_status stm_fs_create_clone(stm_fs *fs, uint64_t parent_id,
                                                origin.tree_root_paddr,
                                                origin.root_gen,
                                                origin.root_csum, NULL);
-    /* And every record in it decodes, of every kind: an extent record that
+    /* And the next mount takes the pool with it, whose records nothing has yet
+     * compared with each other nor with the live ones; and every record in it
+     * decodes, of every kind: an extent record that
      * does not is what marks a dataset damaged with its nodes whole, and
      * the clone would serve whichever does not. With both, a snapshot of a
      * damaged dataset clones as any other does (vote 182: recover from the
      * last good snapshot). */
     if (s == STM_OK) {
-        stm_extent_index *eidx = stm_sync_extent_index(fs->sync);
         stm_inode_index  *iidx = stm_sync_inode_index(fs->sync);
         stm_dirent_index *dirx = stm_sync_dirent_index(fs->sync);
         stm_xattr_index  *xidx = stm_sync_xattr_index(fs->sync);
-        if (!eidx || !iidx || !dirx || !xidx) s = STM_ECORRUPT;
+        if (!iidx || !dirx || !xidx) s = STM_ECORRUPT;
         if (s == STM_OK)
-            s = stm_extent_index_collect_engine_data_paddrs_at(
-                    eidx, origin.dataset_id, origin.tree_root_paddr,
-                    origin.root_gen, origin.root_csum, fs_clone_paddr_ignore,
-                    NULL);
+            s = stm_sync_may_go_live(fs->sync, /*without=*/0u, origin.dataset_id,
+                                     origin.tree_root_paddr, origin.root_gen,
+                                     origin.root_csum);
         if (s == STM_OK)
             s = stm_inode_verify_engine_at(iidx, origin.dataset_id,
                     origin.tree_root_paddr, origin.root_gen, origin.root_csum);
@@ -17317,7 +17310,13 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
         s = fs_rollback_collect_view_data(fs, eidx_view, dataset_id,
                                           entry.tree_root_paddr, entry.root_gen,
                                           entry.root_csum, &view_data);
+        /* And the next mount takes the pool with that tree in place of this one. */
+        if (s == STM_OK)
+            s = stm_sync_may_go_live(fs->sync, dataset_id, dataset_id,
+                                     entry.tree_root_paddr, entry.root_gen,
+                                     entry.root_csum);
         if (s != STM_OK) {
+            free(view_data.v);
             fs_rollback_newer_release(sidx, newer_ids, n_newer);
             stm_rwlock_unlock(&fs->global);
             return s;
