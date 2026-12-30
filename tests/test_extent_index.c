@@ -29,6 +29,7 @@
 #include "tharness.h"
 #include "test_cx.h"
 
+#include <stratum/alloc.h>
 #include <stratum/block.h>
 #include <stratum/bootstrap.h>
 #include <stratum/crypto.h>
@@ -2096,7 +2097,7 @@ STM_TEST(ex_where_extents_overlap_the_one_that_begins_first_is_read) {
     stm_extent_index *idx = ex_test_idx(9);
     static ex_run r[FILES][RUNS];
     uint64_t x = 88172645463325252u, paddr = 100u;
-    uint64_t overlap = 0, hidden[EX_WAYS] = { 0 }, holes[EX_WAYS] = { 0 };
+    uint64_t overlap = 0;
     for (unsigned f = 0; f < FILES; f++) {
         for (unsigned n = 0; n < RUNS;) {
             const uint64_t off = 4096u * (uint64_t)ex_draw(&x, BLOCKS);
@@ -2116,12 +2117,20 @@ STM_TEST(ex_where_extents_overlap_the_one_that_begins_first_is_read) {
         overlap += two;
     }
     ex_commit_tree(10u);
-    stm_extent_conflicts got;
-    STM_ASSERT_ERR(stm_extent_index_mount_validate(idx, UINT64_MAX, NULL, NULL, NULL), STM_ECORRUPT);
-    STM_ASSERT_OK(stm_extent_index_mount_validate(idx, UINT64_MAX, NULL, NULL, &got));
-    STM_ASSERT_TRUE(got.places == 0u && got.files == overlap && overlap > FILES / 2u);
-    for (ex_way w = EX_LOCKED; w < EX_WAYS; w++) {
+    /* First the captured tree alone, which no mount looks into. */
+    for (unsigned pass = 0; pass <= EX_WAYS; pass++) {
+        const ex_way w = pass == 0 ? EX_FROZEN : (ex_way)(pass - 1u);
+        uint64_t hidden = 0, holes = 0;
+        if (pass == 1u) {
+            stm_extent_conflicts got;
+            STM_ASSERT_ERR(stm_extent_index_mount_validate(idx, UINT64_MAX, NULL, NULL, NULL), STM_ECORRUPT);
+            STM_ASSERT_OK(stm_extent_index_mount_validate(idx, UINT64_MAX, NULL, NULL, &got));
+            STM_ASSERT_TRUE(got.places == 0u && got.files == overlap && overlap > FILES / 2u);
+        }
+        const uint64_t walks = stm_extent_captured_walks_for_test();
+        uint64_t windows = 0;
         for (unsigned f = 0; f < FILES; f++) {
+            bool asked[8] = { false };
             for (unsigned i = 0; i < RUNS; i += w == EX_FROZEN ? 3u : 1u) {
                 const uint64_t a = r[f][i].off, z = a + r[f][i].len;
                 const uint64_t probe[] = { a, z - 1u, z, z + 4096u, a ? a - 1u : 0u };
@@ -2134,15 +2143,231 @@ STM_TEST(ex_where_extents_overlap_the_one_that_begins_first_is_read) {
                      * and that is further back than a sound file's lookup goes at first. */
                     for (unsigned k = 0; s == STM_OK && k < RUNS; k++)
                         if (probe[p] - e.off > 128u * 1024u && r[f][k].off <= probe[p] &&
-                            probe[p] - r[f][k].off <= 128u * 1024u) { hidden[w]++; break; }
-                    holes[w] += s == STM_ENOENT;
+                            probe[p] - r[f][k].off <= 128u * 1024u) { hidden++; break; }
+                    holes += s == STM_ENOENT;
+                    if (probe[p] > 128u * 1024u && !asked[probe[p] >> 24]) {
+                        asked[probe[p] >> 24] = true;
+                        windows++;
+                    }
                 }
             }
         }
-        STM_ASSERT_TRUE(hidden[w] >= 30u && holes[w] >= 10u);
+        STM_ASSERT_TRUE(hidden >= 30u && holes >= 10u);
+        STM_ASSERT_EQ(stm_extent_captured_walks_for_test() - walks, pass == 0 ? windows : 0u);
     }
     ex_test_idx_close(idx);
 }
+
+static stm_status ex_no_memory_once(uint64_t ds, const struct stm_btree_engine *eng, void *arg) {
+    (void)ds; (void)eng;
+    unsigned *left = arg;
+    return *left != 0u && (*left)-- == 1u ? STM_ENOMEM : STM_OK;
+}
+
+static stm_status ex_count_records(uint64_t ds, const struct stm_btree_engine *eng, void *arg) {
+    (void)ds; (void)eng;
+    ++*(unsigned *)arg;
+    return STM_OK;
+}
+
+#define EX_LOOKS(file, at, begins, walks) do { \
+        STM_ASSERT_OK(ex_ask(idx, EX_FROZEN, (file), (at), &e, &next)); \
+        STM_ASSERT_EQ(e.off, (uint64_t)(begins)); \
+        STM_ASSERT_EQ(stm_extent_captured_walks_for_test() - was, (uint64_t)(walks)); \
+    } while (0)
+
+/* The records near a place of a captured tree are compared once for each window of 16 MiB, and
+ * not for the file's first 128 KiB, which a lookup sees whole. Without memory for it the lookup
+ * fails, and the next one compares. Another file or another tree is asked for itself, and so is a
+ * window that has lost its place to the one that is as many behind it as there are places. */
+STM_TEST(ex_each_window_of_a_captured_file_is_compared_once) {
+    enum { KEPT = 1024, STEP = 128 * 1024 };
+    const uint64_t window = 1ull << 24;
+    stm_extent_index *idx = ex_test_idx(0);
+    for (uint64_t f = 1; f <= 2u; f++)
+        for (uint64_t i = 0; i < 3u; i++)
+            STM_ASSERT_OK(EX_WRITE1(idx, 1, f, i * STEP, STEP, 1u + (f * 3u + i) * 64u, 0));
+    for (uint64_t i = 0; i < KEPT + 1u; i++)
+        STM_ASSERT_OK(EX_WRITE1(idx, 1, 3u, i * window + STEP, STEP, 10000u + i * 64u, 0));
+    ex_commit_tree(1u);
+    const uint64_t was = stm_extent_captured_walks_for_test();
+    stm_extent_record e;
+    uint64_t next = 0;
+    EX_LOOKS(1u, 0u, 0u, 0u);
+    EX_LOOKS(1u, STEP, STEP, 0u);
+    unsigned left = 1u;
+    stm_extent_set_walk_hook_for_test(ex_no_memory_once, &left);
+    STM_ASSERT_ERR(ex_ask(idx, EX_FROZEN, 1u, STEP + 1u, &e, &next), STM_ENOMEM);
+    STM_ASSERT_EQ(left, 0u);
+    stm_extent_set_walk_hook_for_test(NULL, NULL);
+    EX_LOOKS(1u, STEP + 1u, STEP, 2u);
+    EX_LOOKS(1u, 3u * STEP - 1u, 2u * STEP, 2u);
+    EX_LOOKS(2u, 2u * STEP, 2u * STEP, 3u);
+    EX_LOOKS(1u, 2u * STEP, 2u * STEP, 3u);
+    for (unsigned pass = 0; pass < 2u; pass++)
+        for (uint64_t i = 0; i < KEPT; i++)
+            EX_LOOKS(3u, i * window + STEP + 1u, i * window + STEP, pass ? 3u + KEPT : 4u + i);
+    EX_LOOKS(3u, KEPT * window + STEP + 1u, KEPT * window + STEP, 4u + KEPT);
+    EX_LOOKS(3u, window + STEP + 1u, window + STEP, 4u + KEPT);
+    EX_LOOKS(3u, STEP + 1u, STEP, 5u + KEPT);
+    /* A walk reads what begins in two windows and the lookup one record, of 1,025 that the file has. */
+    unsigned read = 0;
+    stm_extent_set_walk_hook_for_test(ex_count_records, &read);
+    EX_LOOKS(3u, KEPT * window + STEP + 1u, KEPT * window + STEP, 6u + KEPT);
+    stm_extent_set_walk_hook_for_test(NULL, NULL);
+    STM_ASSERT_EQ(read, 3u);
+    /* One extent more, from the second's middle over the whole third. */
+    EX_LOOKS(1u, 2u * STEP + 4096u, 2u * STEP, 6u + KEPT);
+    stm_extent_record more = ex_lone(1u, 1u, STEP + 4096u, 1000000u, 1u);
+    more.len = 2u * STEP - 4096u;
+    STM_ASSERT_OK(stm_extent_put_for_test(idx, &more));
+    ex_commit_tree(2u);
+    EX_LOOKS(1u, 2u * STEP + 4096u, STEP + 4096u, 7u + KEPT);
+    ex_test_idx_close(idx);
+}
+
+/* Whatever shares a place, each answer is of the file, the window and the tree that were asked. */
+STM_TEST(ex_captured_files_windows_and_trees_that_share_a_place) {
+    const uint64_t window = 1ull << 24, at = 900u * 1024u, hides = 884u * 1024u;
+    stm_extent_index *idx = ex_test_idx(9);
+    for (uint64_t f = 1; f <= 2u; f++)
+        for (uint64_t k = 0; k < 2u; k++) {
+            const stm_extent_record s = ex_lone(1u, f, 4u * k * window + hides, 1000u * f + 100u * k, 4u);
+            STM_ASSERT_OK(stm_extent_put_for_test(idx, &s));
+        }
+    stm_extent_record l = ex_lone(1u, 1u, 0u, 50000u, 4u);      /* file 1, its first window */
+    l.len = 1024u * 1024u;
+    STM_ASSERT_OK(stm_extent_put_for_test(idx, &l));
+    ex_commit_tree(10u);
+    stm_dataset_entry d;
+    STM_ASSERT_OK(stm_dataset_lookup(ex_g_fx_ds_idx, 1, &d));
+    stm_extent_set_captured_places_for_test(1u);
+    stm_extent_record e;
+    uint64_t next = 0, was = stm_extent_captured_walks_for_test();
+    for (unsigned pass = 0; pass < 2u; pass++) {
+        EX_LOOKS(1u, at, 0u, 3u * pass + 1u);
+        EX_LOOKS(1u, at, 0u, 3u * pass + 1u);
+        STM_ASSERT_ERR(ex_ask(idx, EX_FROZEN, 2u, at, &e, &next), STM_ENOENT);
+        EX_LOOKS(1u, 4u * window + hides, 4u * window + hides, 3u * pass + 3u);
+    }
+    /* The next tree has the long one in the other file. */
+    STM_ASSERT_OK(ex_ask(idx, EX_FROZEN, 1u, at, &e, &next));
+    l.ino = l.origin_ino = 2u;
+    l.paddrs[0] = 60000u;
+    STM_ASSERT_OK(stm_extent_put_for_test(idx, &l));
+    ex_commit_tree(11u);
+    was = stm_extent_captured_walks_for_test();
+    EX_LOOKS(2u, at, 0u, 1u);
+    STM_ASSERT_ERR(stm_extent_index_lookup_or_next_at_root(idx, 1, d.di_tree_root, d.di_root_gen, d.di_root_csum,
+                                                           2u, at, &e, &next), STM_ENOENT);
+    EX_LOOKS(2u, at, 0u, 3u);
+    stm_extent_set_captured_places_for_test(0);
+    ex_test_idx_close(idx);
+}
+
+/* An extent of the longest length reaches into the next window from the first block that can, and
+ * what hides it there may begin in either. */
+STM_TEST(ex_a_captured_extent_reaches_into_the_next_window) {
+    const uint64_t window = 1ull << 24, longest = window - 4096u;
+    stm_extent_index *idx = ex_test_idx(9);
+    for (uint64_t f = 1; f <= 2u; f++) {
+        stm_extent_record l = ex_lone(1u, f, window + 8192u, f * 10000u, 4u);
+        l.len = longest;                        /* to 4 KiB behind the second window's beginning */
+        STM_ASSERT_OK(stm_extent_put_for_test(idx, &l));
+        const stm_extent_record hides = ex_lone(1u, f, f == 1u ? 2u * window - 8192u : 2u * window,
+                                                100000u + f, 4u);
+        STM_ASSERT_OK(stm_extent_put_for_test(idx, &hides));
+    }
+    ex_commit_tree(10u);
+    const uint64_t was = stm_extent_captured_walks_for_test();
+    stm_extent_record e;
+    uint64_t next = 0;
+    EX_LOOKS(1u, 2u * window + 4095u, window + 8192u, 1u);
+    EX_LOOKS(2u, 2u * window, window + 8192u, 2u);
+    STM_ASSERT_ERR(ex_ask(idx, EX_FROZEN, 1u, 2u * window + 4096u, &e, &next), STM_ENOENT);
+    STM_ASSERT_EQ(next, UINT64_MAX);
+    ex_test_idx_close(idx);
+}
+
+typedef struct { uint64_t p[256]; size_t n; } ex_nodes;
+static int ex_note_node(uint64_t paddr, void *ctx) {
+    ex_nodes *all = ctx;
+    STM_ASSERT_TRUE(all->n < 256u);
+    all->p[all->n++] = paddr;
+    return 0;
+}
+
+/* Which records of file 1 read: by their place in it, 8 KiB apart. */
+typedef struct { bool reads[2560]; size_t n; } ex_reads;
+static int ex_note_record(const stm_extent_record *r, void *ctx) {
+    ex_reads *all = ctx;
+    if (r->ino == 1u && r->off / 8192u < 2560u) { all->reads[r->off / 8192u] = true; all->n++; }
+    return 0;
+}
+
+/* A node that does not read takes the records away that are in it, and no other: the rest of the
+ * file is compared all the same and no more often, and an overlap that begins right behind the
+ * node is found. */
+STM_TEST(ex_damage_near_an_overlap_hides_only_itself) {
+    enum { SMALL = 2560 };                      /* 20 MiB, a block in every second place */
+    const uint64_t mib = 1024u * 1024u;
+    stm_extent_index *idx = ex_test_idx(9);
+    for (uint64_t i = 0; i < SMALL; i++)
+        STM_ASSERT_OK(EX_WRITE1(idx, 1, 1u, i * 8192u, 4096u, 1u + i, 0));
+    stm_extent_record l = ex_lone(1u, 1u, 22u * mib, 100000u, 4u), hides = ex_lone(1u, 1u, 33u * mib, 200000u, 4u);
+    l.len = 12u * mib;
+    STM_ASSERT_OK(stm_extent_put_for_test(idx, &l));
+    STM_ASSERT_OK(stm_extent_put_for_test(idx, &hides));
+    ex_commit_tree(10u);
+
+    /* A leaf whose records begin in the second window, so that the third one's walk meets it. */
+    stm_dataset_entry d;
+    STM_ASSERT_OK(stm_dataset_lookup(ex_g_fx_ds_idx, 1, &d));
+    static ex_nodes nodes;
+    static ex_reads r;
+    nodes.n = 0;
+    STM_ASSERT_OK(stm_dataset_index_collect_engine_paddrs_at(ex_g_fx_ds_idx, 1, d.di_tree_root, d.di_root_gen,
+                                                             d.di_root_csum, ex_note_node, &nodes));
+    uint64_t lost = 0;
+    for (size_t i = 0; i < nodes.n && lost == 0; i++) {
+        uint8_t was[4096], junk[4096];
+        const uint64_t at = stm_paddr_offset(nodes.p[i]) * 4096u;
+        memset(junk, 0x5a, sizeof junk);
+        STM_ASSERT_OK(stm_bdev_read(ex_g_fx_bdev, at, was, sizeof was));
+        STM_ASSERT_OK(stm_bdev_write(ex_g_fx_bdev, at, junk, sizeof junk));
+        stm_extent_salvage_stats got;
+        memset(&r, 0, sizeof r);
+        STM_ASSERT_OK(stm_extent_index_collect_engine_records_salvage_at(
+            idx, 1, d.di_tree_root, d.di_root_gen, d.di_root_csum, ex_note_record, &r, &got));
+        STM_ASSERT_EQ(got.unreadable_nodes, 1u);
+        size_t first = 0;
+        while (first < SMALL && r.reads[first]) first++;
+        if (first >= 2048u && first < SMALL && r.reads[SMALL - 1u]) lost = SMALL - r.n;
+        else STM_ASSERT_OK(stm_bdev_write(ex_g_fx_bdev, at, was, sizeof was));
+    }
+    STM_ASSERT_TRUE(lost >= 10u);
+
+    const uint64_t walks = stm_extent_captured_walks_for_test();
+    stm_extent_record e;
+    uint64_t next = 0, gone = 0;
+    for (unsigned pass = 0; pass < 2u; pass++) {
+        for (uint64_t i = 0; i < SMALL; i++) {
+            const stm_status s = ex_ask(idx, EX_FROZEN, 1u, i * 8192u + 1u, &e, &next);
+            if (s == STM_OK) STM_ASSERT_EQ(e.off, i * 8192u);
+            else STM_ASSERT_TRUE(stm_dataset_status_is_damage(s));
+            /* A lookup reads from 128 KiB before its place: 16 records. */
+            if (!r.reads[i]) STM_ASSERT_TRUE(s != STM_OK);
+            gone += s != STM_OK;
+        }
+        /* The third window: what the short extent hides is found with the node in the walk's way. */
+        STM_ASSERT_OK(ex_ask(idx, EX_FROZEN, 1u, 33u * mib + 8192u, &e, &next));
+        STM_ASSERT_EQ(e.off, 22u * mib);
+    }
+    STM_ASSERT_TRUE(gone >= 2u * lost && gone <= 2u * (lost + 17u));
+    STM_ASSERT_EQ(stm_extent_captured_walks_for_test() - walks, 3u);
+    ex_test_idx_close(idx);
+}
+#undef EX_LOOKS
 
 /* Each allocation of the check refused once: it says so, and the next check is right. */
 STM_TEST(ex_validate_without_memory_says_so) {

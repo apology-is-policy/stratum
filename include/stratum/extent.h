@@ -1492,7 +1492,9 @@ typedef int (*stm_extent_paddr_cb)(uint64_t paddr, void *ctx);
  * never invoked). Returns STM_EINVAL on NULL idx / NULL cb /
  * dataset_id == 0 / the extent index's dataset index unattached,
  * STM_ECORRUPT / STM_EBADTAG on a Merkle / AEAD / value-decode
- * failure, STM_ENOMEM / device errors otherwise. A nonzero `cb`
+ * failure, STM_ECORRUPT too where two extents of one file overlap (no
+ * mount that writes takes such a tree, so none is made live), STM_ENOMEM /
+ * device errors otherwise. A nonzero `cb`
  * return stops the walk early and is NOT itself an error (STM_OK).
  *
  * Concurrency: takes the extent index's lock only to read its dataset index,

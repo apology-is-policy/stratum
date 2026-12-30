@@ -2444,7 +2444,8 @@ const stm_extent_conflicts *stm_fs_conflicts(const stm_fs *fs);
  *
  * Refusals: STM_EINVAL (NULL fs / dataset_id == 0 / snapshot_id == 0),
  * STM_ECORRUPT (snapshot index unavailable, a captured triple that fails to
- * verify, a view naming a free block), STM_EBADTAG (the triple's verify),
+ * verify, a view naming a free block or with two extents of a file that
+ * overlap), STM_EBADTAG (the triple's verify),
  * STM_ENOENT (snapshot unknown / belongs to a different dataset),
  * STM_ECOMPROMISED (marked + not forced), STM_EBUSY (a newer snapshot this
  * rollback would destroy is held or cloned), STM_EWEDGED, STM_EROFS, and
