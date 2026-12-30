@@ -35,6 +35,12 @@ stm_status stm_alloc_stats_scan_for_test(const stm_alloc *a,
                                          stm_alloc_stats *out);
 
 /*
+ * From now on the map of the free runs is not told of a reserve, and no
+ * search of it is compared with a scan: it calls free what is taken.
+ */
+void stm_alloc_keep_reserves_from_the_map_for_test(stm_alloc *a);
+
+/*
  * Make the n-th stm_alloc_free from now on (1-based; 0 for none) answer
  * `fail`, changing nothing. One-shot.
  */

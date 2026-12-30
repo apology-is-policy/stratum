@@ -1,0 +1,11 @@
+#!/bin/bash
+# alc.sh <new dir abs> [<test>...]: test_alloc and test_btree (and test_free_map) of S= here, plain -O1 and ASan + UBSan, one object a file, side by side;
+# with test names: only those. In the background. X= another file in place of its namesake (planted faults): X="alloc.c=/abs/alloc.c"
+O=${1:?}; shift; mkdir "$O" || exit 1; W=${S:?}; export SDKROOT=$(xcrun --show-sdk-path); S=$W/src; B=$W/third_party/BLAKE3_src/c
+SOD=$(pkg-config --cflags libsodium); LIB=$(pkg-config --libs libsodium)
+F="$(ls $S/{alloc,btree,btree_engine,bootstrap,tree_image,block,pool,util,metakey,ebr,crypto,btnode,btree_store,hash,sb}/*.c | /usr/bin/grep -vE 'iouring|bdev_thylacine') $W/tests/tharness.c $B/blake3.c $B/blake3_dispatch.c $B/blake3_portable.c $B/blake3_neon.c $W/tests/test_alloc.c $W/tests/test_btree.c $W/tests/test_free_map.c"
+for x in plain asan; do f=; [ $x = asan ] && f="-fsanitize=address,undefined -fno-sanitize-recover=undefined"; mkdir "$O/$x.o"
+  for c in $F; do printf '%s\0' "clang -c -O1 -g -std=c17 -DSTRATUM_BUILD_TESTING_HOOKS -D_DARWIN_C_SOURCE -DBLAKE3_USE_NEON=1 $f -I$W/include -I$W/tests -I$(dirname $c) -I$S/crypto -I$B -I$W/third_party/xxHash_src -Wno-everything $SOD $c -o $O/$x.o/$(basename $(dirname $c))_$(basename "$c" .c).o"; done; done | nice -n 15 xargs -0 -n 1 -P 4 /bin/bash -c > "$O/build" 2>&1
+for x in plain asan; do f=; [ $x = asan ] && f="-fsanitize=address,undefined"; for t in alloc btree free_map; do o=$(ls "$O/$x.o"/*.o | /usr/bin/grep -vE "tests_test_"); clang $f -Wl,-undefined,dynamic_lookup $o "$O/$x.o/tests_test_$t.o" $LIB -o "$O/$x.$t" >> "$O/build" 2>&1; done; done; /usr/bin/grep -m6 -E "error|duplicate" "$O/build"
+r() { ( cd "$O"; [ -n "$3" ] && export STM_TEST_ONLY=$3; b=$(date +%s); timeout ${T:-250} nice "./$1.$2" > "$1.$2.$3.txt" 2>&1; echo "$1 $2 $3 rc $? $(( $(date +%s) - b )) s $(/usr/bin/grep -aE 'FAIL|passed,|ERROR|runtime error|dyld|a reserve of|spares|assert' "$1.$2.$3.txt" | head -${N:-3} | cut -c1-240 | tr '\n' '|')" ); }
+if [ $# = 0 ]; then for x in plain asan; do for t in alloc btree free_map; do r $x $t "" & done; done; wait; else for t in "$@"; do for x in plain asan; do r $x ${t%%_*} "$t" & done; done; wait; fi; echo END

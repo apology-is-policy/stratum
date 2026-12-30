@@ -1893,7 +1893,7 @@ stm_dirent_index *stm_sync_dirent_index(stm_sync *s);
  * a miss decrypts the whole covering extent (the slice is memcpy'd, the
  * plaintext cached). `out_hits` / `out_misses` are the lifetime read-slice
  * counts; `out_cached_bytes` is the resident plaintext the cache currently
- * pins (bounded by the 64 MiB ceiling). Any out-param may be NULL. Snapshot
+ * pins (bounded by the 128 MiB ceiling). Any out-param may be NULL. Snapshot
  * is taken under s->lock. This is the supported observability path (the
  * STM_DCACHE_STATS periodic stderr line is a compile-time dev convenience).
  */
