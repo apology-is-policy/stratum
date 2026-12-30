@@ -255,8 +255,9 @@ void stm_fs_set_rename_rollback_hook_for_test(stm_fs *fs,
                                               void *arg);
 
 /*
- * Call `fn` as a snapshot rollback's first commit returns, before the swap,
- * under fs->global EX. `fn` may not call the fs. NULL restores it.
+ * Call `fn` in a snapshot rollback behind its first commit and the check that the snapshot's
+ * tree may go live, before the swap, under fs->global EX. The check waits for the extent
+ * index's lock; from here to the swap nothing does. `fn` may not call the fs. NULL restores it.
  */
 typedef void (*stm_fs_rollback_committed_hook)(void *arg);
 void stm_fs_set_rollback_committed_hook_for_test(stm_fs *fs,

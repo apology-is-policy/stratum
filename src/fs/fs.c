@@ -493,6 +493,13 @@ struct stm_fs {
     /* The steps of what deleted snapshots owe that went on, and the generation
      * the last one freed in. Under what excludes a commit. */
     uint64_t               lists_steps, lists_step_gen;
+    /* The blocks, sorted, of the tree that a rollback under way makes live: a step in the
+     * commits it makes for room frees none of them; and its cold records, whose names a
+     * step leaves their chunks. Under fs->global exclusive. */
+    const uint64_t        *going_live;
+    size_t                 n_going_live;
+    const stm_extent_cold_ref *going_live_cold;
+    size_t                 n_going_live_cold;
 
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     uint64_t               lists_step_most;     /* 0: as built */
@@ -3546,6 +3553,12 @@ static void fs_admit_check_stores(stm_fs *fs)
 }
 #endif
 
+static int fs_rb_paddr_cmp(const void *a, const void *b)
+{
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return (x > y) - (x < y);
+}
+
 /* What only deleted snapshots named goes back by who allocated it, freed in the
  * generation being written. One that cannot go stays allocated, and is counted
  * (stm_snapshot_index_note_retained). */
@@ -3553,11 +3566,19 @@ typedef struct {
     stm_fs             *fs;
     stm_snapshot_index *idx;
     uint64_t            gen;
+    const uint64_t     *view;       /* of a rollback: what is live again, sorted */
+    size_t              n_view;
+    const stm_extent_cold_ref *cold;    /* the same, of its cold records */
+    size_t              n_cold;
 } fs_reclaim;
 
 static void fs_reclaim_block(void *ctx, uint64_t paddr)
 {
     const fs_reclaim *c = ctx;
+    /* No sound list has a block of the view born since: this entry is of another write, which
+     * was given a block that the view has. The view's record is live now, with its count. */
+    if (c->n_view != 0 && bsearch(&paddr, c->view, c->n_view, sizeof paddr, fs_rb_paddr_cmp))
+        return;
     const uint16_t dev = stm_paddr_device(paddr);
     stm_alloc *a = stm_sync_alloc(c->fs->sync, dev);
     /* A device that left took its blocks along. */
@@ -3576,12 +3597,39 @@ static void fs_reclaim_node(void *ctx, uint64_t paddr)
         stm_snapshot_index_note_retained(c->idx, true);
 }
 
+/* Gives `n` names of a chunk back, but none of those that the records of `view`, sorted by
+ * their hashes, have in it: a rollback makes them live, and where the count was short they
+ * would go for others'. */
+static stm_status fs_deref_beside(stm_cas_index *cidx, const uint8_t hash[STM_CAS_HASH_LEN],
+                                  uint64_t n, const stm_extent_cold_ref *view, size_t n_view)
+{
+    size_t lo = 0, hi = n_view;
+    while (lo < hi) {
+        const size_t mid = lo + (hi - lo) / 2u;
+        if (memcmp(view[mid].content_hash, hash, STM_CAS_HASH_LEN) < 0) lo = mid + 1u;
+        else hi = mid;
+    }
+    uint64_t keep = 0;
+    while (lo < n_view && memcmp(view[lo].content_hash, hash, STM_CAS_HASH_LEN) == 0) {
+        keep++;
+        lo++;
+    }
+    if (keep != 0) {
+        stm_cas_record chunk;
+        const stm_status s = stm_cas_lookup(cidx, hash, &chunk);
+        if (s != STM_OK) return s;
+        const uint64_t rest = chunk.refcount > keep ? chunk.refcount - keep : 0u;
+        if (n > rest) n = rest;
+    }
+    return n != 0 ? stm_cas_deref_many(cidx, hash, n) : STM_OK;
+}
+
 static void fs_reclaim_cold(void *ctx, const uint8_t hash[STM_SNAP_HASH_LEN],
                             uint64_t n)
 {
     const fs_reclaim *c = ctx;
     stm_cas_index *cidx = stm_sync_cas_index(c->fs->sync);
-    if (!cidx || stm_cas_deref_many(cidx, hash, n) != STM_OK)
+    if (!cidx || fs_deref_beside(cidx, hash, n, c->cold, c->n_cold) != STM_OK)
         stm_snapshot_index_note_retained(c->idx, false);
 }
 
@@ -3636,6 +3684,8 @@ static uint64_t fs_lists_step(stm_fs *fs)
     fs_reclaim rc = {
         .fs = fs, .idx = stm_sync_snapshot_index(fs->sync),
         .gen = stm_sync_current_gen(fs->sync),
+        .view = fs->going_live, .n_view = fs->n_going_live,
+        .cold = fs->going_live_cold, .n_cold = fs->n_going_live_cold,
     };
     uint64_t freed = 0;
     s = stm_snapshot_collect(rc.idx, most, &fs_reclaim_ops, &rc, &freed);
@@ -15684,13 +15734,6 @@ stm_status stm_fs_provision_corvus_dataset(stm_fs *fs, uint64_t parent_id,
 /* Clones (9.7-impl-6e).                                                      */
 /* ========================================================================= */
 
-/* The clone's record walk wants each record decoded, not its blocks. */
-static int fs_clone_paddr_ignore(uint64_t paddr, void *ctx)
-{
-    (void)paddr; (void)ctx;
-    return 0;
-}
-
 stm_status stm_fs_create_clone(stm_fs *fs, uint64_t parent_id,
                                   const char *name,
                                   uint64_t origin_snap_id,
@@ -15786,22 +15829,20 @@ stm_status stm_fs_create_clone(stm_fs *fs, uint64_t parent_id,
                                                origin.tree_root_paddr,
                                                origin.root_gen,
                                                origin.root_csum, NULL);
-    /* And every record in it decodes, of every kind: an extent record that
+    /* And the next mount takes the pool with it, whose records nothing has yet
+     * compared with each other nor with the live ones; and every record in it
+     * decodes, of every kind: an extent record that
      * does not is what marks a dataset damaged with its nodes whole, and
      * the clone would serve whichever does not. With both, a snapshot of a
      * damaged dataset clones as any other does (vote 182: recover from the
      * last good snapshot). */
     if (s == STM_OK) {
-        stm_extent_index *eidx = stm_sync_extent_index(fs->sync);
         stm_inode_index  *iidx = stm_sync_inode_index(fs->sync);
         stm_dirent_index *dirx = stm_sync_dirent_index(fs->sync);
         stm_xattr_index  *xidx = stm_sync_xattr_index(fs->sync);
-        if (!eidx || !iidx || !dirx || !xidx) s = STM_ECORRUPT;
+        if (!iidx || !dirx || !xidx) s = STM_ECORRUPT;
         if (s == STM_OK)
-            s = stm_extent_index_collect_engine_data_paddrs_at(
-                    eidx, origin.dataset_id, origin.tree_root_paddr,
-                    origin.root_gen, origin.root_csum, fs_clone_paddr_ignore,
-                    NULL);
+            s = stm_sync_may_go_live(fs->sync, &origin, /*instead=*/false);
         if (s == STM_OK)
             s = stm_inode_verify_engine_at(iidx, origin.dataset_id,
                     origin.tree_root_paddr, origin.root_gen, origin.root_csum);
@@ -16558,12 +16599,6 @@ static int fs_rb_paddr_collect_cb(uint64_t paddr, void *ctx)
     return 0;
 }
 
-static int fs_rb_paddr_cmp(const void *a, const void *b)
-{
-    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
-    return (x > y) - (x < y);
-}
-
 /*
  * Reclaim the pre-rollback live tree's metadata-node divergence — every
  * engine NODE / large-value spill-chain block reachable from the OLD
@@ -16736,17 +16771,76 @@ static void fs_rollback_claim(stm_fs *fs, size_t newer, uint64_t entries)
     fs_claim_store(fs, &g);
 }
 
+/* A growable COLD-extent-record set — the collector sink for one
+ * engine tree's EXTENT-keyspace walk. `oom` records a push that hit
+ * ENOMEM: the set is then INCOMPLETE and MUST NOT inform a deref
+ * decision — an incomplete snap-side set would mis-classify a shared
+ * cold record as diverged and OVER-deref its CAS hash. */
+typedef struct {
+    stm_extent_cold_ref *v;
+    size_t               n;
+    size_t               cap;
+    bool                 oom;
+} fs_rb_cold_set;
+
+/* stm_extent_cold_record_cb — append `rec`, doubling on demand. A
+ * nonzero return aborts the walk (ENOMEM only). */
+static int fs_rb_cold_collect_cb(const stm_extent_cold_ref *rec, void *ctx)
+{
+    fs_rb_cold_set *set = ctx;
+    if (set->n == set->cap) {
+        size_t ncap = set->cap ? set->cap * 2u : 64u;
+        if (ncap > SIZE_MAX / sizeof *set->v) { set->oom = true; return 1; }
+        stm_extent_cold_ref *g = realloc(set->v, ncap * sizeof *g);
+        if (!g) { set->oom = true; return 1; }   /* stop the walk */
+        set->v   = g;
+        set->cap = ncap;
+    }
+    set->v[set->n++] = *rec;
+    return 0;
+}
+
+/* qsort comparator -- a cold record's identity, hash first. Its key is no part of it:
+ * COLLAPSE and INSERT move a record and keep the rest. link_gen separates the eras:
+ * every record of a view is below the capture and every record made since is not.
+ * Each record holds a reference of its own, so which of two equal records pairs with
+ * which does not matter. */
+static int fs_rb_cold_cmp(const void *a, const void *b)
+{
+    const stm_extent_cold_ref *x = a, *y = b;
+    int h = memcmp(x->content_hash, y->content_hash, STM_EXTENT_HASH_LEN);
+    if (h != 0) return h;
+    if (x->gen != y->gen) return (x->gen > y->gen) - (x->gen < y->gen);
+    return (x->link_gen > y->link_gen) - (x->link_gen < y->link_gen);
+}
+
+/* What the tree that a rollback makes live names: its blocks, and its cold records,
+ * each sorted. */
+typedef struct {
+    fs_rb_paddr_set data;
+    fs_rb_cold_set  cold;
+} fs_rb_view;
+
+static void fs_rb_view_free(fs_rb_view *view)
+{
+    free(view->data.v);
+    free(view->cold.v);
+    memset(view, 0, sizeof *view);
+}
+
 /* Admit a rollback's second commit (fs_admit_rollback), counting the nodes
  * it frees, read here; refused, commit and ask again, reading them
  * afresh: the set the credit counts is the set the reclaim frees, read
- * from the tree as the epoch the commit joins has it. Caller holds
+ * from the tree as the epoch the commit joins has it. Such a commit takes
+ * a step of the lists, and an entry that contradicts the view was let pass
+ * for this rollback: it does not free the view's block. Caller holds
  * fs->global EX and no span; *diverged is the caller's to free on every
  * return. */
 static stm_status fs_rollback_admit(
         stm_fs *fs, stm_dataset_index *didx, uint64_t ds,
         uint64_t snap_paddr, uint64_t snap_gen, const uint8_t snap_csum[32],
         uint64_t res, stm_dataset_entry *de_old, bool *have_old,
-        fs_rb_paddr_set *diverged, uint64_t *out_keep)
+        const fs_rb_view *view, fs_rb_paddr_set *diverged, uint64_t *out_keep)
 {
     *have_old = fs_rollback_read_diverged(fs, didx, ds, snap_paddr, snap_gen,
                                           snap_csum, de_old, diverged);
@@ -16756,6 +16850,10 @@ static stm_status fs_rollback_admit(
     uint64_t by = stm_sync_current_gen(fs->sync);
     bool more = true;
     fs_press_lock(fs);
+    fs->going_live = view->data.v;
+    fs->n_going_live = view->data.n;
+    fs->going_live_cold = view->cold.v;
+    fs->n_going_live_cold = view->cold.n;
     stm_status c = fs_press_commit(fs);
     while (c == STM_OK && s == STM_ENOSPC && more) {
         fs_claim_remeasure(fs);
@@ -16765,6 +16863,10 @@ static stm_status fs_rollback_admit(
                               out_keep);
         if (s == STM_ENOSPC) c = fs_press_sweep(fs, &by, &more);
     }
+    fs->going_live = NULL;
+    fs->n_going_live = 0;
+    fs->going_live_cold = NULL;
+    fs->n_going_live_cold = 0;
     stm_rwlock_unlock(&fs->txn);
     return c != STM_OK ? c : s;
 }
@@ -16801,25 +16903,32 @@ static bool fs_rollback_frees_stand(stm_fs *fs, const fs_rb_paddr_set *set,
  * from this, and a block left a count short is freed under a record at its sibling's
  * next drop. So unlike what the reclaims read this cannot be best-effort: it is read
  * with the other refusals, before the first destructive step. A view naming a free
- * block is one no rollback can bring back: it refuses here too.
+ * block is one no rollback can bring back: it refuses here too. Its cold records come
+ * along, by their identity: the derefs leave them their names (fs_deref_beside).
  */
-static stm_status fs_rollback_collect_view_data(
+static stm_status fs_rollback_collect_view(
         stm_fs *fs, stm_extent_index *eidx, uint64_t dataset_id,
         uint64_t snap_paddr, uint64_t snap_gen, const uint8_t snap_csum[32],
-        fs_rb_paddr_set *view)
+        fs_rb_view *out)
 {
+    fs_rb_paddr_set *view = &out->data;
     stm_status w = stm_extent_index_collect_engine_data_paddrs_at(
-            eidx, dataset_id, snap_paddr, snap_gen, snap_csum,
+            eidx, dataset_id, snap_paddr, snap_gen, snap_csum, 0u,
             fs_rb_paddr_collect_cb, view);
     if (w == STM_OK && view->oom) w = STM_ENOMEM;
+    if (w == STM_OK)
+        w = stm_extent_index_collect_engine_cold_records_at(
+                eidx, dataset_id, snap_paddr, snap_gen, snap_csum,
+                fs_rb_cold_collect_cb, &out->cold);
+    if (w == STM_OK && out->cold.oom) w = STM_ENOMEM;
     if (w != STM_OK) {
-        free(view->v);
-        view->v = NULL;
-        view->n = 0;
+        fs_rb_view_free(out);
         return w;
     }
     if (view->n > 1)
         qsort(view->v, view->n, sizeof *view->v, fs_rb_paddr_cmp);
+    if (out->cold.n > 1)
+        qsort(out->cold.v, out->cold.n, sizeof *out->cold.v, fs_rb_cold_cmp);
     for (size_t i = 0; i < view->n; i++) {
         uint64_t p = view->v[i];
         if (i > 0 && p == view->v[i - 1]) continue;
@@ -16827,9 +16936,7 @@ static stm_status fs_rollback_collect_view_data(
         uint64_t len = 0;
         uint32_t rc = 0;
         if (a && (stm_alloc_lookup(a, p, &len, &rc) != STM_OK || rc == 0)) {
-            free(view->v);
-            view->v = NULL;
-            view->n = 0;
+            fs_rb_view_free(out);
             return STM_ECORRUPT;
         }
     }
@@ -16877,6 +16984,8 @@ static stm_status fs_rollback_set_view_counts(stm_fs *fs, const fs_rb_paddr_set 
  * paddr a HOT extent reflink-SHARES across the snapshot boundary is
  * referenced by a snapshot-tree extent, so it lands in `view` and is
  * excluded. If the old tree's walk fails or is truncated NOTHING is freed.
+ * Nor is a block written before `since`, the capture, which every sound view
+ * of that time names: where this one does not, an older snapshot may.
  * A diverged block loses every count it had: fs_rollback_set_view_counts
  * has the counts of the rest.
  *
@@ -16900,12 +17009,12 @@ static stm_status fs_rollback_set_view_counts(stm_fs *fs, const fs_rb_paddr_set 
 static void fs_rollback_reclaim_diverged_extents(
         stm_fs *fs, stm_extent_index *eidx, uint64_t dataset_id,
         uint64_t old_paddr, uint64_t old_gen, const uint8_t old_csum[32],
-        const fs_rb_paddr_set *view)
+        uint64_t since, const fs_rb_paddr_set *view)
 {
     fs_rb_paddr_set old_set = {0};
 
     stm_status w = stm_extent_index_collect_engine_data_paddrs_at(
-            eidx, dataset_id, old_paddr, old_gen, old_csum,
+            eidx, dataset_id, old_paddr, old_gen, old_csum, since,
             fs_rb_paddr_collect_cb, &old_set);
     if (w != STM_OK || old_set.oom) goto done;
 
@@ -16937,49 +17046,6 @@ static void fs_rollback_reclaim_diverged_extents(
 
 done:
     free(old_set.v);
-}
-
-/* A growable COLD-extent-record set — the collector sink for one
- * engine tree's EXTENT-keyspace walk. `oom` records a push that hit
- * ENOMEM: the set is then INCOMPLETE and MUST NOT inform a deref
- * decision — an incomplete snap-side set would mis-classify a shared
- * cold record as diverged and OVER-deref its CAS hash. */
-typedef struct {
-    stm_extent_cold_ref *v;
-    size_t               n;
-    size_t               cap;
-    bool                 oom;
-} fs_rb_cold_set;
-
-/* stm_extent_cold_record_cb — append `rec`, doubling on demand. A
- * nonzero return aborts the walk (ENOMEM only). */
-static int fs_rb_cold_collect_cb(const stm_extent_cold_ref *rec, void *ctx)
-{
-    fs_rb_cold_set *set = ctx;
-    if (set->n == set->cap) {
-        size_t ncap = set->cap ? set->cap * 2u : 64u;
-        if (ncap > SIZE_MAX / sizeof *set->v) { set->oom = true; return 1; }
-        stm_extent_cold_ref *g = realloc(set->v, ncap * sizeof *g);
-        if (!g) { set->oom = true; return 1; }   /* stop the walk */
-        set->v   = g;
-        set->cap = ncap;
-    }
-    set->v[set->n++] = *rec;
-    return 0;
-}
-
-/* qsort comparator -- a cold record's identity, hash first. Its key is no part of it:
- * COLLAPSE and INSERT move a record and keep the rest. link_gen separates the eras:
- * every record of a view is below the capture and every record made since is not.
- * Each record holds a reference of its own, so which of two equal records pairs with
- * which does not matter. */
-static int fs_rb_cold_cmp(const void *a, const void *b)
-{
-    const stm_extent_cold_ref *x = a, *y = b;
-    int h = memcmp(x->content_hash, y->content_hash, STM_EXTENT_HASH_LEN);
-    if (h != 0) return h;
-    if (x->gen != y->gen) return (x->gen > y->gen) - (x->gen < y->gen);
-    return (x->link_gen > y->link_gen) - (x->link_gen < y->link_gen);
 }
 
 /* `a` minus `b` as multisets of identity, both sorted by fs_rb_cold_cmp: the hashes
@@ -17029,9 +17095,10 @@ static bool fs_rb_cold_minus(const fs_rb_cold_set *a, const fs_rb_cold_set *b,
  *
  * SAFETY (load-bearing): a cold record's hash is dereffed ONLY when the
  * record is in old_set, has no partner of its identity in the view, AND
- * BOTH walks completed in full. A record the view holds always has its
+ * the walk completed in full; the view's was before the swap. A record the view holds always has its
  * partner, wherever COLLAPSE or INSERT moved it, so this reclaim NEVER
- * over-derefs (which would prematurely GC live cold storage). If either
+ * over-derefs (which would prematurely GC live cold storage), and where a
+ * count was short already the view's names stay (fs_deref_beside). If the
  * walk fails or is truncated NOTHING is dereffed.
  *
  * A record of a newer snapshot's view that the old tree no longer has was
@@ -17052,21 +17119,11 @@ static bool fs_rb_cold_minus(const fs_rb_cold_set *a, const fs_rb_cold_set *b,
 static void fs_rollback_reclaim_diverged_cold(
         stm_fs *fs, stm_extent_index *eidx, uint64_t dataset_id,
         uint64_t old_paddr, uint64_t old_gen, const uint8_t old_csum[32],
-        uint64_t snap_paddr, uint64_t snap_gen, const uint8_t snap_csum[32])
+        const fs_rb_cold_set *view)
 {
     fs_rb_cold_set old_set  = {0};
-    fs_rb_cold_set snap_set = {0};
 
-    /* Snapshot tree first: an incomplete snap_set could mis-classify a
-     * shared cold record as diverged and OVER-deref its CAS hash — a
-     * premature GC that frees live cold storage. Abort on any
-     * incompleteness. */
     stm_status w = stm_extent_index_collect_engine_cold_records_at(
-            eidx, dataset_id, snap_paddr, snap_gen, snap_csum,
-            fs_rb_cold_collect_cb, &snap_set);
-    if (w != STM_OK || snap_set.oom) goto done;
-
-    w = stm_extent_index_collect_engine_cold_records_at(
             eidx, dataset_id, old_paddr, old_gen, old_csum,
             fs_rb_cold_collect_cb, &old_set);
     if (w != STM_OK || old_set.oom) goto done;
@@ -17076,8 +17133,6 @@ static void fs_rollback_reclaim_diverged_cold(
 
     /* Skip the sort for an empty / single-element set — already sorted,
      * and it keeps a NULL base out of qsort (strict-C-clean; R163 P3-2). */
-    if (snap_set.n > 1)
-        qsort(snap_set.v, snap_set.n, sizeof *snap_set.v, fs_rb_cold_cmp);
     if (old_set.n > 1)
         qsort(old_set.v,  old_set.n,  sizeof *old_set.v,  fs_rb_cold_cmp);
 
@@ -17086,14 +17141,13 @@ static void fs_rollback_reclaim_diverged_cold(
      * deref failure leaks the refcount -- best-effort, continue. */
     uint8_t *diverged = NULL;
     size_t   n_diverged = 0;
-    if (!fs_rb_cold_minus(&old_set, &snap_set, &diverged, &n_diverged)) goto done;
+    if (!fs_rb_cold_minus(&old_set, view, &diverged, &n_diverged)) goto done;
     for (size_t i = 0; i < n_diverged; i++)
-        (void)stm_cas_deref(cidx, &diverged[i * STM_EXTENT_HASH_LEN]);
+        (void)fs_deref_beside(cidx, &diverged[i * STM_EXTENT_HASH_LEN], 1u, view->v, view->n);
     free(diverged);
 
 done:
     free(old_set.v);
-    free(snap_set.v);
 }
 
 /* Take every newer snapshot out of the index, before the rollback frees
@@ -17311,13 +17365,14 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
     const stm_btree_engine_claim no_claim = { 0 };
     uint64_t restored_res = fs_delete_price(&snap_debt, &no_claim);
 
-    fs_rb_paddr_set view_data = {0};
+    fs_rb_view view = {0};
     stm_extent_index *eidx_view = stm_sync_extent_index(fs->sync);
     if (eidx_view) {
-        s = fs_rollback_collect_view_data(fs, eidx_view, dataset_id,
-                                          entry.tree_root_paddr, entry.root_gen,
-                                          entry.root_csum, &view_data);
+        s = fs_rollback_collect_view(fs, eidx_view, dataset_id,
+                                     entry.tree_root_paddr, entry.root_gen,
+                                     entry.root_csum, &view);
         if (s != STM_OK) {
+            fs_rb_view_free(&view);
             fs_rollback_newer_release(sidx, newer_ids, n_newer);
             stm_rwlock_unlock(&fs->global);
             return s;
@@ -17334,7 +17389,7 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
     {
         stm_status fr = fs_flush_all_locked(fs);
         if (fr != STM_OK) {
-            free(view_data.v);
+            fs_rb_view_free(&view);
             fs_rollback_newer_release(sidx, newer_ids, n_newer);
             stm_rwlock_unlock(&fs->global);
             return fr;
@@ -17352,17 +17407,13 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
         /* The swap and the drops below join the second commit. */
         stm_status cr = fs_sync_commit(fs);
         if (cr != STM_OK) {
-            free(view_data.v);
+            fs_rb_view_free(&view);
             fs_rollback_newer_release(sidx, newer_ids, n_newer);
             fs_mark_wedged_locked(fs);
             stm_rwlock_unlock(&fs->global);
             return cr;
         }
     }
-#ifdef STRATUM_BUILD_TESTING_HOOKS
-    if (fs->rollback_committed_hook)
-        fs->rollback_committed_hook(fs->rollback_committed_hook_arg);
-#endif
 
     /* What follows joins the second commit, admitted here: refused, the
      * rollback stops as the refusals below do, at the first commit. The
@@ -17376,16 +17427,24 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
     fs_rb_paddr_set diverged = {0};
     uint64_t price_kept = 0;
     uint64_t entries = 0;
-    s = stm_snapshot_rollback_measure(sidx, snapshot_id, &entries);
+    /* And the next mount takes the pool with that tree in place of this one. Asked of what the
+     * drain left: a drop in it may have freed what the view names, or put it on a list. */
+    s = eidx_view ? stm_sync_may_go_live(fs->sync, &entry, /*instead=*/true) : STM_OK;
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (s == STM_OK && fs->rollback_committed_hook)
+        fs->rollback_committed_hook(fs->rollback_committed_hook_arg);
+#endif
+    if (s == STM_OK) s = stm_snapshot_rollback_measure(sidx, snapshot_id, &entries);
     if (s == STM_OK) {
         fs_rollback_claim(fs, n_newer, entries);
         s = fs_rollback_admit(fs, didx, dataset_id, entry.tree_root_paddr,
                               entry.root_gen, entry.root_csum, restored_res,
-                              &de_old, &have_old_root, &diverged, &price_kept);
+                              &de_old, &have_old_root, &view, &diverged,
+                              &price_kept);
     }
     if (s != STM_OK) {
         free(diverged.v);
-        free(view_data.v);
+        fs_rb_view_free(&view);
         fs_rollback_newer_release(sidx, newer_ids, n_newer);
         stm_rwlock_unlock(&fs->global);
         return s;
@@ -17405,7 +17464,7 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
     if (s != STM_OK) {
         fs_admit_rollback_undo(fs, dataset_id, price_kept);
         free(diverged.v);
-        free(view_data.v);
+        fs_rb_view_free(&view);
         fs_rollback_newer_release(sidx, newer_ids, n_newer);
         stm_rwlock_unlock(&fs->global);
         return s;
@@ -17439,7 +17498,7 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
          * before mutating the slot). No wedge: the tree is as committed. */
         fs_admit_rollback_undo(fs, dataset_id, price_kept);
         free(diverged.v);
-        free(view_data.v);
+        fs_rb_view_free(&view);
         fs_rollback_newer_release(sidx, newer_ids, n_newer);
         stm_rwlock_unlock(&fs->global);
         return s;
@@ -17461,10 +17520,10 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
      * under fs->global EX, so no alloc races the invalidation. */
     stm_inode_dsstate_invalidate(stm_sync_inode_index(fs->sync), dataset_id);
 
-    s = fs_rollback_set_view_counts(fs, &view_data);
+    s = fs_rollback_set_view_counts(fs, &view.data);
     if (s != STM_OK) {
         free(diverged.v);
-        free(view_data.v);
+        fs_rb_view_free(&view);
         fs_rollback_newer_release(sidx, newer_ids, n_newer);
         fs_mark_wedged_locked(fs);
         stm_rwlock_unlock(&fs->global);
@@ -17483,7 +17542,7 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
         || fs_rollback_detach_newer_snaps(sidx, newer_ids, n_newer);
     if (!newer_gone) {
         free(diverged.v);
-        free(view_data.v);
+        fs_rb_view_free(&view);
         fs_rollback_newer_release(sidx, newer_ids, n_newer);
         fs_mark_wedged_locked(fs);
         stm_rwlock_unlock(&fs->global);
@@ -17506,7 +17565,7 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
         free(diverged.v);
         diverged.v = NULL;
         if (!stands) {
-            free(view_data.v);
+            fs_rb_view_free(&view);
             free(newer_ids);
             fs_mark_wedged_locked(fs);
             stm_rwlock_unlock(&fs->global);
@@ -17524,7 +17583,7 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
         if (eidx) {
             fs_rollback_reclaim_diverged_extents(fs, eidx, dataset_id,
                 de_old.di_tree_root, de_old.di_root_gen, de_old.di_root_csum,
-                &view_data);
+                entry.extent_txg, &view.data);
 #ifdef STRATUM_BUILD_TESTING_HOOKS
             if (fs->rollback_data_freed_hook)
                 fs->rollback_data_freed_hook(fs->rollback_data_freed_hook_arg);
@@ -17538,18 +17597,20 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
              * deref touches only the CAS index, never the allocator. */
             fs_rollback_reclaim_diverged_cold(fs, eidx, dataset_id,
                 de_old.di_tree_root, de_old.di_root_gen, de_old.di_root_csum,
-                entry.tree_root_paddr, entry.root_gen, entry.root_csum);
+                &view.cold);
         }
     }
-    free(view_data.v);
     free(newer_ids);
 
     /* What the live tree had let go of since the capture. */
     {
         fs_reclaim rc = {
             .fs = fs, .idx = sidx, .gen = stm_sync_current_gen(fs->sync),
+            .view = view.data.v, .n_view = view.data.n,
+            .cold = view.cold.v, .n_cold = view.cold.n,
         };
         s = stm_snapshot_rollback_lists(sidx, snapshot_id, &fs_reclaim_ops, &rc);
+        fs_rb_view_free(&view);
         if (s != STM_OK) {
             /* Some entries are gone and some not: in RAM only, so the wedge is
              * crash-equivalent as above. */

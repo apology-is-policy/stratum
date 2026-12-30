@@ -130,8 +130,9 @@ The fs-level surface is `stm_fs_{mark,unmark}_snapshot_compromised`
   *before* the mechanism. The lookup + the flag check run under one
   `fs->global` EX hold, so a racing unmark is never torn.
 - **Mechanism (9.7-impl-4)** — validate-then-swap. After the gate:
-  (1) refuse `STM_ENOTSUPPORTED` if a newer snapshot of the dataset
-  exists (the v1.0 limitation — see below); (2) **validate** the
+  (1) claim every newer snapshot of the dataset, which goes with the
+  rollback, and refuse `STM_EBUSY` if one is held or cloned (below);
+  (2) **validate** the
   snapshot's captured `(di_tree_root, di_root_gen, di_root_csum)`
   triple via `stm_dataset_index_verify_engine_at` — a throwaway engine
   opened at the triple + `stm_btree_engine_verify`; a bad triple
@@ -146,8 +147,11 @@ The fs-level surface is `stm_fs_{mark,unmark}_snapshot_compromised`
   walks below read that tree as what is still held, so it has to be the
   tree after every drop, and read from the last committed root a record
   dropped since is still there. What was written is durable from here,
-  as if the caller had committed, and a refusal below (the floors)
-  leaves only that. With unwritten changes on a pool out of node space
+  as if the caller had committed, and a refusal below leaves only
+  that: the first is the question whether the snapshot's tree may be
+  live in place of the dataset's own (`stm_sync_may_go_live`,
+  14-extent.md), asked here because a drop in the drain may have freed
+  what the view names, or put it on a list. With unwritten changes on a pool out of node space
   this commit can fail and wedge, where nothing wrote them before: a
   remount drops them and the rollback can be asked for again; (5) swap
   the dataset
@@ -239,7 +243,8 @@ The fs-level surface is `stm_fs_{mark,unmark}_snapshot_compromised`
   `stm_snapshot_forget_past_rollback` deletes one that owes nothing: its entries
   go with the pass above. A deleted snapshot newer than the target that was still
   giving back owes nothing any more either.
-- **The order**: view's data blocks -> drain -> commit -> measure -> node walk ->
+- **The order**: view's data blocks -> drain -> commit -> may it go live ->
+  measure -> node walk ->
   admission (refused: a pressure commit, the walk again, admission again) ->
   floors -> swap -> view's counts -> newer snapshots leave the index -> node
   frees -> the credit held to what they gave (misfit: wedge) -> data -> cold ->
@@ -603,7 +608,7 @@ its bytes are whole. The count is in the bootstrap stats as restored_nodes.
 
 | Suite | Count | Coverage |
 |---|---|---|
-| `test_snapshot` | 77 | Lifecycle (create / delete / hold / release w/ all error paths); concurrent stress on per-dataset + same-dataset chains; SnapIdMonotonic / BirthTxgMonotonic / HoldPreventsDelete / TreeRootImmutable / ChainTxgOrdered / ChainAcyclic; persist roundtrip including persisted holds + ABSENT slots; idempotent commit; tamper detection (csum/key); next_id + current_txg seeding from on-disk + UB; the captured root triple; the store of the dead: who names a dropped block, steps and their cursor, a rollback's pass, an entry refused, a damaged node, lists far past any leaf. |
+| `test_snapshot` | 78 | Lifecycle (create / delete / hold / release w/ all error paths); concurrent stress on per-dataset + same-dataset chains; SnapIdMonotonic / BirthTxgMonotonic / HoldPreventsDelete / TreeRootImmutable / ChainTxgOrdered / ChainAcyclic; persist roundtrip including persisted holds + ABSENT slots; idempotent commit; tamper detection (csum/key); next_id + current_txg seeding from on-disk + UB; the captured root triple; the store of the dead: who names a dropped block, steps and their cursor, a rollback's pass, an entry refused, a damaged node, lists far past any leaf. |
 | `test_fs_snapshot_lists` | 34 | Nodes and blocks of real files under snapshots, deletes and rollbacks, over mounts. |
 | `test_fs_snapshot_steps` | 21 | Steps over commits, a mount and a crash; an operation out of room takes what is owed; snapshots against a plain model. |
 | `test_fs_snapshot_capacity` | 3 | What once stopped at 256 entries. |
