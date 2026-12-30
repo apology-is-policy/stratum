@@ -173,6 +173,18 @@ _Static_assert(EX_KEY_LEN == STM_EXTENT_RECORD_KEY_BYTES &&
                EX_VAL_LEN == STM_EXTENT_RECORD_VALUE_BYTES,
                "extent.h's record sizes are the index's");
 
+/* Whether extents of a file of a captured tree overlap, of those that begin in one
+ * window of it or in the one before: no other reaches a place of that window. The
+ * checksum of the tree's root names what is in it, whichever datasets have it. */
+typedef struct {
+    uint8_t  root[32];
+    uint64_t ino;           /* 0 for none */
+    uint64_t window;
+    bool     overlaps;
+} ex_captured;
+#define EX_WINDOW ((uint64_t)EX_LEN_MAX_24BIT + 1u)
+#define EX_CAPTURED_KEPT 1024u
+
 struct stm_extent_index {
     pthread_mutex_t       lock;
     uint64_t              current_txg;
@@ -185,6 +197,10 @@ struct stm_extent_index {
     /* The mount found records that contradict each other and goes on, to be read
      * only: extents of one file may overlap. Set before anybody looks one up. */
     bool                  overlaps;
+    /* No mount looks into the trees of snapshots. What was found where files of them
+     * were read, under a lock of its own that nothing is taken under. */
+    pthread_mutex_t       captured_lock;
+    ex_captured           captured[EX_CAPTURED_KEPT];
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     unsigned              shift_fail_del;
     unsigned              shift_fail_put;
@@ -436,6 +452,19 @@ typedef struct {
 static stm_extent_walk_hook walk_hook;
 static void *walk_hook_arg;
 static _Atomic(uint64_t) around_visits;     /* records the lookups read */
+static _Atomic(uint64_t) captured_walks;    /* windows of captured trees walked for overlaps */
+
+static uint32_t captured_places = EX_CAPTURED_KEPT;
+
+void stm_extent_set_captured_places_for_test(uint32_t n)
+{
+    captured_places = n ? n : EX_CAPTURED_KEPT;
+}
+
+uint64_t stm_extent_captured_walks_for_test(void)
+{
+    return atomic_load_explicit(&captured_walks, memory_order_relaxed);
+}
 
 uint64_t stm_extent_lookup_visits_for_test(void)
 {
@@ -1128,6 +1157,10 @@ stm_status stm_extent_index_create(uint64_t current_txg,
         return STM_ENOMEM;
     }
     int mr = pthread_mutex_init(&idx->lock, &attr);
+    if (mr == 0) {
+        mr = pthread_mutex_init(&idx->captured_lock, &attr);
+        if (mr != 0) pthread_mutex_destroy(&idx->lock);
+    }
     pthread_mutexattr_destroy(&attr);
     if (mr != 0) {
         free(idx);
@@ -1142,6 +1175,7 @@ stm_status stm_extent_index_create(uint64_t current_txg,
 void stm_extent_index_close(stm_extent_index *idx) {
     if (!idx) return;
     pthread_mutex_destroy(&idx->lock);
+    pthread_mutex_destroy(&idx->captured_lock);
     /* 9.7-impl-1c-v: the per-dataset engines aren't ours to close —
      * they live on the borrowed ds_idx and are closed by
      * stm_dataset_index_close at its lifecycle end. We just drop the
@@ -4171,11 +4205,13 @@ typedef struct {
     stm_extent_paddr_cb user_cb;
     void               *user_ctx;
     uint64_t            ds;            /* the tree's dataset id        */
+    uint64_t            ino, end;      /* where the extent before ends */
     stm_status          err;
 } ex_collect_data_ctx;
 
 /* stm_btree_engine_iter_cb — decode one extent value, emit its HOT
- * replica paddrs. A decode failure aborts the scan via gc->err. A
+ * replica paddrs. A decode failure, or an extent that begins within the one
+ * before it, aborts the scan via gc->err. A
  * nonzero user-cb return halts the scan with no error (the user cb
  * surfaces its own state through user_ctx — there is no per-dataset
  * loop above this to break, unlike ex_global_scan_adapter). COLD
@@ -4193,6 +4229,9 @@ static int ex_collect_data_adapter(const void *k, size_t klen,
     memset(&r, 0, sizeof r);
     stm_status vs = ex_decode_value(v, vlen, gc->ds, ino, off, &r);
     if (vs != STM_OK) { gc->err = vs; return 1; }
+    if (ino == gc->ino && off < gc->end) { gc->err = STM_ECORRUPT; return 1; }
+    gc->ino = ino;
+    gc->end = off + r.len;
     if (r.kind == STM_EXTENT_KIND_HOT) {
         for (uint8_t i = 0; i < r.n_replicas; i++) {
             if (gc->user_cb(r.paddrs[i], gc->user_ctx) != 0)
@@ -4396,6 +4435,94 @@ static stm_status ex_scan_frozen(const void *tree, uint64_t ino, uint64_t first,
                                                   hi, EX_KEY_LEN, ex_around_cb, c);
 }
 
+typedef struct {
+    uint64_t   ds, end;     /* where the record before ends */
+    bool       overlaps;
+    stm_status err;
+} ex_captured_ctx;
+
+/* What does not read, a node or a record, is passed over. */
+static int ex_captured_unreadable(uint64_t paddr, stm_status why, void *ctx) {
+    (void)paddr; (void)ctx;
+    return !stm_dataset_status_is_damage(why);
+}
+
+static int ex_captured_cb(const void *k, size_t klen, const void *v, size_t vlen,
+                          void *ctx)
+{
+    ex_captured_ctx *c = ctx;
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (walk_hook) {
+        c->err = walk_hook(c->ds, NULL, walk_hook_arg);
+        if (c->err != STM_OK) return 1;
+    }
+#endif
+    uint64_t ino = 0, off = 0;
+    stm_extent_record r;
+    if (ex_decode_key(k, klen, &ino, &off) != STM_OK ||
+        ex_decode_value(v, vlen, c->ds, ino, off, &r) != STM_OK) return 0;
+    c->overlaps = off < c->end;
+    c->end = off + r.len;
+    return c->overlaps;
+}
+
+/* The windows of one file have places side by side. */
+static size_t ex_captured_place(const uint8_t root[32], uint64_t ino, uint64_t window)
+{
+    uint64_t h;
+    memcpy(&h, root, sizeof h);
+    h = ((h ^ ino) * UINT64_C(0x9E3779B97F4A7C15) >> 32) + window;
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    return (size_t)(h % captured_places);
+#else
+    return (size_t)(h % EX_CAPTURED_KEPT);
+#endif
+}
+
+/* Whether a lookup at `off` has to ask all that can reach it, since extents near it
+ * overlap: one walk of the records of two windows when a place in the later one is
+ * first asked for behind EX_STEP; then remembered, until another window wants the
+ * room. What does not read is passed over: near a damaged place a file is read as a
+ * sound one is, so that damage takes no more than its own place away. */
+static stm_status ex_captured_overlaps(stm_extent_index *idx, const ex_frozen_tree *t,
+                                       uint64_t ds, uint64_t ino, uint64_t off,
+                                       bool *overlaps)
+{
+    const uint64_t window = off / EX_WINDOW;
+    ex_captured *e = &idx->captured[ex_captured_place(t->csum, ino, window)];
+    must_lock(&idx->captured_lock);
+    const bool known = e->ino == ino && e->window == window &&
+                       memcmp(e->root, t->csum, sizeof e->root) == 0;
+    *overlaps = e->overlaps;
+    must_unlock(&idx->captured_lock);
+    if (known) return STM_OK;
+
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    atomic_fetch_add_explicit(&captured_walks, 1u, memory_order_relaxed);
+#endif
+    ex_captured_ctx c = { .ds = ds, .err = STM_OK };
+    uint8_t lo[EX_KEY_LEN], hi[EX_KEY_LEN];
+    stm_status s = ex_range_keys(ino, window ? (window - 1u) * EX_WINDOW : 0u,
+                                 window * EX_WINDOW + (EX_WINDOW - 1u), lo, hi);
+    if (s == STM_OK)
+        s = stm_dataset_index_scan_engine_range_salvage_at(t->ds_idx, ds, t->paddr,
+                                                           t->gen, t->csum,
+                                                           lo, EX_KEY_LEN, hi, EX_KEY_LEN,
+                                                           ex_captured_cb,
+                                                           ex_captured_unreadable, &c);
+    if (s == STM_OK) s = c.err;
+    if (s != STM_OK) return s;
+
+    must_lock(&idx->captured_lock);
+    memcpy(e->root, t->csum, sizeof e->root);
+    e->ino = ino;
+    e->window = window;
+    e->overlaps = c.overlaps;
+    must_unlock(&idx->captured_lock);
+    *overlaps = c.overlaps;
+    return STM_OK;
+}
+
 static stm_status ex_lookup_at_root_impl(stm_extent_index *idx,
                                          uint64_t dataset_id,
                                          uint64_t root_paddr,
@@ -4420,6 +4547,12 @@ static stm_status ex_lookup_at_root_impl(stm_extent_index *idx,
     const ex_frozen_tree tree = { .ds_idx = ds_idx, .paddr = root_paddr,
                                   .gen = root_gen, .csum = root_csum };
     ex_around_ctx c = ex_around_at(idx, dataset_id, off);
+    /* A scan that begins with the file has met all that can reach the offset. */
+    if (!c.overlaps && off > EX_STEP) {
+        const stm_status s = ex_captured_overlaps(idx, &tree, dataset_id, ino, off,
+                                                  &c.overlaps);
+        if (s != STM_OK) return s;
+    }
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     c.hooked = true;
 #endif

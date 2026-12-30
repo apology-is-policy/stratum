@@ -803,6 +803,8 @@ STM_TEST(recv_rejects_extent_before_header) {
     testpool_teardown(&tgt);
 }
 
+static stm_status recv_extent(stm_recv_handle *rh, uint64_t of, uint64_t off, uint64_t len);
+
 /* A header, then one extent record of `len` bytes at `off` of ino 1. */
 static stm_status recv_header_then_extent(stm_recv_handle *rh, uint64_t off,
                                           uint64_t len)
@@ -817,13 +819,17 @@ static stm_status recv_header_then_extent(stm_recv_handle *rh, uint64_t off,
     memcpy(hdr + 16, mg.v, 4);
     memcpy(hdr + 20, vr.v, 4);
     stm_status hs = sr_recv_apply(rh, hdr, sizeof hdr);
-    if (hs != STM_OK) return hs;
+    return hs != STM_OK ? hs : recv_extent(rh, 1u, off, len);
+}
+
+static stm_status recv_extent(stm_recv_handle *rh, uint64_t of, uint64_t off, uint64_t len)
+{
     static uint8_t rec[STM_SEND_RECORD_HDR_LEN + STM_SEND_EXTENT_META_LEN + 8192];
     if (len > 8192u) return STM_EINVAL;
     memset(rec, 0, sizeof rec);
     le32 t = stm_store_le32(STM_SEND_REC_EXTENT);
     le64 b = stm_store_le64(STM_SEND_EXTENT_META_LEN + len);
-    le64 ino = stm_store_le64(1);
+    le64 ino = stm_store_le64(of);
     le64 o = stm_store_le64(off);
     le64 ln = stm_store_le64(len);
     memcpy(rec + 0, t.v, 4);
@@ -869,6 +875,25 @@ STM_TEST(recv_refuses_an_extent_off_the_block_grid) {
     STM_ASSERT_OK(sr_recv_init(s_tgt, 1, &rh));
     STM_ASSERT_ERR(recv_header_then_extent(rh, 0u, 5000u), STM_ECORRUPT);
     sr_recv_close(rh);
+    testpool_teardown(&tgt);
+}
+
+/* One that begins within the extent before it would drop all of that: no sender makes one.
+ * The next that only touches it, and another file's in the same place, are the controls. */
+STM_TEST(recv_refuses_an_extent_within_the_one_before) {
+    testpool tgt; testpool_setup(&tgt, "ext_within", POOL_UUID_TGT);
+    stm_sync *s_tgt = stm_fs_sync_for_test(tgt.fs);
+    stm_recv_handle *rh = NULL;
+    STM_ASSERT_OK(sr_recv_init(s_tgt, 1, &rh));
+    STM_ASSERT_OK(recv_header_then_extent(rh, 8192u, 8192u));
+    STM_ASSERT_OK(recv_extent(rh, 1u, 16384u, 8192u));
+    STM_ASSERT_OK(recv_extent(rh, 2u, 4096u, 4096u));
+    STM_ASSERT_OK(recv_extent(rh, 2u, 8192u, 8192u));
+    STM_ASSERT_ERR(recv_extent(rh, 2u, 12288u, 4096u), STM_ECORRUPT);
+    sr_recv_close(rh);
+    stm_extent_record e;
+    STM_ASSERT_OK(stm_extent_lookup_at(stm_sync_extent_index(s_tgt), 1, 2u, 8192u, &e));
+    STM_ASSERT_TRUE(e.off == 8192u && e.len == 8192u);
     testpool_teardown(&tgt);
 }
 

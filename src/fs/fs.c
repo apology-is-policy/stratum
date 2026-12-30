@@ -15786,7 +15786,8 @@ stm_status stm_fs_create_clone(stm_fs *fs, uint64_t parent_id,
                                                origin.tree_root_paddr,
                                                origin.root_gen,
                                                origin.root_csum, NULL);
-    /* And every record in it decodes, of every kind: an extent record that
+    /* And no two extents of a file overlap, or the next mount would refuse the
+     * pool; and every record in it decodes, of every kind: an extent record that
      * does not is what marks a dataset damaged with its nodes whole, and
      * the clone would serve whichever does not. With both, a snapshot of a
      * damaged dataset clones as any other does (vote 182: recover from the
