@@ -63,6 +63,8 @@
 #include <stratum/super.h>
 #include <stratum/xor_filter.h>
 
+#include "free_map.h"
+
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -110,6 +112,7 @@ struct stm_alloc {
     stm_bdev       *bdev;           /* device underlying boot + tree I/O */
     stm_bootstrap  *boot;           /* internal node storage             */
     stm_btree   *tree;           /* data-area allocation tracker      */
+    stm_free_map *map;           /* where the free runs between them lie */
 
     /* P5-3c: pool-level device_id this alloc belongs to. Stamped into
      * the top 16 bits of every paddr returned by stm_alloc_reserve,
@@ -212,6 +215,7 @@ struct stm_alloc {
     unsigned        ref_fail_n;
     stm_status      ref_fail;
     uint64_t        accel_builds;
+    bool            map_untold;      /* a reserve is kept from the map */
 #endif
 };
 
@@ -291,6 +295,7 @@ typedef struct {
     uint64_t pending_blocks;
     uint64_t n_allocated;
     uint64_t n_pending;
+    uint64_t cursor, runs;      /* free runs in front of `cursor` */
     bool     saw_bad_entry;
 } stats_ctx;
 
@@ -298,13 +303,15 @@ static int stats_scan_cb(const void *key, size_t key_len,
                           const void *value, size_t value_len, void *ctx_)
 {
     stats_ctx *ctx = ctx_;
-    (void)key;
     if (key_len != 8 || value_len != 8) {
         ctx->saw_bad_entry = true;
         return 1;
     }
     uint32_t length = 0, refcount = 0;
     decode_val(value, &length, &refcount);
+    const uint64_t start = decode_key(key);
+    if (start > ctx->cursor) ctx->runs++;
+    ctx->cursor = start + length;
     if (refcount > 0) {
         ctx->allocated_blocks += length;
         ctx->n_allocated++;
@@ -317,10 +324,18 @@ static int stats_scan_cb(const void *key, size_t key_len,
 
 static void alloc_check_counters_locked(stm_alloc *a, const char *at)
 {
-    stats_ctx sc = { 0 };
+    stats_ctx sc = { .cursor = a->data_first_block };
     if (stm_btree_scan(a->tree, NULL, 0, NULL, 0, stats_scan_cb, &sc)
             != STM_OK || sc.saw_bad_entry)
         return;
+    uint64_t runs = 0;
+    if (stm_free_map_runs(a->map, &runs) != STM_OK) return;
+    if (sc.cursor <= a->data_last_block) sc.runs++;
+    if (sc.runs != runs) {
+        fprintf(stderr, "the map of the free runs drifted at a %s: %llu of them, tree %llu\n", at,
+                (unsigned long long)runs, (unsigned long long)sc.runs);
+        abort();
+    }
     if (sc.allocated_blocks == a->allocated_blocks &&
         sc.pending_blocks == a->pending_blocks &&
         sc.n_allocated == a->allocated_ranges &&
@@ -338,6 +353,13 @@ static void alloc_check_counters_locked(stm_alloc *a, const char *at)
             (unsigned long long)sc.pending_blocks,
             (unsigned long long)sc.n_pending);
     abort();
+}
+
+void stm_alloc_keep_reserves_from_the_map_for_test(stm_alloc *a)
+{
+    pthread_mutex_lock(&a->lock);
+    a->map_untold = true;
+    alloc_unlock(a);
 }
 
 stm_status stm_alloc_stats_scan_for_test(const stm_alloc *a,
@@ -611,6 +633,51 @@ stm_status stm_alloc_check_geometry(uint64_t layout_bytes,
 /* Lifecycle.                                                                 */
 /* ========================================================================= */
 
+typedef struct {
+    stm_free_map_range_fn fn;
+    void                 *ctx;
+    bool                  saw_bad_entry;
+} alloc_ranges_ctx;
+
+static int alloc_ranges_cb(const void *key, size_t key_len, const void *value, size_t value_len,
+                           void *ctx_)
+{
+    alloc_ranges_ctx *ctx = ctx_;
+    if (key_len != 8 || value_len != 8) {
+        ctx->saw_bad_entry = true;
+        return 1;
+    }
+    uint32_t length = 0, refcount = 0;
+    decode_val(value, &length, &refcount);
+    (void)refcount;   /* PENDING (refcount=0) entries still occupy space */
+    return ctx->fn(decode_key(key), length, ctx->ctx);
+}
+
+/* The tree's ranges, for the map of what is free between them. */
+static stm_status alloc_ranges(void *owner, uint64_t from, uint64_t to,
+                               stm_free_map_range_fn fn, void *ctx)
+{
+    const stm_alloc *a = owner;
+    uint8_t lo[8], hi[8];
+    encode_key(from, lo);
+    encode_key(to, hi);
+    alloc_ranges_ctx c = { .fn = fn, .ctx = ctx };
+    stm_status s = stm_btree_scan(a->tree, lo, 8, hi, 8, alloc_ranges_cb, &c);
+    return s == STM_OK && c.saw_bad_entry ? STM_ECORRUPT : s;
+}
+
+static int alloc_any_range_cb(uint64_t start, uint64_t len, void *any)
+{
+    (void)start;
+    (void)len;
+    *(bool *)any = true;
+    return 1;
+}
+
+/* A region of the map has 1,024 blocks at least: some hundred ranges are read again where one
+ * has changed. */
+#define MAP_REGION_BITS 10u
+
 static stm_alloc *alloc_new(stm_bdev *d,
                              uint64_t data_first, uint64_t data_last,
                              stm_bootstrap *boot)
@@ -654,8 +721,18 @@ static stm_alloc *alloc_new(stm_bdev *d,
         free(a);
         return NULL;
     }
+    stm_free_map *map = stm_free_map_new(data_first, data_last, MAP_REGION_BITS, alloc_ranges, a);
+    if (!map) {
+        stm_btree_free(pins);
+        stm_btree_free(tree);
+        pthread_mutex_destroy(&a->pub_lock);
+        pthread_mutex_destroy(&a->lock);
+        free(a);
+        return NULL;
+    }
     static _Atomic uint64_t next_serial = 1;
 
+    a->map               = map;
     a->boot              = boot;
     a->tree              = tree;
     a->pins              = pins;
@@ -885,8 +962,8 @@ static int alloc_pending_rebuild_cb(const void *key, size_t key_len,
      * length==0 LIVE (refcount>=1) entry fails the mount (STM_ECORRUPT) where
      * it was previously silently skipped. Fail-CLOSED improvement: a length==0
      * entry is genuinely corrupt (reserve rejects nblocks==0), and skipping it
-     * would leave reserve_scan_cb's cursor un-advanced -> a later reserve
-     * overlaps it -> data corruption. Refusing to mount is safer. */
+     * would let a later reserve take the blocks it stands on -> data
+     * corruption. Refusing to mount is safer. */
     if (length_blocks == 0) {
         ctx->err = STM_ECORRUPT;
         return 1;
@@ -1012,6 +1089,7 @@ stm_status stm_alloc_load(stm_alloc *a, const stm_tree_image_root *root)
 
     stm_btree_free(a->tree);
     a->tree = loaded;
+    stm_free_map_reset(a->map);
     pending_entries_free(a->pending_head);
     a->pending_head     = pending;
     a->pending_count    = n_pending;
@@ -1146,6 +1224,7 @@ void stm_alloc_close(stm_alloc *a)
         b = next;
     }
     accel_free(a);
+    stm_free_map_free(a->map);
     free(a->whole_starts);
     if (a->pins) stm_btree_free(a->pins);
     if (a->tree) stm_btree_free(a->tree);
@@ -1252,6 +1331,18 @@ static bool reserve_gap_from(reserve_ctx *ctx, uint64_t start, uint64_t len)
     return true;
 }
 
+/* Nothing found that fits: the first gap 1 block longer, if there is room for that block. */
+static void reserve_take_spare(reserve_ctx *ctx)
+{
+    if (ctx->found || !ctx->have_spare || ctx->room <= ctx->nblocks) return;
+    ctx->found       = true;
+    ctx->found_start = ctx->spare_start;
+    ctx->found_len   = ctx->nblocks + 1u;
+    ctx->found_whole = true;
+    ctx->cut         = ctx->spare_cut;
+}
+
+#ifdef STRATUM_BUILD_TESTING_HOOKS
 static int reserve_scan_cb(const void *key, size_t key_len,
                             const void *value, size_t value_len,
                             void *ctx_)
@@ -1279,6 +1370,30 @@ static int reserve_scan_cb(const void *key, size_t key_len,
     ctx->cursor = start + length;
     return 0;
 }
+
+/* What `ctx`, as it was before the search, finds by a walk over every range from the first one on:
+ * the same as the map found, or the program ends. */
+static void reserve_check_by_scan_locked(const stm_alloc *a, reserve_ctx ctx, const reserve_ctx *is)
+{
+    if (stm_btree_scan(a->tree, NULL, 0, NULL, 0, reserve_scan_cb, &ctx) != STM_OK) return;
+    if (!ctx.found && ctx.cursor <= ctx.data_last &&
+        reserve_gap_from(&ctx, ctx.cursor, ctx.data_last - ctx.cursor + 1u))
+        ctx.found = true;
+    reserve_take_spare(&ctx);
+    if (!ctx.saw_bad_entry && ctx.found == is->found &&
+        (!ctx.found || (ctx.found_start == is->found_start && ctx.found_len == is->found_len &&
+                        ctx.found_whole == is->found_whole && ctx.cut == is->cut)))
+        return;
+    fprintf(stderr, "a reserve of %s%llu from %llu: the map finds %llu+%llu, a scan %llu+%llu\n",
+            ctx.upto ? "up to " : "", (unsigned long long)ctx.nblocks,
+            (unsigned long long)ctx.from,
+            (unsigned long long)(is->found ? is->found_start : 0u),
+            (unsigned long long)(is->found ? is->found_len : 0u),
+            (unsigned long long)(ctx.found ? ctx.found_start : 0u),
+            (unsigned long long)(ctx.found ? ctx.found_len : 0u));
+    abort();
+}
+#endif
 
 static uint64_t alloc_free_locked(const stm_alloc *a)
 {
@@ -1315,26 +1430,57 @@ static uint64_t alloc_avail_locked(const stm_alloc *a)
     return alloc_room_locked(a, ALLOC_ORDINARY);
 }
 
-/* The first place of the data area that takes the request, or none. */
+/* The gaps that reserve_gap_fits takes: their length alone says it. An exact request takes one of its
+ * own length or of 2 blocks more. What takes up to so many takes any of 2 blocks, but one of 3 only
+ * with room for 3. */
+static stm_free_map_want reserve_want(const reserve_ctx *ctx)
+{
+    if (ctx->first_fit) return (stm_free_map_want){ .least = ctx->nblocks };
+    if (ctx->upto) return (stm_free_map_want){ .least = 2u, .skips = ctx->room <= 2u };
+    return (stm_free_map_want){ .least = ctx->nblocks, .skips = true };
+}
+
+/* The first gap from `at` on that has a wanted length, if there is one: taken, or remembered. */
+static stm_status reserve_look_locked(stm_alloc *a, reserve_ctx *ctx, uint64_t at,
+                                      stm_free_map_want want)
+{
+    stm_free_run gap;
+    stm_status s = stm_free_map_first(a->map, at, want, &gap);
+    if (s == STM_OK) ctx->found = reserve_gap_from(ctx, gap.start, gap.len);
+    return s == STM_ENOENT ? STM_OK : s;
+}
+
+/* The first place of the data area that takes the request, or none: the first gap from the start of
+ * the area on, or from ctx->from, that reserve_gap_from takes. The map says where the next one lies
+ * that is long enough, so what this costs does not grow with the number of ranges. */
 static stm_status reserve_find_locked(stm_alloc *a, reserve_ctx *ctx)
 {
-    stm_status s = stm_btree_scan(a->tree, NULL, 0, NULL, 0,
-                                      reserve_scan_cb, ctx);
-    if (s != STM_OK) return s;
-    if (ctx->saw_bad_entry) return STM_ECORRUPT;
-
-    /* The tail region [cursor, data_last + 1) is a gap like the others.
-     * cursor <= data_last is checked first, so the length cannot wrap. */
-    if (!ctx->found && ctx->cursor <= ctx->data_last &&
-        reserve_gap_from(ctx, ctx->cursor, ctx->data_last - ctx->cursor + 1u))
-        ctx->found = true;
-    if (!ctx->found && ctx->have_spare && ctx->room > ctx->nblocks) {
-        ctx->found       = true;
-        ctx->found_start = ctx->spare_start;
-        ctx->found_len   = ctx->nblocks + 1u;
-        ctx->found_whole = true;
-        ctx->cut         = ctx->spare_cut;
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    const reserve_ctx before = *ctx;
+#endif
+    uint64_t at = a->data_first_block;
+    stm_status s = STM_OK;
+    if (ctx->from > at) {
+        /* The gap that lies across it comes first. */
+        stm_free_run gap;
+        at = ctx->from;
+        s = stm_free_map_run_of(a->map, at, &gap);
+        if (s == STM_OK) {
+            ctx->found = reserve_gap_from(ctx, gap.start, gap.len);
+            at = gap.start + gap.len;
+        }
+        if (s == STM_ENOENT) s = STM_OK;
     }
+    if (s == STM_OK && !ctx->found) s = reserve_look_locked(a, ctx, at, reserve_want(ctx));
+    /* None of its length, nor any of 2 blocks more: what is as long as that or longer is 1 block
+     * longer. */
+    if (s == STM_OK && !ctx->found && !ctx->upto && !ctx->first_fit && !ctx->have_spare)
+        s = reserve_look_locked(a, ctx, at, (stm_free_map_want){ .least = ctx->nblocks + 1u });
+    if (s != STM_OK) return s;
+    reserve_take_spare(ctx);
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (!a->map_untold) reserve_check_by_scan_locked(a, before, ctx);
+#endif
     return STM_OK;
 }
 
@@ -1412,30 +1558,18 @@ static stm_status alloc_take_or_peek(stm_alloc *a, uint64_t nblocks,
         return STM_OK;
     }
 
-    /* Encode key first. R7b P2-1: the gap-finder promised a free slot
-     * at ctx.found_start. Defense-in-depth: verify no entry exists at
-     * that key before the upsert-style insert overwrites it. */
-    uint8_t key_buf[8];
-    uint8_t probe_buf[8];
-    size_t  probe_len = 0;
-    encode_key(ctx.found_start, key_buf);
-
-    s = stm_btree_lookup(a->tree, key_buf, 8,
-                             probe_buf, sizeof probe_buf, &probe_len);
-    if (s == STM_OK) {
-        /* Gap-finder produced a slot that already has an entry.
-         * Not a recoverable state — surface as corruption. */
-        alloc_unlock(a);
-        return STM_ECORRUPT;
-    }
-    if (s != STM_ENOENT) {
-        /* Any error other than "key absent" is a real I/O / format
-         * error; surface it. */
+    /* The map says that the place is free. The tree is asked too, for all of it: a block that is
+     * given out twice is data lost. */
+    bool taken = false;
+    s = alloc_ranges(a, ctx.found_start, ctx.found_start + ctx.found_len, alloc_any_range_cb, &taken);
+    if (s == STM_OK && taken) s = STM_ECORRUPT;
+    if (s != STM_OK) {
         alloc_unlock(a);
         return s;
     }
 
-    /* Safe to insert. */
+    uint8_t key_buf[8];
+    encode_key(ctx.found_start, key_buf);
     uint8_t val_buf[8];
     encode_val((uint32_t)ctx.found_len, 1u, val_buf);
 
@@ -1444,6 +1578,10 @@ static stm_status alloc_take_or_peek(stm_alloc *a, uint64_t nblocks,
         alloc_unlock(a);
         return s;
     }
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (!a->map_untold)
+#endif
+    stm_free_map_taken(a->map, ctx.found_start, ctx.found_len);
     a->allocated_blocks += ctx.found_len;   /* new refcount=1 range enters allocated */
     a->allocated_ranges += 1;
     if (cls == ALLOC_DRAIN) a->drain_inflight += ctx.found_len;
@@ -1584,19 +1722,10 @@ static stm_status alloc_block_taken_locked(stm_alloc *a, uint64_t b,
                                            bool *out)
 {
     *out = false;
-    stm_status s = accel_ensure_fresh_locked(a);
-    if (s != STM_OK) return s;
-    if (a->accel_count == 0u) return STM_OK;
-    size_t r = stm_sdarray_rank(a->accel_sda, b);
-    size_t idx;
-    if (r < a->accel_count && stm_sdarray_select(a->accel_sda, r) == b)
-        idx = r;
-    else if (r > 0u)
-        idx = r - 1u;
-    else
-        return STM_OK;
-    uint64_t start = stm_sdarray_select(a->accel_sda, idx);
-    *out = b < start + (uint64_t)a->accel_lengths[idx];
+    stm_free_run gap;
+    stm_status s = stm_free_map_run_of(a->map, b, &gap);
+    if (s != STM_ENOENT) return s;
+    *out = true;
     return STM_OK;
 }
 
@@ -1653,6 +1782,7 @@ static stm_status alloc_unreserve(stm_alloc *a, uint64_t paddr, bool drain,
         alloc_unlock(a);
         return s;
     }
+    stm_free_map_given(a->map, start, length);
     /* One again with the front it was cut from, unless that was taken since: then
      * the run admitted for the cut is used. */
     if (cut && !left) {
@@ -2256,6 +2386,7 @@ static stm_status alloc_sweep_locked(stm_alloc *a, uint64_t committed_gen,
             if (s == STM_ENOENT) s = STM_OK;
             if (s != STM_OK) { full = true; break; }  /* the list still has it */
             stm_tree_image_touch(&a->image, key_buf);
+            stm_free_map_given(a->map, e->start_block, e->length_blocks);
             *link = e->next;
             a->pending_count--;
             a->pending_blocks -= e->length_blocks;
@@ -2599,35 +2730,13 @@ stm_status stm_alloc_is_allocated(const stm_alloc *a, uint64_t paddr,
     return STM_OK;
 }
 
-typedef struct {
-    uint64_t cursor, runs;
-} alloc_runs_ctx;
-
-static int alloc_runs_cb(const void *k, size_t klen, const void *v,
-                         size_t vlen, void *ctx_)
-{
-    alloc_runs_ctx *ctx = ctx_;
-    if (klen != 8 || vlen != 8) return 1;
-    uint64_t start = decode_key(k);
-    uint32_t length = 0, refcount = 0;
-    decode_val(v, &length, &refcount);
-    if (start > ctx->cursor) ctx->runs++;
-    if (start + length > ctx->cursor) ctx->cursor = start + length;
-    return 0;
-}
-
 stm_status stm_alloc_free_runs(stm_alloc *a, uint64_t *out_n)
 {
     if (!a || !out_n) return STM_EINVAL;
     pthread_mutex_lock(&a->lock);
-    alloc_runs_ctx ctx = { .cursor = a->data_first_block };
-    stm_status s = stm_btree_scan(a->tree, NULL, 0, NULL, 0,
-                                     alloc_runs_cb, &ctx);
-    if (s == STM_OK && ctx.cursor <= a->data_last_block) ctx.runs++;
+    stm_status s = stm_free_map_runs(a->map, out_n);
     alloc_unlock(a);
-    if (s != STM_OK) return s;
-    *out_n = ctx.runs;
-    return STM_OK;
+    return s;
 }
 
 stm_status stm_alloc_measure(stm_alloc *a, stm_tree_image_size *out,

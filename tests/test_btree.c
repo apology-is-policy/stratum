@@ -342,6 +342,116 @@ STM_TEST(btree_internal_split_partitions_buffered_messages) {
     }
 }
 
+enum { RANGE_KEYS = 400 };
+
+typedef struct {
+    bool     there[RANGE_KEYS];
+    uint8_t  value[RANGE_KEYS];
+    uint64_t next;              /* no key from here on has been seen */
+    int      wrong;
+} range_model;
+
+static uint64_t range_next(const range_model *m, uint64_t k)
+{
+    while (k < RANGE_KEYS && !m->there[k]) k++;
+    return k;
+}
+
+static int range_cb(const void *k, size_t kl, const void *v, size_t vl, void *arg)
+{
+    range_model *m = arg;
+    const uint64_t key = kl == 8 ? dec_be64(k) : RANGE_KEYS;
+    if (key >= RANGE_KEYS || key != range_next(m, m->next) || vl != 1 ||
+        *(const uint8_t *)v != m->value[key]) {
+        m->wrong++;
+        return 1;
+    }
+    m->next = key + 1u;
+    return 0;
+}
+
+static void range_scan(const stm_btree *t, range_model *m, uint64_t lo, uint64_t hi)
+{
+    uint8_t lb[8], hb[8];
+    if (hi > RANGE_KEYS) hi = RANGE_KEYS;
+    enc_be64(lo, lb);
+    enc_be64(hi, hb);
+    m->next = lo;
+    STM_ASSERT_OK(stm_btree_scan(t, lb, 8, hb, 8, range_cb, m));
+    STM_ASSERT_EQ(m->wrong, 0);
+    STM_ASSERT_TRUE(range_next(m, m->next) >= hi);
+    STM_ASSERT_TRUE(m->next <= hi || m->next == lo);
+}
+
+/* A scan of a range between inserts and deletes hands on what the range holds, whatever waits in
+ * the buffers beside it, and the scans after it too. */
+STM_TEST(btree_a_scan_of_a_range_sees_all_of_it) {
+    static const uint32_t entries[] = { 4, 6, 16 }, messages[] = { 1, 3, 9 };
+    uint32_t x = 99u;
+    for (size_t e = 0; e < 3; e++)
+        for (size_t b = 0; b < 3; b++) {
+            range_model m = {0};
+            stm_btree *t = make_tree_of(entries[e], messages[b]);
+            STM_ASSERT(t != NULL);
+            for (unsigned i = 0; i < 6000u; i++) {
+                x = x * 1103515245u + 12345u;
+                const uint64_t k = (x >> 12) % RANGE_KEYS;
+                uint8_t kb[8];
+                const uint8_t v = (uint8_t)i;
+                enc_be64(k, kb);
+                if ((x >> 8) % 8u < (i / 1000u % 2u != 0u ? 5u : 2u)) {
+                    STM_ASSERT_EQ(stm_btree_delete(t, kb, 8), m.there[k] ? STM_OK : STM_ENOENT);
+                    m.there[k] = false;
+                } else {
+                    STM_ASSERT_OK(stm_btree_insert(t, kb, 8, &v, 1));
+                    m.there[k] = true;
+                    m.value[k] = v;
+                }
+                if (i % 3u != 0u) continue;
+                x = x * 1103515245u + 12345u;
+                const uint64_t lo = (x >> 12) % RANGE_KEYS;
+                range_scan(t, &m, lo, lo + (x >> 22) % 50u);
+                if (i % 300u == 0u) range_scan(t, &m, 0u, RANGE_KEYS);
+            }
+            stm_btree_free(t);
+        }
+}
+
+/* What such a scan costs is the range's: the messages that wait in a node beside it stay where they
+ * are. Moving one takes memory, so the next scan that meets them asks for some. */
+STM_TEST(btree_a_scan_of_a_range_leaves_the_rest_alone) {
+    range_model m = {0};
+    stm_btree *t = make_tree_of(4, 9);
+    STM_ASSERT(t != NULL);
+    const uint8_t v = 1u;
+    uint8_t kb[8];
+    for (uint64_t k = 0; k < RANGE_KEYS; k += 2u) {
+        enc_be64(k, kb);
+        STM_ASSERT_OK(stm_btree_insert(t, kb, 8, &v, 1));
+        m.there[k] = true;
+        m.value[k] = v;
+    }
+    range_scan(t, &m, 0u, RANGE_KEYS);
+    for (uint64_t k = 201u; k < 209u; k += 2u) {
+        enc_be64(k, kb);
+        STM_ASSERT_OK(stm_btree_insert(t, kb, 8, &v, 1));
+        m.there[k] = true;
+        m.value[k] = v;
+    }
+    /* The first one empties the root, over which every way leads. */
+    range_scan(t, &m, 10u, 20u);
+    uint64_t was = stm_btree_allocations_for_test();
+    range_scan(t, &m, 10u, 20u);
+    range_scan(t, &m, 380u, 390u);
+    STM_ASSERT_EQ(stm_btree_allocations_for_test(), was);
+    range_scan(t, &m, 195u, 215u);
+    STM_ASSERT_TRUE(stm_btree_allocations_for_test() > was);
+    was = stm_btree_allocations_for_test();
+    range_scan(t, &m, 0u, RANGE_KEYS);
+    STM_ASSERT_EQ(stm_btree_allocations_for_test(), was);
+    stm_btree_free(t);
+}
+
 enum { REFUSE_KEYS = 40, REFUSE_OPS = 160 };
 
 typedef struct {

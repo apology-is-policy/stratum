@@ -87,6 +87,7 @@ stm_add_test(test_btree_store test_btree_store.c)
 stm_add_test(test_btree_engine test_btree_engine.c)
 set_tests_properties(test_btree_engine PROPERTIES TIMEOUT 300)   # 38 s under TSan alone
 stm_add_test(test_metakey    test_metakey.c)
+stm_add_test(test_free_map   test_free_map.c)
 stm_add_test(test_alloc      test_alloc.c)
 stm_add_test(test_alloc_roots test_alloc_roots.c)
 stm_add_test(test_sync       test_sync.c)
