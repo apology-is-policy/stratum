@@ -711,8 +711,9 @@ quorum.tla across retries.
 - **Linear gap-scan reserve** is O(n) in the number of tree entries.
   Fine for MVP; the succinct-bitmap accelerator (chunk 4c) handles
   the common "is this block allocated" query in O(log n), but
-  `reserve` itself is still a walk. Measured acceptable up to ~10^6
-  allocated ranges.
+  `reserve` itself is still a walk: about 9 ns an entry on GitHub's Linux
+  machines, so 0.9 ms for each reserve at 100,000 allocated ranges
+  (PRODUCTION-PLAN, T3.8).
 - **Bootstrap size is frozen at format time.** Growing the
   bootstrap pool later would require an on-disk migration path;
   not planned.

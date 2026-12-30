@@ -1040,7 +1040,7 @@ stm_status stm_dataset_index_scan_engine_range_salvage_at(
                                        const void *lo_key, size_t lo_key_len,
                                        const void *hi_key, size_t hi_key_len,
                                        stm_btree_engine_iter_cb cb,
-                                       stm_btree_engine_unreadable_cb on_bad,
+                                       stm_btree_engine_unscanned_cb on_bad,
                                        void *cb_ctx);
 
 /*

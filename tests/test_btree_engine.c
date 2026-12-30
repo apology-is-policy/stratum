@@ -84,6 +84,8 @@ typedef struct {
     stm_status read_fail;
     uint32_t   read_fail_left;
     uint32_t   read_skip;
+
+    uint64_t   reuse;           /* what the next reserve gives, or 0 for a new one */
 } memstore;
 
 static void memstore_init(memstore *ms)
@@ -111,6 +113,11 @@ static uint8_t *memstore_buf(memstore *ms, uint64_t paddr)
 static stm_status memstore_reserve(void *ctx, uint64_t *out_paddr)
 {
     memstore *ms = ctx;
+    if (ms->reuse) {
+        *out_paddr = ms->reuse;
+        ms->reuse = 0;
+        return STM_OK;
+    }
     if (ms->n == ms->cap) {
         size_t nc = ms->cap ? ms->cap * 2 : 16;
         uint8_t **p = realloc(ms->slots, nc * sizeof *p);
@@ -5318,6 +5325,262 @@ STM_TEST(engine_trylocked_forms_answer_busy_only_while_serial_mu_is_held) {
 
 /* The trylocked scan's leg goes on after the last key its wait-free leg
  * delivered, under the caller's one pin: each key once, in order. */
+static int dz_stops_at_damage(uint64_t paddr, const stm_btree_engine_keys *of, stm_status why,
+                              void *ctx)
+{
+    (void)paddr; (void)of; (void)why; (void)ctx;
+    return 1;
+}
+
+/* Keys so long that a node has room for few, and a small tree has three levels. */
+enum { DZ_LONG = 240 };
+typedef struct {
+    uint64_t node[512];
+    size_t   n;
+    uint64_t gone;              /* the one that does not read */
+    unsigned told;
+    uint32_t from, to;          /* the keys that it may have, by their numbers */
+    uint32_t given, next;       /* so many pairs, and the last one's number plus one */
+    bool     in_order, in_of;
+} dz_lost;
+
+static int dz_note_node(uint64_t paddr, void *ctx)
+{
+    dz_lost *l = ctx;
+    STM_ASSERT_TRUE(l->n < sizeof l->node / sizeof l->node[0]);
+    l->node[l->n++] = paddr;
+    return 0;
+}
+
+static uint32_t dz_number(const void *k, size_t klen)
+{
+    char s[16] = { 0 };
+    STM_ASSERT_EQ(klen, (size_t)DZ_LONG);
+    memcpy(s, k, 13);
+    return (uint32_t)strtoul(s + 8, NULL, 10);
+}
+
+static int dz_lost_cb(const void *k, size_t klen, const void *v, size_t vlen, void *ctx)
+{
+    (void)v; (void)vlen;
+    dz_lost *l = ctx;
+    const uint32_t i = dz_number(k, klen);
+    if (i < l->next) l->in_order = false;
+    if (l->told != 0u && i >= l->from && i < l->to) l->in_of = true;
+    l->next = i + 1u;
+    l->given++;
+    return 0;
+}
+
+static int dz_lost_bad(uint64_t paddr, const stm_btree_engine_keys *of, stm_status why, void *ctx)
+{
+    dz_lost *l = ctx;
+    STM_ASSERT_EQ(paddr, l->gone);
+    STM_ASSERT_TRUE(why != STM_OK);
+    l->told++;
+    l->from = of->from ? dz_number(of->from, of->from_len) : 0u;
+    l->to = of->to ? dz_number(of->to, of->to_len) : UINT32_MAX;
+    /* All before it were given, and the first that is missing begins it. */
+    STM_ASSERT_EQ(l->from, l->next);
+    return 0;
+}
+
+/* Whichever node of a tree of three levels does not read, it is told once, with the keys that
+ * are missing: the ones of the level above count where the node is the first or the last there. */
+STM_TEST(engine_a_salvage_scan_says_which_keys_are_missing) {
+    enum { KEYS = 2000 };
+    memstore ms; memstore_init(&ms);
+    stm_btree_crypt_ctx cx = test_cx();
+    stm_btree_engine *eng = NULL;
+    STM_ASSERT_OK(stm_btree_engine_create(&g_memstore_vt, &ms, &cx, 0, &eng));
+    for (uint32_t i = 0; i < KEYS; i++) {
+        char k[DZ_LONG], v[700];
+        memset(k, 'k', sizeof k);
+        memset(v, 'v', sizeof v);
+        STM_ASSERT_EQ(snprintf(k, sizeof k, "be9-key-%05u", i), 13);
+        k[13] = 'k';
+        STM_ASSERT_OK(stm_btree_engine_insert(eng, k, sizeof k, v, sizeof v));
+    }
+    uint64_t rp = 0;
+    uint8_t rc[32];
+    STM_ASSERT_OK(stm_btree_engine_commit(eng, 1, &rp, rc));
+    static dz_lost l;
+    memset(&l, 0, sizeof l);
+    STM_ASSERT_OK(stm_btree_engine_walk_paddrs(eng, dz_note_node, &l));
+    stm_btree_engine_destroy(eng);
+    STM_ASSERT_EQ(l.node[0], rp);
+
+    unsigned inner = 0, first = 0, last = 0;
+    for (size_t i = 0; i < l.n; i++) {
+        uint8_t was[STM_BTREE_ENGINE_NODE_SIZE];
+        uint8_t *slot = ms.slots[l.node[i] - 1u];
+        memcpy(was, slot, sizeof was);
+        memset(slot, 0x5a, sizeof was);
+        l.gone = l.node[i];
+        l.told = 0;
+        l.given = l.next = 0;
+        l.in_order = true;
+        l.in_of = false;
+        STM_ASSERT_OK(stm_btree_engine_open(&g_memstore_vt, &ms, &cx, 0, rp, 1, rc, &eng));
+        STM_ASSERT_OK(stm_btree_engine_scan_range_salvage(eng, "be9-key-", 8, "be9-key-:", 9,
+                                                          dz_lost_cb, dz_lost_bad, &l));
+        stm_btree_engine_destroy(eng);
+        memcpy(slot, was, sizeof was);
+        STM_ASSERT_EQ(l.told, 1u);
+        STM_ASSERT_TRUE(l.in_order && !l.in_of && l.from < l.to);
+        const uint32_t missing = (l.to < KEYS ? l.to : KEYS) - l.from;
+        STM_ASSERT_EQ(l.given + missing, (uint32_t)KEYS);
+        inner += missing > 100u;
+        first += l.from == 0u;
+        last += l.to == UINT32_MAX;
+    }
+    STM_ASSERT_TRUE(inner >= 3u);               /* the root and two below it */
+    STM_ASSERT_EQ(first, 3u);
+    STM_ASSERT_EQ(last, 3u);
+    memstore_destroy(&ms);
+}
+
+/* The salvage scan has no wait-free try: with serial_mu held elsewhere it gives nothing and
+ * answers STM_EBUSY, and does not wait. */
+STM_TEST(engine_a_trylocked_salvage_scan_waits_for_nobody) {
+    memstore ms; memstore_init(&ms);
+    stm_btree_crypt_ctx cx = test_cx();
+    stm_btree_engine *eng = NULL;
+    STM_ASSERT_OK(stm_btree_engine_create(&g_memstore_vt, &ms, &cx, 0, &eng));
+    be9_build_tree(eng, 1000u, 1);
+    dz_scan sc = { .in_order = true };
+    pthread_mutex_lock(&eng->serial_mu);
+    const stm_status held = stm_btree_engine_scan_range_salvage_or_trylock(
+        eng, "be9-key-00000", 13, "be9-key-00099", 13, dz_scan_cb, dz_stops_at_damage, &sc);
+    pthread_mutex_unlock(&eng->serial_mu);
+    STM_ASSERT_ERR(held, STM_EBUSY);
+    STM_ASSERT_EQ(sc.n, 0u);
+    STM_ASSERT_OK(stm_btree_engine_scan_range_salvage_or_trylock(
+        eng, "be9-key-00000", 13, "be9-key-00099", 13, dz_scan_cb, dz_stops_at_damage, &sc));
+    STM_ASSERT_EQ(sc.n, 100u);
+    STM_ASSERT_TRUE(sc.in_order);
+    STM_ASSERT_ERR(stm_btree_engine_scan_range_salvage_or_trylock(
+        eng, "be9-key-00000", 13, "be9-key-00099", 13, dz_scan_cb, NULL, &sc), STM_EINVAL);
+    stm_btree_engine_destroy(eng);
+    memstore_destroy(&ms);
+}
+
+/* It takes the last answer of a node that did not read, of the last eight such: they are read
+ * again when that has grown old, when the store is asked for its word, or when more than eight
+ * have not read. No other scan does, and none of a tree that goes past what does not read. */
+static int dz_passes(uint64_t paddr, const stm_btree_engine_keys *of, stm_status why, void *ctx)
+{
+    (void)paddr; (void)of; (void)why;
+    ++*(unsigned *)ctx;
+    return 0;
+}
+static int dz_takes(const void *k, size_t kl, const void *v, size_t vl, void *ctx)
+{
+    (void)k; (void)kl; (void)v; (void)vl; (void)ctx;
+    return 0;
+}
+
+STM_TEST(engine_a_trylocked_salvage_scan_reads_no_damaged_node_twice) {
+    memstore ms; memstore_init(&ms);
+    stm_btree_crypt_ctx cx = test_cx();
+    stm_btree_engine *eng = NULL;
+    STM_ASSERT_OK(stm_btree_engine_create(&g_memstore_vt, &ms, &cx, 0, &eng));
+    for (uint32_t i = 0; i < 1000u; i++) {
+        char k[DZ_LONG], v[700];
+        memset(k, 'k', sizeof k);
+        memset(v, 'v', sizeof v);
+        STM_ASSERT_EQ(snprintf(k, sizeof k, "be9-key-%05u", i), 13);
+        k[13] = 'k';
+        STM_ASSERT_OK(stm_btree_engine_insert(eng, k, sizeof k, v, sizeof v));
+    }
+    uint64_t rp = 0;
+    uint8_t rc[32];
+    STM_ASSERT_OK(stm_btree_engine_commit(eng, 1, &rp, rc));
+    static dz_lost l;
+    memset(&l, 0, sizeof l);
+    STM_ASSERT_OK(stm_btree_engine_walk_paddrs(eng, dz_note_node, &l));
+    stm_btree_engine_destroy(eng);
+    STM_ASSERT_TRUE(l.n > 20u && l.node[0] == rp);
+    /* Nine leaves: a node that is junk alone and hides few keys. */
+    size_t leaves = 0;
+    for (size_t i = 1; i < l.n && leaves < 9u; i++) {
+        uint8_t *slot = ms.slots[l.node[i] - 1u];
+        static uint8_t node_was[STM_BTREE_ENGINE_NODE_SIZE];
+        memcpy(node_was, slot, sizeof node_was);
+        memset(slot, 0x5a, sizeof node_was);
+        l.gone = l.node[i];
+        l.told = 0;
+        l.given = l.next = 0;
+        STM_ASSERT_OK(stm_btree_engine_open(&g_memstore_vt, &ms, &cx, 0, rp, 1, rc, &eng));
+        STM_ASSERT_OK(stm_btree_engine_scan_range_salvage(eng, "be9-key-", 8, "be9-key-:", 9,
+                                                          dz_lost_cb, dz_lost_bad, &l));
+        stm_btree_engine_destroy(eng);
+        memcpy(slot, node_was, sizeof node_was);
+        if (l.given + 100u > 1000u) l.node[++leaves] = l.gone;
+    }
+    STM_ASSERT_EQ(leaves, 9u);
+    static uint8_t was[9][STM_BTREE_ENGINE_NODE_SIZE];
+#define DZ_SAY(which, junk) do { uint8_t *slot = ms.slots[l.node[(which)] - 1u]; \
+        if (junk) { memcpy(was[(which) - 1u], slot, sizeof was[0]); memset(slot, 0x5a, sizeof was[0]); } \
+        else memcpy(slot, was[(which) - 1u], sizeof was[0]); } while (0)
+#define DZ_BAD(scan, want) do { unsigned bad = 0; \
+        STM_ASSERT_OK(scan(eng, "be9-key-", 8, "be9-key-:", 9, dz_takes, dz_passes, &bad)); \
+        STM_ASSERT_EQ(bad, (unsigned)(want)); } while (0)
+    for (size_t gone = 8; gone <= 9u; gone++) {
+        STM_ASSERT_OK(stm_btree_engine_open(&g_memstore_vt, &ms, &cx, 0, rp, 1, rc, &eng));
+        for (size_t i = 1; i <= gone; i++) DZ_SAY(i, true);
+        DZ_BAD(stm_btree_engine_scan_range_salvage_or_trylock, gone);
+        for (size_t i = 1; i <= gone; i++) DZ_SAY(i, false);
+        /* Nine take each other's places in turn, so the first is read, and reads. */
+        DZ_BAD(stm_btree_engine_scan_range_salvage_or_trylock, 8u);
+        DZ_BAD(stm_btree_engine_scan_range_salvage_or_trylock, 8u);
+        STM_ASSERT_TRUE(!stm_btree_engine_asks_again(eng, STM_ENOMEM));
+        DZ_BAD(stm_btree_engine_scan_range_salvage_or_trylock, 8u);
+        if (gone == 8u) {
+            STM_ASSERT_TRUE(stm_btree_engine_asks_again(eng, STM_EBADTAG));
+            DZ_BAD(stm_btree_engine_scan_range_salvage_or_trylock, 0u);
+        } else {
+            stm_btree_engine_set_unread_kept_for_test(0);
+            DZ_BAD(stm_btree_engine_scan_range_salvage_or_trylock, 0u);
+            stm_btree_engine_set_unread_kept_for_test(UINT64_MAX);
+        }
+        stm_btree_engine_destroy(eng);
+    }
+    /* The scan that waits reads what is there. */
+    STM_ASSERT_OK(stm_btree_engine_open(&g_memstore_vt, &ms, &cx, 0, rp, 1, rc, &eng));
+    DZ_SAY(1, true);
+    DZ_BAD(stm_btree_engine_scan_range_salvage_or_trylock, 1u);
+    DZ_BAD(stm_btree_engine_scan_range_salvage, 1u);
+    DZ_SAY(1, false);
+    DZ_BAD(stm_btree_engine_scan_range_salvage, 0u);
+    DZ_BAD(stm_btree_engine_scan_range_salvage_or_trylock, 0u);
+    stm_btree_engine_destroy(eng);
+    /* The place of a node that did not read once has another since, which nobody has read. */
+    STM_ASSERT_OK(stm_btree_engine_open(&g_memstore_vt, &ms, &cx, 0, rp, 1, rc, &eng));
+    DZ_SAY(1, true);
+    DZ_BAD(stm_btree_engine_scan_range_salvage_or_trylock, 1u);
+    DZ_SAY(1, false);
+    char k[DZ_LONG];
+    memset(k, 'k', sizeof k);
+    STM_ASSERT_EQ(snprintf(k, sizeof k, "be9-key-%05u", 999u), 13);
+    k[13] = 'k';
+    STM_ASSERT_OK(stm_btree_engine_insert(eng, k, sizeof k, "two", 3));
+    ms.reuse = l.node[1];
+    STM_ASSERT_OK(stm_btree_engine_commit(eng, 2, &rp, rc));
+    STM_ASSERT_EQ(ms.reuse, 0u);
+    STM_ASSERT_OK(stm_btree_engine_insert(eng, k, sizeof k, "three", 5));
+    ms.fail_after = 0;
+    STM_ASSERT_ERR(stm_btree_engine_commit(eng, 3, &rp, rc), STM_EBACKEND);     /* nothing is in memory */
+    unsigned bad = 0;
+    STM_ASSERT_OK(stm_btree_engine_scan_range_salvage_or_trylock(eng, k, sizeof k, k, sizeof k,
+                                                                 dz_takes, dz_passes, &bad));
+    STM_ASSERT_EQ(bad, 0u);
+    stm_btree_engine_destroy(eng);
+#undef DZ_SAY
+#undef DZ_BAD
+    memstore_destroy(&ms);
+}
+
 STM_TEST(engine_scan_range_or_trylock_resumes_after_the_last_key_given) {
     STM_ASSERT_OK(stm_ebr_init());
     stm_ebr_thread *me = stm_ebr_register();

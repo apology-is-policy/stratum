@@ -326,8 +326,12 @@ stm_status stm_fs_free(stm_fs *fs, uint64_t paddr, uint64_t free_gen);
  * else). So is one whose cover meets records off
  * the block grid (which only a crafted stream received before they were
  * refused can make) where it cannot rewrite them: a split point or a
- * cover past 4 x recordsize. Only a failure that is one of the file's own
- * records drops a run: one of the pool's metadata (an index node, the
+ * cover past 4 x recordsize. So is one over a range of which a node of the
+ * tree that may hold the file's records there is damaged, at two readings
+ * more, on a device that reads its labels (stm_extent_range_is_lost): the
+ * old bytes stay where they are, for whoever reads the node again. Only a
+ * failure that is one of the file's own records or of such a node drops a
+ * run: one of other metadata (another tree's node, the
  * allocator, the keyschema's state on the write side), a device write or
  * flush, a device read error other than EIO, EIO from a device that
  * reads none of its labels (it is down), STM_ENOSPC or STM_ENOMEM
@@ -1820,7 +1824,14 @@ stm_status stm_fs_provision_corvus_dataset(stm_fs *fs, uint64_t parent_id,
  * origin_snap_id / bad name / zero parent_id. STM_ENOENT if origin
  * snap is not PRESENT OR parent dataset is not PRESENT.
  * STM_EEXIST on sibling-name collision. STM_ENOTSUPPORTED for a
- * user-sealed origin. Errors propagate from
+ * user-sealed origin. STM_ECORRUPT, and STM_EBADTAG or STM_EIO, where the
+ * snapshot's tree does not read; STM_ECORRUPT too where the next mount that
+ * writes would refuse the pool with that tree live, or lose what it names
+ * (stm_sync_may_go_live): two of its extents overlap; a block that it names
+ * belongs to another write, in it, in a live tree or on a snapshot's list, or to
+ * none; a chunk is gone. STM_EIO too where a live tree or a list does not read
+ * now. All of that is asked before anything is made, and reads every live tree
+ * and every list once. Errors propagate from
  * `stm_snapshot_hold`, `stm_dataset_create_clone`,
  * `stm_dataset_index_set_engine_root`, `stm_sync_add_dataset_key` and
  * `stm_sync_dataset_key_user_sealed`.
@@ -2411,7 +2422,9 @@ const stm_extent_conflicts *stm_fs_conflicts(const stm_fs *fs);
  * with the fs NOT wedged, a true no-op that leaves the caller's un-committed
  * writes intact. Then drain every dirty buffer and commit: from here what was
  * written is durable, and a refusal or crash before the swap's commit leaves
- * the dataset as if the caller had committed. Then swap the dataset entry's
+ * the dataset as if the caller had committed. Then ask whether the snapshot's
+ * tree may be live in place of the dataset's own (stm_sync_may_go_live), of what
+ * the drain has left. Then swap the dataset entry's
  * triple to the snapshot's, set each view block's count, reclaim what only
  * the old tree and the lists held, clear the target's lists, delete every
  * newer snapshot of the dataset, and commit. After return the dataset reads
@@ -2449,7 +2462,9 @@ const stm_extent_conflicts *stm_fs_conflicts(const stm_fs *fs);
  * STM_ECOMPROMISED (marked + not forced), STM_EBUSY (a newer snapshot this
  * rollback would destroy is held or cloned), STM_EWEDGED, STM_EROFS, and
  * any error reading the snapshot tree's debt with its verify. After the
- * first commit: STM_ENOSPC when the second commit cannot keep the deletes'
+ * first commit: STM_ECORRUPT where the snapshot's tree may not be made live
+ * (stm_sync_may_go_live), STM_EIO where that cannot be answered now;
+ * STM_ENOSPC when the second commit cannot keep the deletes'
  * reserve priced on the restored tree, even after a pressure commit (the
  * dataset is as if the caller had committed). A post-swap commit failure is
  * crash-equivalent and wedges the fs (R154 Q2).
