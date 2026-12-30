@@ -1115,6 +1115,24 @@ index, sync's read and scrub paths), use the trylocked form and go
 again after `stm_btree_engine_backoff` while it answers `STM_EBUSY`.
 No caller bounds its tries: each waits on the sealer's progress.
 
+### A scan past a node that does not read
+
+`stm_btree_engine_scan_range_salvage` gives every pair of the range that reads. A node
+that does not is put to `on_bad` with the status of its read and the keys that it may
+have: from the pivot in front of it up to the one behind it, each the narrowest of all
+nodes above (`eng_salvage_under`), and no bound where there is none. If `on_bad` passes the
+node over, the messages that wait above it for its keys are applied all the same: they are
+newer than anything under it, so an insert among them is its key's pair. So a caller knows
+what it has not seen: a key in that range that no message gave, and no other. It is a
+serial op; `stm_btree_engine_scan_range_salvage_or_trylock` only tries `serial_mu`, for a
+caller that may not wait. Salvage scans are what a destroy of a damaged dataset
+(12-dataset.md) and the lookups in the extent index (14-extent.md) use.
+Its caller holds locks that the tree's writers wait for, so it puts a node that was
+damaged when it read it last to `on_bad` unread for ten seconds (`unread_why`: the
+last eight such nodes, by address and generation, unless one is in memory).
+`stm_btree_engine_asks_again` ends that at once and says, by the store's `ask_again`,
+whether a failure is the node's own or its device's.
+
 ### A tree with a node that does not read
 
 A commit reads nodes no op asked for: the neighbour of a child that has become low, to see
@@ -1604,7 +1622,7 @@ it is pinned by tests, not a `btree.tla`-class invariant.
 
 ## Tests
 
-`tests/test_btree_engine.c` — 91 cases (47 9.6 + 4 9.8-LF-1 +
+`tests/test_btree_engine.c` — 162 cases (among them 47 9.6 + 4 9.8-LF-1 +
 6 9.8-LF-2 + 14 9.8-BE chunks 7-8 + 11 9.8-BE-prepend chunk 9 incl.
 the R174 failure arms + the load_root race regression + 1
 engine-retire chunk 9b + 1 clone-arm write-fault sweep chunk 11 +

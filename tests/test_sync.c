@@ -2701,11 +2701,19 @@ STM_TEST(sync_a_change_reads_the_records_it_drops) {
         const uint64_t was = stm_extent_lookup_visits_for_test();
         STM_ASSERT_OK(stm_sync_write_extent(s, 1u, 7u, (i * 37u % RECORDS) * sizeof buf,
                                             buf, sizeof buf));
-        STM_ASSERT_TRUE(read >= 2u);
-        STM_ASSERT_TRUE(read <= 4u);
-        /* A lookup's reads go by a count of their own: 33 of one block each. */
+        /* The lookup hands out the one that covers the range, and nothing is walked for it.
+         * Its reads go by a count of their own: 33 of one block each. */
+        STM_ASSERT_EQ(read, 0u);
+        STM_ASSERT_TRUE(stm_extent_lookup_visits_for_test() - was >= 2u);
         STM_ASSERT_TRUE(stm_extent_lookup_visits_for_test() - was <= 2u * 33u);
     }
+    /* Over two of them it reads the two. */
+    uint8_t two[2u * sizeof buf];
+    memset(two, 't', sizeof two);
+    read = 0;
+    STM_ASSERT_OK(stm_sync_write_extent(s, 1u, 7u, 100u * sizeof buf, two, sizeof two));
+    STM_ASSERT_TRUE(read >= 4u);
+    STM_ASSERT_TRUE(read <= 8u);
     read = 0;
     STM_ASSERT_OK(stm_sync_truncate(s, 1u, 7u, (RECORDS - 2u) * sizeof buf, NULL));
     STM_ASSERT_TRUE(read >= 2u);

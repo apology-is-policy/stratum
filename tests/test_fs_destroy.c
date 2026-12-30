@@ -464,7 +464,7 @@ STM_TEST(fs_destroy_of_a_clone_frees_only_what_the_clone_wrote)
         se.root_csum, ds_collect, &vnodes));
     STM_ASSERT_OK(stm_extent_index_collect_engine_data_paddrs_at(
         stm_sync_extent_index(s), se.dataset_id, se.tree_root_paddr, se.root_gen,
-        se.root_csum, ds_collect, &vrecs.hot));
+        se.root_csum, 0u, ds_collect, &vrecs.hot));
     ds_unique(&cnodes);
     ds_unique(&vnodes);
     size_t own_nodes = 0, shared_nodes = 0;

@@ -2048,12 +2048,12 @@ STM_TEST(snap_dead_tree_refuses_an_entry_that_cannot_be) {
     }
 }
 
-typedef struct { uint64_t v[64]; size_t n; } dt_nodes;
+typedef struct { uint64_t v[256]; size_t n; } dt_nodes;
 
 static int dt_node_cb(uint64_t paddr, void *ctx)
 {
     dt_nodes *l = ctx;
-    STM_ASSERT_TRUE(l->n < 64u);
+    STM_ASSERT_TRUE(l->n < sizeof l->v / sizeof l->v[0]);
     l->v[l->n++] = paddr;
     return 0;
 }
@@ -2120,6 +2120,103 @@ STM_TEST(snap_a_reading_past_damage_gives_each_entry_once) {
     stm_bootstrap_close(b);
     stm_bdev_close(d);
     unlink(spp_tmp_path);
+}
+
+/* Every block on a list is given once, with its dataset and both generations, however many batches
+ * that takes, and no node or chunk is. An answer ends it. What a damaged node had is passed over;
+ * a device that is away ends it, for the entries are there. */
+enum { SL_BLOCKS = 20000 };
+typedef struct {
+    uint8_t   seen[SL_BLOCKS + 1];
+    size_t    n, end;           /* the call that ends it, 0 for none */
+    stm_bdev *leaves;           /* this device answers no read from the 500th on */
+    const stm_dead_tree *tree;  /* how many of its leaves are in memory is noted */
+    size_t    held;
+} sl_blocks;
+
+static size_t sl_leaves_held(const eng_node *n)
+{
+    if (!n) return 0;
+    if (n->is_leaf) return 1u;
+    size_t k = 0;
+    for (uint32_t i = 0; i <= n->n_pivots; i++) k += sl_leaves_held(n->children[i].mem);
+    return k;
+}
+
+static stm_status sl_block_cb(void *ctx, uint64_t ds, uint64_t paddr, uint64_t born, uint64_t died)
+{
+    sl_blocks *l = ctx;
+    const uint64_t k = paddr - 5000u;
+    STM_ASSERT_TRUE(k >= 1u && k <= (uint64_t)SL_BLOCKS && l->seen[k]++ == 0u);
+    STM_ASSERT_TRUE(ds == 1u + k % 2u && born == 1u + k % 9u && died == 11u + k % 7u);
+    if (l->leaves && l->n == 499u) stm_bdev_inject_read_range(l->leaves, 0, UINT64_MAX, -1, STM_EIO);
+    if (l->tree) {
+        const size_t held = sl_leaves_held(l->tree->eng->root);
+        if (held > l->held) l->held = held;
+    }
+    return ++l->n == l->end ? STM_EBUSY : STM_OK;
+}
+
+STM_TEST(snap_each_block_of_the_lists_is_given_once) {
+    enum { BLOCKS = SL_BLOCKS };
+    static sl_blocks l;
+    sl_fix f = sl_open("eachblock");
+    uint64_t a = 0, b = 0;
+    bool go = false;
+    memset(&l, 0, sizeof l);
+    STM_ASSERT_ERR(stm_snapshot_index_each_block(NULL, sl_block_cb, &l), STM_EINVAL);
+    STM_ASSERT_ERR(stm_snapshot_index_each_block(f.idx, NULL, &l), STM_EINVAL);
+    STM_ASSERT_OK(stm_snapshot_index_each_block(f.idx, sl_block_cb, &l));
+    STM_ASSERT_EQ(l.n, (size_t)0);
+    STM_ASSERT_OK(stm_snapshot_create(f.idx, 1, "a", 0, 0, NULL, 10u, &a));
+    STM_ASSERT_OK(stm_snapshot_create(f.idx, 2, "b", 0, 0, NULL, 10u, &b));
+    for (uint32_t k = 1; k <= BLOCKS; k++) {
+        STM_ASSERT_OK(stm_snapshot_index_overwrite_block(f.idx, 1u + k % 2u, 5000u + k,
+                                                         1u + k % 9u, 11u + k % 7u, &go));
+        STM_ASSERT_FALSE(go);
+        if (k % 10u != 0) continue;
+        uint8_t hash[STM_SNAP_HASH_LEN] = { (uint8_t)k, (uint8_t)(k >> 8), 1u };
+        STM_ASSERT_OK(stm_snapshot_index_overwrite_bootstrap_block(f.idx, 1, 100u + k, 5u, 12u, &go));
+        STM_ASSERT_FALSE(go);
+        STM_ASSERT_OK(stm_snapshot_index_overwrite_cold_block(f.idx, 1, hash, 5u, 12u, &go));
+        STM_ASSERT_FALSE(go);
+    }
+    STM_ASSERT_OK(stm_snapshot_index_each_block(f.idx, sl_block_cb, &l));
+    STM_ASSERT_EQ(l.n, (size_t)BLOCKS);
+    memset(&l, 0, sizeof l);
+    l.end = 100u;
+    STM_ASSERT_ERR(stm_snapshot_index_each_block(f.idx, sl_block_cb, &l), STM_EBUSY);
+    STM_ASSERT_EQ(l.n, (size_t)100);
+
+    stm_tree_image_root root;
+    STM_ASSERT_OK(spp_commit_root(f.idx, 90u, &root));
+    dt_nodes nodes = { .n = 0 };
+    STM_ASSERT_OK(stm_dead_tree_walk_nodes(stm_snapshot_dead_tree_for_test(f.idx), dt_node_cb, &nodes));
+    STM_ASSERT_TRUE(nodes.n >= 8u);
+    for (int away = 1; away >= 0; away--) {
+        stm_snapshot_index_close(f.idx);
+        f.idx = spp_index(f.d, f.b);
+        STM_ASSERT_OK(stm_snapshot_index_load(f.idx, &root));
+        memset(&l, 0, sizeof l);
+        if (away == 1) l.leaves = f.d;
+        else           sl_hurt(&f, nodes.v[nodes.n / 2u], false, true);
+        const stm_status s = stm_snapshot_index_each_block(f.idx, sl_block_cb, &l);
+        if (away == 1) stm_bdev_inject_read_range_clear(f.d);
+        else           sl_hurt(&f, nodes.v[nodes.n / 2u], false, false);
+        STM_ASSERT_EQ(s, away == 1 ? STM_EIO : STM_OK);
+        STM_ASSERT_TRUE(l.n < (size_t)BLOCKS && l.n >= (away == 1 ? 500u : (size_t)BLOCKS / 2u));
+    }
+    /* The walk holds a part of the leaves at a time, and none behind it. */
+    stm_snapshot_index_close(f.idx);
+    f.idx = spp_index(f.d, f.b);
+    STM_ASSERT_OK(stm_snapshot_index_load(f.idx, &root));
+    memset(&l, 0, sizeof l);
+    l.tree = stm_snapshot_dead_tree_for_test(f.idx);
+    STM_ASSERT_OK(stm_snapshot_index_each_block(f.idx, sl_block_cb, &l));
+    STM_ASSERT_EQ(l.n, (size_t)BLOCKS);
+    STM_ASSERT_TRUE(l.held > 1u && l.held < nodes.n / 2u);
+    STM_ASSERT_EQ(sl_leaves_held(l.tree->eng->root), (size_t)0);
+    sl_close(&f);
 }
 
 /* A value that cannot be under a key that can: the next entry there takes its place,
