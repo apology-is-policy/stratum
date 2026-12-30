@@ -632,6 +632,12 @@ void stm_fs_set_promote_step_hook_for_test(stm_fs *fs,
 void stm_fs_set_inline_in_sealed_for_test(stm_fs *fs, bool on);
 
 /*
+ * Have the regular files of every dataset keep no bytes inline, as those of a
+ * user-sealed one do. false restores the rule.
+ */
+void stm_fs_set_nothing_inline_for_test(stm_fs *fs, bool on);
+
+/*
  * Let a clone be made of a user-sealed origin, as pools made before that
  * refusal may hold. The sealed-parent refusal still holds.
  */
