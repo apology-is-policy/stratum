@@ -113,8 +113,8 @@ void       stm_alloc_abort  (stm_alloc *a);
 void       stm_alloc_keep   (stm_alloc *a, bool durable);
 ```
 
-Reserve scans for the first gap ≥ `nblocks` and inserts a tree entry
-with refcount=1. Free decrements refcount: on reaching 0 the entry
+Reserve asks the map of the free runs (below) for the first gap that fits and
+inserts a tree entry with refcount=1. Free decrements refcount: on reaching 0 the entry
 becomes PENDING (bitmap bit stays set, in-RAM list remembers
 `free_gen`). Ref bumps refcount (future snapshot support). Flush
 sweeps the PENDING entries with `free_gen < committed_gen` that no
@@ -546,8 +546,8 @@ stopping, and ThreadSanitizer named it in four suites.
 
 Operations:
 
-- **Reserve**: linear gap scan through tree entries. Every allocation
-  takes at least 2 blocks, and none leaves a 1-block gap: a gap of
+- **Reserve**: the first gap from the search's start on that fits, by the
+  map of the free runs. Every allocation takes at least 2 blocks, and none leaves a 1-block gap: a gap of
   exactly `nblocks`, or of at least `nblocks + 2`, is taken first, and
   the first gap of `nblocks + 1` is taken whole only when nothing else
   fits and the room admits the extra block. `hint_paddr` is preferred
@@ -611,14 +611,67 @@ commit lands: until then the handle answers the root before it, whose nodes are
 all still there. That is the root a commit names for a FAULTED device, which it
 writes nothing to. A device no commit has landed with leaves the roots.
 
+### The map of the free runs — `src/alloc/free_map.c`
+
+Reserve takes the first gap that fits, and the entries in front of it are many on a
+pool that has been used. Until 2026-12-30 it read them all, at some 9 ns each, for
+every extent written. `stm_free_map` finds the same gap in O(log n).
+
+The data area is cut into regions of 2^k blocks, k at least 10, and no more than
+65,536 of them. Over the regions stands a binary tree in one array. A node says of its
+blocks how many are free at its two edges, and of the free runs that touch neither
+edge the longest, whether there is one of 1 block less, and how many: a node follows
+from its two halves, and all of it is exact. A search goes down to the first region
+that has what is wanted and reads that region's entries. Of the others it reads at
+most the one it begins inside of.
+
+- The entries stay the allocator's, in its tree. A change of one (an insert, an
+  unreserve, a sweep) marks its region (`stm_free_map_taken`, `_given`); the next
+  question reads the marked regions anew, through `stm_btree_scan` over their keys.
+  A load marks all (`stm_free_map_reset`), so the first question after a mount reads
+  every entry twice, once for the covers and once for its region. An entry that does not decode is `STM_ECORRUPT` there.
+- `cover` holds, for each region, how far an entry that begins before it reaches into
+  it. So a region is read without the entries in front of it.
+- The rule of the gaps asks for a gap of n blocks, or of n + 2 or more; of n + 1 only
+  when no other fits. A node answers that for every n: its longest run is wanted
+  itself, unless it has just n + 1 blocks, and then it matters alone whether there is
+  one of 1 block less. So the search goes into no region in vain, however many gaps of
+  n + 1 there are.
+- Each gap that has a wanted length is taken, so one search finds the place, and a
+  second one the gap of n + 1 where that is all there is.
+- The map takes its memory when the allocator is opened, some 7 MB at the most (28 KB for a data area of 1 GiB), and no
+  change of it can fail.
+- `stm_alloc_free_runs` and the join of an unreserve are answered by it as well.
+- The place that a search finds is asked of the tree as well before it is given out. An entry
+  that begins anywhere in it is `STM_ECORRUPT`, and so is one in front of it that reaches in:
+  then the map is wrong, and nothing is written.
+
+A test build runs the old walk beside every search and stops where the two differ, and
+compares the count of the runs at each commit and load. So the timing of a test build
+says nothing of a daemon's.
+
+Measured on one of GitHub's Linux machines, the version before and this one side by
+side, with that walk left out: 100,000 extents of one block written into 100 files,
+a commit behind each file.
+
+| | before | with the map |
+|---|---|---|
+| all 100 files | 47.0 s | 12.3 s |
+| the commit of 1,000 new extents, on an empty pool | 0.05 s | 0.13 s |
+| the same, beside 99,000 | 0.92 s | 0.10 s |
+| the commits of 10,000 extents written anew | 4.7 to 5.1 s | 1.05 to 1.09 s |
+| the mount | 0.31 s | 0.37 s |
+
+In a run of 60 files the first commits took the same with both, 0.08 to 0.11 s, and
+all of it 12.5 s before and 7.0 s with the map.
+
 ### Accel (chunk 4c)
 
 An in-RAM SDArray + parallel length array accelerates
 `stm_alloc_is_allocated` from O(log n) tree traversal to O(log n)
 rank/select on a bit-packed array. Maintained lazily — if a
 reserve or free happens, the accel is marked dirty; the next
-`is_allocated` call, or an unreserve that joins its neighbours, rebuilds it,
-which reads every range. `stm_alloc_lookup` never does: it asks the xor filter
+`is_allocated` call rebuilds it, which reads every range. `stm_alloc_lookup` never does: it asks the xor filter
 only while it is fresh, and the tree otherwise, since a write looks up each
 block it drops.
 
@@ -677,7 +730,8 @@ quorum.tla across retries.
 | Suite | Count | Coverage |
 |---|---|---|
 | `test_bootstrap` | 49 | Bootstrap-pool format (v2), open-roundtrip, node- and 8-node-unit reserve/free/commit, bitmap ping-pong, torn-write recovery (incl. a flip in the last block of the 14-block region), capacity boundaries, the widened bitmap region carrying a >32768-node pool (high-index bit round-trip), and `STM_ENOTSUPPORTED` past `STM_BOOTSTRAP_MAX_NODES`; the mount-time reconcile frees unmarked nodes, keeps marked runs whole, and keeps a pending free's node allocated for the commit that releases it (control: not freed, the node is an orphan and swept); a free taken back leaves its range allocated, and no other; a mark takes back the free of what it marks. |
-| `test_alloc` | 73 | The geometry check against `stm_alloc_create` at each rule's edge (a refused create leaves the device's bytes alone); tree insertion order, gap-scan reserve, free-then-pending, commit-sweeps-pending, refcount transitions, double-free rejected, full-tree scan, stats, accel is_allocated consistency, device_id stamping, set_device_id-refused-after-reserve, first_allocated + first_allocated_from basic cases, corrupt-tree-entry -> STM_ECORRUPT, **first_allocated_from boundary cases** (R20 P3-2 close: NULL args; `min_start_block >= 2^48` -> STM_EINVAL; empty tree; inclusive lower bound at exact start_block; cursor past end-of-range -> next entry; cursor mid-range -> next entry by start_block; PENDING-skip; cursor below first entry returns leftmost). A load replaces the content, the list and the counters of the handle, forgets the whole runs it had reserved, and changes nothing when it fails, at an entry that cannot be right too. The tree on the disk: each kind of change alone in its commit, with every entry compared after it; a flush given up leaves the tree before. |
+| `test_alloc` | 80 | The geometry check against `stm_alloc_create` at each rule's edge (a refused create leaves the device's bytes alone); tree insertion order, gap-scan reserve, free-then-pending, commit-sweeps-pending, refcount transitions, double-free rejected, full-tree scan, stats, accel is_allocated consistency, device_id stamping, set_device_id-refused-after-reserve, first_allocated + first_allocated_from basic cases, corrupt-tree-entry -> STM_ECORRUPT, **first_allocated_from boundary cases** (R20 P3-2 close: NULL args; `min_start_block >= 2^48` -> STM_EINVAL; empty tree; inclusive lower bound at exact start_block; cursor past end-of-range -> next entry; cursor mid-range -> next entry by start_block; PENDING-skip; cursor below first entry returns leftmost). A load replaces the content, the list and the counters of the handle, forgets the whole runs it had reserved, and changes nothing when it fails, at an entry that cannot be right too. The tree on the disk: each kind of change alone in its commit, with every entry compared after it; a flush given up leaves the tree before. |
+| `test_free_map` | 7 | The map against the blocks themselves, over random changes: the first run of each wanted length from each place on, the run of a block, the count; runs that go over many regions; how few regions a search reads; an area of 2^40 blocks; an empty area, one block, a source that fails. |
 | `test_alloc_roots` | 7 | Records in memory; for every pool size, what a commit wrote the next mount reads, and no commit takes more nodes than was reckoned; only a change is written, each field counting; a device that left is gone, but not before the commit lands; a tree of another checksum, generation or key is refused and the index keeps what it held; forged records. |
 | `test_sync_multi` (indirectly) | — | Exercises `stm_alloc_set_device_id`, multi-alloc attach, roots-object load, mirror reservation across devices. |
 
@@ -708,12 +762,10 @@ quorum.tla across retries.
 
 ## Known caveats
 
-- **Linear gap-scan reserve** is O(n) in the number of tree entries.
-  Fine for MVP; the succinct-bitmap accelerator (chunk 4c) handles
-  the common "is this block allocated" query in O(log n), but
-  `reserve` itself is still a walk: about 9 ns an entry on GitHub's Linux
-  machines, so 0.9 ms for each reserve at 100,000 allocated ranges
-  (PRODUCTION-PLAN, T3.8).
+- **A region with very many entries** is read whole at each search that ends in it
+  after a change. On devices of more than 65,536 regions of 4 MiB (256 GiB) a region
+  grows with the device: at 16 TiB it has 65,536 blocks, 256 MiB, and at the worst
+  half as many entries.
 - **Bootstrap size is frozen at format time.** Growing the
   bootstrap pool later would require an on-disk migration path;
   not planned.
