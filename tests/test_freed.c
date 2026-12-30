@@ -3,8 +3,9 @@
  * test_freed - nothing that the ways of a file's bytes free has any of them.
  *
  * fs.c, sync.c and dirty_buffer.c are compiled into this program with a free
- * that looks into what it is given (freed.h). A random walk writes, reads,
- * cuts, clones and moves files that hold one byte only, reads that fail half
+ * that looks into what it is given (freed.h), and on Linux every other source's
+ * goes through it too. A random walk writes, reads, cuts, clones and moves files
+ * that hold one byte only and keep none in their inodes, reads that fail half
  * way among it, and not one allocation given back may have a run of it.
  */
 #include "tharness.h"
@@ -65,8 +66,7 @@ static stm_status file_empty(walk *w, unsigned i)
     return stm_fs_create_file(w->fs, 1u, w->root, &name, 1u, 0600u, 0u, 0u, &w->ino[i]);
 }
 
-/* A new file whose first few bytes stand in its inode, until it grows or is
- * written further on. */
+/* A new file of a few bytes, or of what is written behind them. */
 static stm_status file_anew(walk *w, unsigned i)
 {
     stm_status s = file_empty(w, i);
@@ -214,6 +214,7 @@ static bool walks(uint64_t seed)
     walk w = { .rnd = seed * 0x9e3779b97f4a7c15u };
     STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mo, &w.fs));
     if (!w.fs) return false;
+    stm_fs_set_nothing_inline_for_test(w.fs, true);
     STM_ASSERT_OK(stm_fs_init_dataset_root(w.fs, 1u, 0755u, 0u, 0u, &w.root));
     STM_ASSERT_OK(mtc4b_install_test_params(w.fs));
     for (unsigned i = 0; i < FILES; i++) STM_ASSERT_OK(file_anew(&w, i));
@@ -264,6 +265,7 @@ STM_TEST(freed_by_a_write_whose_second_read_fails_has_none_either)
     walk w = { .rnd = 1u };
     STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mo, &w.fs));
     if (!w.fs) return;
+    stm_fs_set_nothing_inline_for_test(w.fs, true);
     STM_ASSERT_OK(stm_fs_init_dataset_root(w.fs, 1u, 0755u, 0u, 0u, &w.root));
     STM_ASSERT_OK(file_empty(&w, 0));
     memset(g_in, THE_BYTE, sizeof g_in);
@@ -310,6 +312,18 @@ STM_TEST(freed_bytes_are_seen)
     stm_freed_free(b, __FILE__, __LINE__);
     STM_ASSERT_EQ(stm_freed_dirty(), 1u);
     STM_ASSERT_EQ(stm_freed_looked_into(), 2u);
+#ifdef STM_FREED_WRAPS
+    /* This source is none of the watched ones: the linker leads its frees there. */
+    void *volatile it = malloc(40);     /* or a compiler may leave all of it out */
+    STM_ASSERT(it != NULL);
+    if (!it) return;
+    memset(it, THE_BYTE, 40);
+    it = realloc(it, 80);
+    STM_ASSERT_EQ(stm_freed_dirty(), 2u);
+    free(it);
+    STM_ASSERT_EQ(stm_freed_dirty(), 3u);
+    STM_ASSERT_EQ(stm_freed_looked_into(), 2u);
+#endif
     stm_freed_look_for(0u);
 }
 

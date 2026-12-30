@@ -8,6 +8,14 @@
  * run of the byte which the test fills its files with: found there, a file's
  * bytes would stay in the heap when nobody has the file's key any more. What
  * goes through stm_ct_free is wiped and does not come here.
+ *
+ * With STM_FREED_WRAPS (not on macOS, whose linker has no --wrap) the frees of
+ * all the other sources in the program are looked into as well, and one with a
+ * run in it is named by its place in the program, for addr2line.
+ *
+ * An inode with a file's bytes in it is no such secret: it lies under the pool's
+ * key, and the B-tree frees it as it is. So a test's files are to keep none there
+ * (stm_fs_set_nothing_inline_for_test), as those of a user-sealed dataset do.
  */
 #ifndef STM_TEST_FREED_H
 #define STM_TEST_FREED_H
@@ -20,8 +28,8 @@ void *stm_freed_realloc(void *p, size_t n, const char *file, int line);
 
 /* Look for runs of `byte` from now on, and count anew; 0: for nothing. */
 void     stm_freed_look_for(uint8_t byte);
-/* The allocations looked into since, and those of them with a run in them,
- * each of which was said on stderr with its place. */
+/* The allocations of the watched sources looked into since, and those of
+ * anybody's with a run in them, each of which was said on stderr with its place. */
 unsigned stm_freed_looked_into(void);
 unsigned stm_freed_dirty(void);
 
