@@ -1554,6 +1554,20 @@ size_t     stm_sync_damaged_count(stm_sync *s);
 const stm_extent_conflicts *stm_sync_conflicts(const stm_sync *s);
 
 /*
+ * Whether the tree at (root_paddr, root_gen, root_csum), a snapshot's of dataset `dataset_id`,
+ * may be made a live one: STM_OK if the next mount that writes would take the pool with it.
+ * STM_ECORRUPT where that would find a contradiction (stm_extent_index_validate_with), or where
+ * the tree names a block that no allocator holds, which the next write might be given. The
+ * blocks of the devices that a mount asks are asked. `without` is the dataset whose own tree
+ * it takes the place of, 0 for none. Other statuses as stm_extent_index_validate_with.
+ * Nothing changes. The caller lets no writer in, and holds no lock of `s`.
+ */
+STM_MUST_USE
+stm_status stm_sync_may_go_live(stm_sync *s, uint64_t without, uint64_t dataset_id,
+                                uint64_t root_paddr, uint64_t root_gen,
+                                const uint8_t root_csum[32]);
+
+/*
  * How this open's bootstrap reconcile ended: STM_OK it swept the
  * metadata nodes no tree holds; STM_EROFS it did not run (read-only);
  * any other status is why the pass stopped, and nothing was swept. Until
