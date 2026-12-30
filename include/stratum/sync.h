@@ -58,6 +58,7 @@
 #include <stratum/types.h>
 #include <stratum/pool.h>      /* stm_pool_device — used in replace_device_online */
 #include <stratum/extent.h>    /* stm_extent_record: the promote gate */
+#include <stratum/snapshot.h>  /* stm_snapshot_entry: what may go live */
 #include <stratum/tree_image.h>    /* stm_tree_image_size: the stores */
 
 #ifdef __cplusplus
@@ -1552,6 +1553,21 @@ size_t     stm_sync_damaged_count(stm_sync *s);
  * returns and never after: no lock. NULL for a NULL `s`.
  */
 const stm_extent_conflicts *stm_sync_conflicts(const stm_sync *s);
+
+/*
+ * Whether the tree of snapshot `snap` may be made a live one: beside all of them, as a clone's,
+ * or `instead` of its dataset's own, as a rollback does. STM_ECORRUPT where
+ *   - the next mount that writes would refuse the pool with it (stm_extent_index_validate_with);
+ *   - it names a block that no allocator holds, or only for a shorter write: the next write
+ *     might be given that; or a chunk that is not there;
+ *   - a block of it is on a list for another write, which frees it one day. Those that the
+ *     rollback itself takes are not asked: it frees nothing that this tree names.
+ * The blocks of the devices that a mount asks are asked. Other statuses as
+ * stm_extent_index_validate_with; STM_EINVAL for a NULL argument. Nothing changes. The caller
+ * lets no writer in, and holds no lock of `s`.
+ */
+STM_MUST_USE
+stm_status stm_sync_may_go_live(stm_sync *s, const stm_snapshot_entry *snap, bool instead);
 
 /*
  * How this open's bootstrap reconcile ended: STM_OK it swept the
