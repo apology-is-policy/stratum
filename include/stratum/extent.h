@@ -1450,6 +1450,27 @@ stm_status stm_extent_index_mount_validate(stm_extent_index *idx, uint64_t devic
                                            stm_extent_conflicts *found);
 
 /*
+ * Whether a mount that writes would take the pool with one more tree live: the one at
+ * (root_paddr, root_gen, root_csum), of dataset `dataset_id`, which a clone or a rollback is
+ * about to make so. It asks of all live trees and of this one what mount_validate asks with
+ * `found` NULL, and changes nothing: no dataset is marked, and one whose walk fails with damage
+ * only leaves the comparison, as it would there. `without` is a dataset whose own tree goes
+ * for this one, 0 for none. It costs what the check of a mount does, and as much memory.
+ *
+ * STM_ECORRUPT where it would not, or where this tree does not read (STM_EBADTAG, STM_EIO as
+ * well); STM_ENOMEM; what `others` answers; STM_EINVAL for a NULL argument, dataset 0, or
+ * pre-attach.
+ *
+ * Concurrency: the caller lets no writer in, and keeps the tree's nodes from reuse.
+ */
+STM_MUST_USE
+stm_status stm_extent_index_validate_with(stm_extent_index *idx, uint64_t devices,
+                                          stm_extent_others_fn others, void *others_ctx,
+                                          uint64_t without, uint64_t dataset_id,
+                                          uint64_t root_paddr, uint64_t root_gen,
+                                          const uint8_t root_csum[32]);
+
+/*
  * Re-verify on a live index. Same shape as mount_validate but used as
  * an explicit integrity check (e.g., test harnesses). It asks the blocks
  * of every device, so a sound pool that a mount takes can fail it once an

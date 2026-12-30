@@ -80,6 +80,7 @@ struct stm_recv_handle {
     uint8_t        *chunks_seen;      /* len n_chunks_seen × 32 bytes */
     size_t          n_chunks_seen;
     size_t          cap_chunks_seen;
+    uint64_t        last_ino, last_end;     /* where the extent before ends */
     /* Stats / debugging. */
     uint64_t        n_extents_applied;
     uint64_t        n_chunks_applied;
@@ -250,6 +251,11 @@ static stm_status apply_extent(stm_recv_handle *h,
      * and the migrate refuse one off it: a stream with one is malformed. */
     if ((off % STM_UB_SIZE) != 0u || (len % STM_UB_SIZE) != 0u)
         return STM_ECORRUPT;
+    /* They come by file and by place in it. One that begins within an earlier
+     * one of its file would drop all of that, and in this order the one before is
+     * the only one to ask. */
+    if (ino < h->last_ino || (ino == h->last_ino && off < h->last_end))
+        return STM_ECORRUPT;
 
     bool is_cold = (flags & STM_SEND_FLAG_COLD) != 0u;
     if (is_cold) {
@@ -283,6 +289,8 @@ static stm_status apply_extent(stm_recv_handle *h,
         if (ws != STM_OK) return ws;
     }
 
+    h->last_ino = ino;
+    h->last_end = off + len;
     h->n_extents_applied++;
     return STM_OK;
 }
