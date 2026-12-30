@@ -637,6 +637,9 @@ void stm_fs_set_inline_in_sealed_for_test(stm_fs *fs, bool on);
  */
 void stm_fs_set_nothing_inline_for_test(stm_fs *fs, bool on);
 
+/* How many entries were read to find what buffered writes of a file admitted. */
+uint64_t stm_fs_claim_looks_for_test(stm_fs *fs);
+
 /*
  * Let a clone be made of a user-sealed origin, as pools made before that
  * refusal may hold. The sealed-parent refusal still holds.
