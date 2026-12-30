@@ -223,6 +223,7 @@ top of this file — they're only used here.
 | `test_crash_inject.c` | Crash-injection fuzzer |
 | `test_btree*` | Bε-tree primitives |
 | `test_alloc*` | Allocator |
+| `test_free_map.c` | The map of the free runs, against the blocks themselves |
 | `test_bdev*` | Block device |
 | `test_crypto.c` / `test_hash.c` / `test_hybrid.c` | Crypto primitives |
 
