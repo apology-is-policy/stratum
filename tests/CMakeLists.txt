@@ -168,13 +168,17 @@ stm_add_test(test_dirty_buffer_nomem test_dirty_buffer_nomem.c)
 
 # Sources compiled into a test of their own, with a free that looks into what it
 # is given (freed.h). They stand before the libraries, whose copies of them then
-# stay out.
+# stay out. Where the linker can, it leads the frees of every other source there too.
 function(stm_watch_frees name)
     list(TRANSFORM ARGN PREPEND ${CMAKE_SOURCE_DIR}/src/ OUTPUT_VARIABLE watched)
     target_sources(${name} PRIVATE freed.c ${watched})
     set_source_files_properties(${watched} PROPERTIES
         COMPILE_DEFINITIONS STM_WATCH_FREES
         COMPILE_OPTIONS "-include;${CMAKE_CURRENT_LIST_DIR}/freed.h")
+    if(NOT APPLE)
+        target_compile_definitions(${name} PRIVATE STM_FREED_WRAPS)
+        target_link_options(${name} PRIVATE -Wl,--wrap=free -Wl,--wrap=realloc)
+    endif()
 endfunction()
 stm_add_test(test_freed      test_freed.c    test_fs_common.c)
 stm_watch_frees(test_freed fs/fs.c sync/sync.c dirty_buffer/dirty_buffer.c)

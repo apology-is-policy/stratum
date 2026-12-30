@@ -613,6 +613,7 @@ struct stm_fs {
     void (*promote_step_hook)(uint64_t ino, uint64_t got, void *arg);
     void *promote_step_hook_arg;
     bool inline_in_sealed_for_test;
+    bool nothing_inline_for_test;
     bool clone_of_sealed_for_test;
 #endif
 };
@@ -1833,6 +1834,7 @@ static stm_status fs_regular_bytes_sealed(stm_fs *fs, uint64_t ds, bool *out)
     *out = false;
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     if (fs->inline_in_sealed_for_test) return STM_OK;
+    if (fs->nothing_inline_for_test) { *out = true; return STM_OK; }
 #endif
     return stm_sync_dataset_key_user_sealed(fs->sync, ds, out);
 }
@@ -8260,6 +8262,11 @@ bool stm_fs_event_sink_for_test(stm_fs *fs)
 void stm_fs_set_inline_in_sealed_for_test(stm_fs *fs, bool on)
 {
     fs->inline_in_sealed_for_test = on;
+}
+
+void stm_fs_set_nothing_inline_for_test(stm_fs *fs, bool on)
+{
+    fs->nothing_inline_for_test = on;
 }
 
 void stm_fs_set_clone_of_sealed_for_test(stm_fs *fs, bool on)
