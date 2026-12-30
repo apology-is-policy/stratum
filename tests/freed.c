@@ -4,6 +4,7 @@
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <string.h>
 #if defined(__APPLE__)
 #include <malloc/malloc.h>
 #define ROOM_OF(p) malloc_size(p)
@@ -17,11 +18,13 @@ enum { A_RUN = 16 };
 
 static _Atomic uint8_t g_byte;
 static atomic_uint     g_looked, g_dirty;
+static atomic_bool     g_wipes;
 
 void stm_freed_look_for(uint8_t byte)
 {
     atomic_store(&g_looked, 0u);
     atomic_store(&g_dirty, 0u);
+    atomic_store(&g_wipes, false);
     atomic_store(&g_byte, byte);
 }
 
@@ -75,17 +78,40 @@ void *stm_freed_realloc(void *p, size_t n, const char *file, int line)
 }
 
 #ifdef STM_FREED_WRAPS
+void stm_freed_look_for_in_watched(uint8_t byte)
+{
+    stm_freed_look_for(byte);
+    atomic_store(&g_wipes, true);
+}
+
+static void free_of_another(void *p, void *by)
+{
+    if (atomic_load(&g_wipes)) {
+        if (p) memset(p, 0, ROOM_OF(p));
+    } else if (is_dirty(p, NULL, 0)) {
+        backtrace_symbols_fd(&by, 1, STDERR_FILENO);
+    }
+}
+
 void __wrap_free(void *p)
 {
-    void *by = __builtin_return_address(0);
-    if (is_dirty(p, NULL, 0)) backtrace_symbols_fd(&by, 1, STDERR_FILENO);
+    free_of_another(p, __builtin_return_address(0));
     REAL_FREE(p);
 }
 
 void *__wrap_realloc(void *p, size_t n)
 {
-    void *by = __builtin_return_address(0);
-    if (is_dirty(p, NULL, 0)) backtrace_symbols_fd(&by, 1, STDERR_FILENO);
-    return REAL_REALLOC(p, n);
+    if (!p || n == 0u || !atomic_load(&g_wipes)) {
+        free_of_another(p, __builtin_return_address(0));
+        return REAL_REALLOC(p, n);
+    }
+    /* The old bytes are wiped once the new allocation has them. */
+    void *q = malloc(n);
+    if (!q) return NULL;
+    const size_t had = ROOM_OF(p);
+    memcpy(q, p, had < n ? had : n);
+    free_of_another(p, NULL);
+    REAL_FREE(p);
+    return q;
 }
 #endif

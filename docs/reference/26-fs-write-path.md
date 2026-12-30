@@ -177,9 +177,13 @@ line that frees one. A random walk writes, reads, cuts, clones and moves files
 between the tiers, with reads of the device that fail. On Linux the linker leads
 the frees of every other source of the program there too (`--wrap`), so a new
 buffer for a file's bytes, wherever it is, is freed with `stm_ct_free`, or this
-test is red. The walk's files keep nothing inline, as those of a user-sealed
+test is red. That walk's files keep nothing inline, as those of a user-sealed
 dataset: the bytes of a small file in any other dataset lie in its inode, under the
 pool's key, and the B-tree engine frees its nodes, entries and messages as they are.
+A second walk, on Linux, has such files too, for the buffers that take their bytes
+out of the inode as they grow. It looks into the three sources alone and wipes what
+the others free, so that no buffer is blamed for what an earlier owner of its block
+left there.
 
 Insert **split-salvages** a partial overlap (the **Thylacine #342 fix**): the new
 write supersedes exactly
