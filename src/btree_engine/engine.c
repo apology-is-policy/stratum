@@ -31,6 +31,7 @@
 #include <stratum/btree_engine_testing.h>
 
 #include <stratum/ebr.h>
+#include <stratum/monoclock.h>
 
 #include <errno.h>
 #include <sched.h>
@@ -150,6 +151,53 @@ static stm_status node_read(stm_btree_engine *eng, uint64_t paddr, uint64_t gen,
         if (eng->vt->ask_again && !eng->vt->ask_again(eng->vt_ctx, paddr, r)) return r;
     }
     return leave_out(eng, paddr, gen);
+}
+
+#define ENG_UNREAD_NS (UINT64_C(10) * 1000000000u)
+
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+static _Atomic(uint64_t) unread_ns = ENG_UNREAD_NS;
+
+void stm_btree_engine_set_unread_kept_for_test(uint64_t ns)
+{
+    atomic_store_explicit(&unread_ns, ns != UINT64_MAX ? ns : ENG_UNREAD_NS,
+                          memory_order_relaxed);
+}
+#endif
+
+/* Why the node did not read a moment ago, or STM_OK. Caller holds serial_mu. */
+static stm_status unread_why(const stm_btree_engine *eng, uint64_t paddr, uint64_t gen)
+{
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    const uint64_t kept = atomic_load_explicit(&unread_ns, memory_order_relaxed);
+#else
+    const uint64_t kept = ENG_UNREAD_NS;
+#endif
+    for (uint32_t i = 0; i < ENG_UNREAD_KEPT; i++) {
+        const eng_unread *u = &eng->unread[i];
+        if (u->why == STM_OK || u->paddr != paddr || u->gen != gen) continue;
+        if (u->at > atomic_load_explicit(&eng->unread_since, memory_order_acquire) &&
+            stm_mono_ns() - u->at < kept) return u->why;
+    }
+    return STM_OK;
+}
+
+/* Caller holds serial_mu. */
+static void unread_note(stm_btree_engine *eng, uint64_t paddr, uint64_t gen, stm_status why)
+{
+    if (!read_is_damage(why)) return;
+    uint32_t at = eng->unread_next;
+    for (uint32_t i = 0; i < ENG_UNREAD_KEPT; i++)
+        if (eng->unread[i].paddr == paddr) at = i;
+    if (at == eng->unread_next) eng->unread_next = (at + 1u) % ENG_UNREAD_KEPT;
+    eng->unread[at] = (eng_unread){ .paddr = paddr, .gen = gen, .at = stm_mono_ns(), .why = why };
+}
+
+bool stm_btree_engine_asks_again(stm_btree_engine *eng, stm_status why)
+{
+    if (!eng || !read_is_damage(why)) return false;
+    atomic_store_explicit(&eng->unread_since, stm_mono_ns(), memory_order_release);
+    return !eng->vt->ask_again || eng->vt->ask_again(eng->vt_ctx, 0u, why);
 }
 
 /* Window waits run on CLOCK_MONOTONIC, so a step of the wall clock neither
@@ -4743,11 +4791,30 @@ static stm_status leaf_merge_emit(const eng_node *leaf, bool concurrent,
  * ancestors' pending messages routed into this subtree, key-sorted
  * and unique per key.
  */
-/* A salvage scan's handler for a node that does not read (serial only). */
+/* A salvage scan's handler for a node that does not read (serial only), and the keys of
+ * the node that is scanned. */
 typedef struct {
-    stm_btree_engine_unreadable_cb on_bad;
-    void                          *ctx;
+    stm_btree_engine_unscanned_cb on_bad;
+    void                         *ctx;
+    bool                          kept;     /* a node's last answer will do (unread_why) */
+    stm_btree_engine_keys         keys;
 } eng_salvage;
+
+/* The same for child `i` of `node`. */
+static eng_salvage eng_salvage_under(const eng_salvage *salv, const eng_node *node,
+                                     uint32_t i)
+{
+    eng_salvage c = *salv;
+    if (i > 0) {
+        c.keys.from     = node->pivots[i - 1u].key;
+        c.keys.from_len = node->pivots[i - 1u].key_len;
+    }
+    if (i < node->n_pivots) {
+        c.keys.to     = node->pivots[i].key;
+        c.keys.to_len = node->pivots[i].key_len;
+    }
+    return c;
+}
 
 /* What a passed-over node's keys merge with: nothing, so the window the
  * ancestors carry for them is all that is known of them. */
@@ -4793,10 +4860,17 @@ static stm_status scan_subtree(stm_btree_engine *eng, eng_node *node,
                eng_pivot_child_for(node, win[w]->key, win[w]->key_len) == i)
             w++;
         eng_node *child = NULL;
-        s = load_child(eng, node, i, /*use_cache=*/!concurrent, &child,
-                       concurrent ? stale : NULL);
+        const eng_salvage under = salv ? eng_salvage_under(salv, node, i)
+                                       : (eng_salvage){ 0 };
+        const bool kept = salv && salv->kept && !eng_child_mem_acquire(&node->children[i]);
+        s = kept ? unread_why(eng, node->children[i].paddr, node->children[i].gen) : STM_OK;
+        if (s == STM_OK) {
+            s = load_child(eng, node, i, /*use_cache=*/!concurrent, &child,
+                           concurrent ? stale : NULL);
+            if (kept) unread_note(eng, node->children[i].paddr, node->children[i].gen, s);
+        }
         if (s != STM_OK && salv && !concurrent) {
-            if (salv->on_bad(node->children[i].paddr, s, salv->ctx) != 0) break;
+            if (salv->on_bad(node->children[i].paddr, &under.keys, s, salv->ctx) != 0) break;
             s = leaf_merge_emit(&eng_salvage_empty_leaf, false, bounded,
                                 lo, lo_len, hi, hi_len,
                                 win ? win + wbeg : NULL, w - wbeg,
@@ -4809,7 +4883,7 @@ static stm_status scan_subtree(stm_btree_engine *eng, eng_node *node,
         s = scan_subtree(eng, child, concurrent, bounded,
                          lo, lo_len, hi, hi_len,
                          win ? win + wbeg : NULL, w - wbeg,
-                         cb, ctx, salv, depth + 1u, stopped, stale);
+                         cb, ctx, salv ? &under : NULL, depth + 1u, stopped, stale);
         if (s != STM_OK || *stopped || (concurrent && *stale)) break;
     }
     free(merged);
@@ -4984,32 +5058,53 @@ stm_status stm_btree_engine_scan_range(stm_btree_engine *eng,
     return s;
 }
 
-stm_status stm_btree_engine_scan_range_salvage(stm_btree_engine *eng,
+/* Caller holds serial_mu. */
+static stm_status engine_scan_range_salvage_locked(stm_btree_engine *eng,
                                         const void *lo_key, size_t lo_key_len,
                                         const void *hi_key, size_t hi_key_len,
                                         stm_btree_engine_iter_cb cb,
-                                        stm_btree_engine_unreadable_cb on_bad,
-                                        void *ctx)
+                                        stm_btree_engine_unscanned_cb on_bad,
+                                        void *ctx, bool kept)
 {
-    if (!eng || !cb || !on_bad) return STM_EINVAL;
-    if (lo_key_len && !lo_key)  return STM_EINVAL;
-    if (hi_key_len && !hi_key)  return STM_EINVAL;
-    pthread_mutex_lock(&eng->serial_mu);
     serial_read_window(eng);
     eng_node *root = NULL;
-    stm_status s = load_root_locked(eng, &root);
+    kept = kept && eng->has_durable_root;
+    stm_status s = kept && !eng->root ? unread_why(eng, eng->root_paddr, eng->root_gen)
+                                      : STM_OK;
+    if (s == STM_OK) {
+        s = load_root_locked(eng, &root);
+        if (kept) unread_note(eng, eng->root_paddr, eng->root_gen, s);
+    }
     /* A root that does not read carries no chain: nothing of the tree is
      * known. */
     if (s != STM_OK && eng->has_durable_root)
-        s = on_bad(eng->root_paddr, s, ctx) != 0 ? s : STM_OK;
+        s = on_bad(eng->root_paddr, &(const stm_btree_engine_keys){ 0 }, s, ctx) != 0
+                ? s : STM_OK;
     else if (s == STM_OK) {
-        const eng_salvage salv = { .on_bad = on_bad, .ctx = ctx };
+        const eng_salvage salv = { .on_bad = on_bad, .ctx = ctx, .kept = kept };
         bool restart = false;
         s = scan_tree(eng, root, /*concurrent=*/false, /*bounded=*/true,
                       lo_key, lo_key_len, hi_key, hi_key_len, cb, ctx,
                       &salv, &restart);
         if (s == STM_OK && restart) s = STM_EBUSY;
     }
+    return s;
+}
+
+stm_status stm_btree_engine_scan_range_salvage(stm_btree_engine *eng,
+                                        const void *lo_key, size_t lo_key_len,
+                                        const void *hi_key, size_t hi_key_len,
+                                        stm_btree_engine_iter_cb cb,
+                                        stm_btree_engine_unscanned_cb on_bad,
+                                        void *ctx)
+{
+    if (!eng || !cb || !on_bad) return STM_EINVAL;
+    if (lo_key_len && !lo_key)  return STM_EINVAL;
+    if (hi_key_len && !hi_key)  return STM_EINVAL;
+    pthread_mutex_lock(&eng->serial_mu);
+    stm_status s = engine_scan_range_salvage_locked(eng, lo_key, lo_key_len,
+                                                    hi_key, hi_key_len, cb,
+                                                    on_bad, ctx, false);
     pthread_mutex_unlock(&eng->serial_mu);
     return s;
 }
@@ -5398,6 +5493,25 @@ stm_status stm_btree_engine_delete_or_trylock(stm_btree_engine *eng,
     if (!trylocked_leg_enter(eng, &outer)) return STM_EBUSY;
     s = stm_btree_engine_delete_concurrent(eng, ebr, key, key_len);
     return locked_leg_exit(eng, outer, s);
+}
+
+stm_status stm_btree_engine_scan_range_salvage_or_trylock(
+                                        stm_btree_engine *eng,
+                                        const void *lo_key, size_t lo_key_len,
+                                        const void *hi_key, size_t hi_key_len,
+                                        stm_btree_engine_iter_cb cb,
+                                        stm_btree_engine_unscanned_cb on_bad,
+                                        void *ctx)
+{
+    if (!eng || !cb || !on_bad) return STM_EINVAL;
+    if (lo_key_len && !lo_key)  return STM_EINVAL;
+    if (hi_key_len && !hi_key)  return STM_EINVAL;
+    bool outer = false;
+    if (!trylocked_leg_enter(eng, &outer)) return STM_EBUSY;
+    return locked_leg_exit(eng, outer,
+                           engine_scan_range_salvage_locked(eng, lo_key, lo_key_len,
+                                                            hi_key, hi_key_len, cb,
+                                                            on_bad, ctx, true));
 }
 
 /* Both legs run under the caller's one pin, so the filter's pin check

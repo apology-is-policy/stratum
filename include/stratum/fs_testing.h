@@ -149,6 +149,11 @@ void stm_fs_set_lists_step_for_test(stm_fs *fs, uint64_t most);
 void stm_fs_lists_step_fits_for_test(stm_fs *fs, uint64_t fits, uint32_t rounds);
 
 /* How many steps went on since the mount. */
+/* How many records the commit under way must not free for a tree that goes live; 0 once the
+ * rollback is over. And how many records rollbacks have compared by their hashes. */
+size_t stm_fs_going_live_for_test(const stm_fs *fs);
+uint64_t stm_fs_cold_looks_for_test(void);
+
 uint64_t stm_fs_lists_steps_for_test(stm_fs *fs);
 
 /* The deletes' reserve were the stores of these sizes, in nodes. */
@@ -255,8 +260,9 @@ void stm_fs_set_rename_rollback_hook_for_test(stm_fs *fs,
                                               void *arg);
 
 /*
- * Call `fn` as a snapshot rollback's first commit returns, before the swap,
- * under fs->global EX. `fn` may not call the fs. NULL restores it.
+ * Call `fn` in a snapshot rollback behind its first commit and the check that the snapshot's
+ * tree may go live, before the swap, under fs->global EX. The check waits for the extent
+ * index's lock; from here to the swap nothing does. `fn` may not call the fs. NULL restores it.
  */
 typedef void (*stm_fs_rollback_committed_hook)(void *arg);
 void stm_fs_set_rollback_committed_hook_for_test(stm_fs *fs,

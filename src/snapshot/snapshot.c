@@ -909,6 +909,29 @@ stm_status stm_snapshot_rollback_lists(stm_snapshot_index *idx,
     return st;
 }
 
+stm_status stm_snapshot_index_each_block(stm_snapshot_index *idx,
+                                         stm_snapshot_listed_fn fn, void *ctx)
+{
+    if (!idx || !fn) return STM_EINVAL;
+    must_lock(&idx->lock);
+    stm_dead_place at = { .len = 0 };
+    uint64_t passed = 0;
+    stm_status st = STM_OK;
+    for (unsigned k = 1; st == STM_OK && !at.end; k++) {
+        stm_dead_entry batch[SP_BATCH];
+        size_t n = 0;
+        st = stm_dead_tree_read_kind(&idx->dead, STM_DEAD_BLOCK, &at, &passed, batch,
+                                     SP_BATCH, &n);
+        for (size_t i = 0; st == STM_OK && i < n; i++)
+            st = fn(ctx, batch[i].dataset_id, batch[i].paddr, batch[i].born, batch[i].died);
+        if (k % 64u == 0u) stm_dead_tree_forget_leaves(&idx->dead);
+    }
+    stm_dead_tree_forget_leaves(&idx->dead);    /* the lists may be long */
+    damage_told_locked(idx);
+    must_unlock(&idx->lock);
+    return st;
+}
+
 /* ---- What tests ask. ---- */
 
 #ifdef STRATUM_BUILD_TESTING_HOOKS
@@ -1617,7 +1640,8 @@ stm_status stm_snapshot_index_reconcile_mark(stm_snapshot_index *idx,
     while (s == STM_OK && !at.end) {
         stm_dead_entry batch[SP_BATCH];
         size_t n = 0;
-        s = stm_dead_tree_read_nodes(&idx->dead, &at, &passed, batch, SP_BATCH, &n);
+        s = stm_dead_tree_read_kind(&idx->dead, STM_DEAD_NODE, &at, &passed, batch,
+                                    SP_BATCH, &n);
         for (size_t i = 0; s == STM_OK && i < n; i++)
             fn(ctx, batch[i].paddr, STM_BOOTSTRAP_NODE_BLOCKS);
     }

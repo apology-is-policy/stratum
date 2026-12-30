@@ -676,6 +676,14 @@ typedef struct {
 /* The engine handle.                                                         */
 /* ========================================================================= */
 
+/* A node that a salvage scan of a tree in use found damaged. */
+typedef struct {
+    uint64_t   paddr, gen;
+    uint64_t   at;                          /* stm_mono_ns */
+    stm_status why;                         /* STM_OK: none */
+} eng_unread;
+#define ENG_UNREAD_KEPT 8u
+
 struct stm_btree_engine {
     const stm_btree_store_vtable *vt;       /* borrowed */
     void                         *vt_ctx;
@@ -718,6 +726,14 @@ struct stm_btree_engine {
     uint32_t    left_ripe;
     bool        unproven;                   /* the commit under way */
     uint64_t    looks;                      /* the one that is read all the same, or 0 */
+
+    /* stm_btree_engine_scan_range_salvage_or_trylock runs under locks that the tree's
+     * writers wait for, and a bad sector may cost its device seconds at each reading: such
+     * a scan takes the last answer for ENG_UNREAD_NS. The last few nodes, under serial_mu;
+     * none that was found before `unread_since`. */
+    eng_unread       unread[ENG_UNREAD_KEPT];
+    uint32_t         unread_next;
+    _Atomic(uint64_t) unread_since;
 
     /* 9.8-LF-1 / 9.8-LF-2: lock-free concurrency substrate.
      *

@@ -622,6 +622,9 @@ cover = [a_off, a_end)   (block-aligned, fully contains all stuck-out extents)
 | `sync_multi_read_answers_a_device_error_over_a_bad_replica` (`test_sync_multi`) | round 4 F4: a mirror read whose first replica's device fails and second fails its tag answers the device error |
 | `sync_multi_cold_read_and_promote_answer_a_device_error_over_a_bad_replica` (`test_sync_multi`) | the same for a COLD record's chunk, read and promoted; with both tags failing, a bad record |
 | `corvus_write_into_a_big_cold_record_on_a_fragmented_pool_commits` and its two siblings (`test_corvus_mount`) | round 4 F1: on a pool with no free run of a recordsize, the drain promotes an older pool's big cold record in pieces and the commit succeeds (with frees pending too); in a home the logout after it locks the home |
+| `fs_a_node_that_stops_reading_keeps_no_write_beside_it` (test_fs_damage) | A leaf of a file's records answers `EIO`, or fails its tag, while the pool is mounted: blocks right before and behind what it holds are written, committed and there after a remount; a block of its own is refused at the write |
+| `fs_a_node_that_stops_reading_under_a_write_holds_no_commit_up` (test_fs_damage) | A write over all that the leaf holds, one block of it let in when it read, and one block of a record that reaches among its keys: the commit goes through, another file's bytes are durable, the file's `fsync` answers `STM_EIO` once, and its old bytes are there when the leaf reads again |
+| `fs_a_node_that_stops_reading_for_a_while_loses_no_write` (test_fs_damage) | The device away as a whole, or the leaf at one reading or two: the commit fails, the run stays, and goes out with the next; at three readings in a row it is dropped |
 | `fs_a_bad_sector_under_a_record_drops_the_run_and_reports_it` | O1 (vote 146): every read of the sectors under a record answers `EIO`; a write into it is dropped after each replica is read twice, reported once, and the pool commits |
 | `fs_a_read_error_that_clears_on_the_re_read_costs_no_write`, `fs_a_tag_failure_that_clears_on_the_re_read_costs_no_write` | one `EIO` or one flipped byte on the drain's first read of a record: the second read gives the bytes and the run lands |
 | `fs_a_write_into_a_cold_record_with_no_content_entry_is_dropped`, `..._its_content_entry_disowns_is_dropped` | round 5 F1: a COLD record whose CAS entry is gone, or names another length, drops a write into it (witnesses of guards in place) |
@@ -717,7 +720,16 @@ that guard turns red. `test_fs` holds 294 tests and
   block grid it cannot rewrite (a split point, or a widening past
   `4 * recordsize`). It records the run (`fs_note_write_error_locked`); the
   record keeps its old bytes, every other run and inode still drains, and
-  the commit goes on. A failure of the pool's metadata (an index node, the
+  the commit goes on. The same goes for a run over a range of which a node of
+  the dataset's tree that may hold the file's records there is damaged: then
+  nobody can take the old records out, nor put new ones where that node takes
+  the key. `stm_extent_range_is_lost` says so after two more readings from the
+  medium, each asked for with the caches dropped and followed by the same
+  question to the device's labels. A write is refused at once where one of its
+  two ends lies in what the node may hold; one that spans all of it, one that
+  was let in when the node still read, and one into a record that reaches from
+  the leaf before among the node's keys are met at the drain. A failure of
+  other metadata (another tree's node, the
   allocator, the keyschema's state), of a device write or flush, a device
   read error other than `STM_EIO` (it may clear), `STM_EIO` from a device
   that reads none of its labels, `STM_ENOSPC` or

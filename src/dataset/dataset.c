@@ -1963,7 +1963,7 @@ static stm_status ds_scan_engine_range_at(
         uint64_t root_paddr, uint64_t root_gen, const uint8_t root_csum[32],
         const void *lo_key, size_t lo_key_len,
         const void *hi_key, size_t hi_key_len,
-        stm_btree_engine_iter_cb cb, stm_btree_engine_unreadable_cb on_bad,
+        stm_btree_engine_iter_cb cb, stm_btree_engine_unscanned_cb on_bad,
         void *cb_ctx) {
     if (!idx || !cb) return STM_EINVAL;
     if (dataset_id == 0) return STM_EINVAL;
@@ -2014,7 +2014,7 @@ stm_status stm_dataset_index_scan_engine_range_salvage_at(
         uint64_t root_paddr, uint64_t root_gen, const uint8_t root_csum[32],
         const void *lo_key, size_t lo_key_len,
         const void *hi_key, size_t hi_key_len,
-        stm_btree_engine_iter_cb cb, stm_btree_engine_unreadable_cb on_bad,
+        stm_btree_engine_iter_cb cb, stm_btree_engine_unscanned_cb on_bad,
         void *cb_ctx) {
     if (!on_bad) return STM_EINVAL;
     return ds_scan_engine_range_at(idx, dataset_id, root_paddr, root_gen,

@@ -130,14 +130,16 @@ The fs-level surface is `stm_fs_{mark,unmark}_snapshot_compromised`
   *before* the mechanism. The lookup + the flag check run under one
   `fs->global` EX hold, so a racing unmark is never torn.
 - **Mechanism (9.7-impl-4)** — validate-then-swap. After the gate:
-  (1) refuse `STM_ENOTSUPPORTED` if a newer snapshot of the dataset
-  exists (the v1.0 limitation — see below); (2) **validate** the
+  (1) claim every newer snapshot of the dataset, which goes with the
+  rollback, and refuse `STM_EBUSY` if one is held or cloned (below);
+  (2) **validate** the
   snapshot's captured `(di_tree_root, di_root_gen, di_root_csum)`
   triple via `stm_dataset_index_verify_engine_at` — a throwaway engine
   opened at the triple + `stm_btree_engine_verify`; a bad triple
   refuses `STM_ECORRUPT` (a true no-op, fs not wedged), an all-zero
   "empty dataset" triple verifies trivially; read the view's data
-  blocks, whose counts the rollback sets, refusing if the walk fails or
+  blocks, whose counts the rollback sets, and its cold records, whose
+  names it leaves their chunks, refusing if the walk fails or
   a view names a free block; (3) drain every dirty
   buffer (`fs_flush_all_locked`) — the FIRST destructive step, so
   every refusal above is a true no-op (R160 P1-1: validating *after*
@@ -146,8 +148,11 @@ The fs-level surface is `stm_fs_{mark,unmark}_snapshot_compromised`
   walks below read that tree as what is still held, so it has to be the
   tree after every drop, and read from the last committed root a record
   dropped since is still there. What was written is durable from here,
-  as if the caller had committed, and a refusal below (the floors)
-  leaves only that. With unwritten changes on a pool out of node space
+  as if the caller had committed, and a refusal below leaves only
+  that: the first is the question whether the snapshot's tree may be
+  live in place of the dataset's own (`stm_sync_may_go_live`,
+  14-extent.md), asked here because a drop in the drain may have freed
+  what the view names, or put it on a list. With unwritten changes on a pool out of node space
   this commit can fail and wedge, where nothing wrote them before: a
   remount drops them and the rollback can be asked for again; (5) swap
   the dataset
@@ -185,13 +190,16 @@ The fs-level surface is `stm_fs_{mark,unmark}_snapshot_compromised`
 - **Data-extent reclamation (9.7-impl-4c)** — the data-tier sibling of
   the above, run in the same pre-commit window:
   `fs_rollback_reclaim_diverged_extents` walks the EXTENT keyspace of
-  both trees (`stm_extent_index_collect_engine_data_paddrs_at` →
+  the old tree, and step (2) has walked the view's
+  (`stm_extent_index_collect_engine_data_paddrs_at` →
   `stm_dataset_index_scan_engine_range_at` → `stm_btree_engine_scan_range`,
   decoding each value to its HOT replica paddrs), set-differences the
   data-paddr sets, and takes every count off `old \ snap` -- the data-tier
   projection of the same live-divergence term. A paddr a HOT extent
   reflink-shares across the snapshot boundary lands in the snapshot set
-  and is excluded. Same best-effort + walk-must-complete posture as the
+  and is excluded. So is one written before the capture: a sound view has
+  every such paddr that the old tree has, and where this one has not, an
+  older snapshot may. Same best-effort + walk-must-complete posture as the
   node reclaim.
 - **The view's counts** -- after the swap a block's only holders are the
   view's records (a clone's hold no count, and a clone has no snapshot of
@@ -203,9 +211,9 @@ The fs-level surface is `stm_fs_{mark,unmark}_snapshot_compromised`
   failure there refuses, and a count that cannot be set wedges.
 - **Cold-extent reclamation (9.7-impl-4c-ii)** — the CAS-tier sibling,
   run in the same pre-commit window: `fs_rollback_reclaim_diverged_cold`
-  walks the EXTENT keyspace of both trees
+  walks the EXTENT keyspace of the old tree, as step (2) has the view's
   (`stm_extent_index_collect_engine_cold_records_at`), and
-  `stm_cas_deref`s each old-tree COLD record with no partner in the
+  derefs each old-tree COLD record with no partner in the
   snapshot tree, as multisets of record identity: `(content_hash, gen,
   link_gen)`, and never the key, since COLLAPSE and INSERT move a record
   and keep its reference. A **per-record merge, not a per-hash count
@@ -217,13 +225,18 @@ The fs-level surface is `stm_fs_{mark,unmark}_snapshot_compromised`
   identity may pair either way, since each holds a reference of its own.
   The derefs feed the rollback commit's CAS auto-GC sweep. Same
   best-effort + walk-must-complete posture; this reclaim NEVER
-  over-derefs (a shared record always has its partner).
+  over-derefs (a shared record always has its partner). Where a chunk's
+  count was short before, one name for each record of the view stays
+  (`fs_deref_beside`): neither this, nor the entries below, nor a step that
+  a commit for room takes on the way goes below that.
 - **What the live tree had let go of** (`stm_snapshot_rollback_lists`) --
   every entry of the dataset that died since the capture, whichever snapshot
   held it: the target, a newer one, or a deleted one still on its way. One
   born before the capture is in the view and lives again; the entry goes and
   nothing is freed. One born since is in no view that is left, and is freed or
-  dereffed. The entry says which it is, so no tree is read for it, and no hash
+  dereffed, but for a block that the view names after all, which stays
+  (14-extent.md, "What goes live is asked first"). The entry says which it is, so
+  no tree is read for it, and no hash
   is matched by count (`cold_rollback.tla`). `stm_snapshot_rollback_measure`
   has read all of them after the first commit, and the admission has asked for
   their room. An entry in a damaged node counts with its node as one, and goes out of
@@ -239,7 +252,8 @@ The fs-level surface is `stm_fs_{mark,unmark}_snapshot_compromised`
   `stm_snapshot_forget_past_rollback` deletes one that owes nothing: its entries
   go with the pass above. A deleted snapshot newer than the target that was still
   giving back owes nothing any more either.
-- **The order**: view's data blocks -> drain -> commit -> measure -> node walk ->
+- **The order**: view's blocks and cold records -> drain -> commit -> may it go live ->
+  measure -> node walk ->
   admission (refused: a pressure commit, the walk again, admission again) ->
   floors -> swap -> view's counts -> newer snapshots leave the index -> node
   frees -> the credit held to what they gave (misfit: wedge) -> data -> cold ->
@@ -603,7 +617,7 @@ its bytes are whole. The count is in the bootstrap stats as restored_nodes.
 
 | Suite | Count | Coverage |
 |---|---|---|
-| `test_snapshot` | 77 | Lifecycle (create / delete / hold / release w/ all error paths); concurrent stress on per-dataset + same-dataset chains; SnapIdMonotonic / BirthTxgMonotonic / HoldPreventsDelete / TreeRootImmutable / ChainTxgOrdered / ChainAcyclic; persist roundtrip including persisted holds + ABSENT slots; idempotent commit; tamper detection (csum/key); next_id + current_txg seeding from on-disk + UB; the captured root triple; the store of the dead: who names a dropped block, steps and their cursor, a rollback's pass, an entry refused, a damaged node, lists far past any leaf. |
+| `test_snapshot` | 78 | Lifecycle (create / delete / hold / release w/ all error paths); concurrent stress on per-dataset + same-dataset chains; SnapIdMonotonic / BirthTxgMonotonic / HoldPreventsDelete / TreeRootImmutable / ChainTxgOrdered / ChainAcyclic; persist roundtrip including persisted holds + ABSENT slots; idempotent commit; tamper detection (csum/key); next_id + current_txg seeding from on-disk + UB; the captured root triple; the store of the dead: who names a dropped block, steps and their cursor, a rollback's pass, an entry refused, a damaged node, lists far past any leaf. |
 | `test_fs_snapshot_lists` | 34 | Nodes and blocks of real files under snapshots, deletes and rollbacks, over mounts. |
 | `test_fs_snapshot_steps` | 21 | Steps over commits, a mount and a crash; an operation out of room takes what is owed; snapshots against a plain model. |
 | `test_fs_snapshot_capacity` | 3 | What once stopped at 256 entries. |

@@ -468,6 +468,19 @@ stm_status stm_btree_engine_scan_range(stm_btree_engine *eng,
 typedef int (*stm_btree_engine_unreadable_cb)(uint64_t paddr, stm_status why,
                                               void *ctx);
 
+/* The keys that a node may have, by the pivots above it: from `from` on (NULL: from the
+ * first there is) up to `to`, which is another's (NULL: to the last). */
+typedef struct {
+    const void *from, *to;
+    size_t      from_len, to_len;
+} stm_btree_engine_keys;
+
+/* The same of a salvage scan: a pair whose key is in `of` was not given unless a pending
+ * message is it, and no other pair is missing. The keys are the engine's, for the call. */
+typedef int (*stm_btree_engine_unscanned_cb)(uint64_t paddr,
+                                             const stm_btree_engine_keys *of,
+                                             stm_status why, void *ctx);
+
 /*
  * For a tree whose content is not all its owner has, so that a part of it may be
  * lost and the rest go on. From here on a node is damaged when it fails two readings,
@@ -528,7 +541,7 @@ uint64_t stm_btree_engine_left_out(stm_btree_engine *eng, uint64_t *out_since);
  * messages its ancestors hold for its keys are still applied -- each is
  * newer than anything under it, so an INSERT among them is that key's
  * pair -- before the scan goes on past it. Keys only the node's subtree
- * held are not enumerated. Serial path only; same returns as scan_range,
+ * held are not enumerated: they lie in `of`. Serial path only; same returns as scan_range,
  * plus `why` from a stopping `on_bad`.
  */
 STM_MUST_USE
@@ -536,7 +549,7 @@ stm_status stm_btree_engine_scan_range_salvage(stm_btree_engine *eng,
                                         const void *lo_key, size_t lo_key_len,
                                         const void *hi_key, size_t hi_key_len,
                                         stm_btree_engine_iter_cb cb,
-                                        stm_btree_engine_unreadable_cb on_bad,
+                                        stm_btree_engine_unscanned_cb on_bad,
                                         void *ctx);
 
 /*
@@ -718,6 +731,34 @@ stm_status stm_btree_engine_scan_moment_or_trylock(stm_btree_engine *eng,
                                                    stm_btree_engine_iter_cb cb,
                                                    void (*again)(void *ctx),
                                                    void *ctx);
+
+/*
+ * scan_range_salvage for such a caller: under serial_mu from the start, which it
+ * only tries, so STM_EBUSY says that it was held, and that nothing was given.
+ *
+ * A node that was damaged when such a scan read it is put to `on_bad` unread for the
+ * next 10 seconds, or until stm_btree_engine_asks_again, unless another op has read it:
+ * the caller holds locks that the tree's writers wait for, and one bad sector may cost
+ * its device seconds. The last eight such nodes are kept.
+ */
+STM_MUST_USE
+stm_status stm_btree_engine_scan_range_salvage_or_trylock(
+                                        stm_btree_engine *eng,
+                                        const void *lo_key, size_t lo_key_len,
+                                        const void *hi_key, size_t hi_key_len,
+                                        stm_btree_engine_iter_cb cb,
+                                        stm_btree_engine_unscanned_cb on_bad,
+                                        void *ctx);
+
+/*
+ * Whether `why`, of an op on this tree, is the medium's word on a node, and not that the
+ * device is away: STM_ECORRUPT or STM_EBADTAG, or STM_EIO where the store's ask_again,
+ * if it has one, says so. The next reading of any node is the medium's in either case.
+ * For who has to know that a node stays damaged: ask, read again, ask. Takes no lock of
+ * the engine's, so it may be asked inside a pin.
+ */
+STM_MUST_USE
+bool stm_btree_engine_asks_again(stm_btree_engine *eng, stm_status why);
 
 /*
  * The wait between a trylocked form's STM_EBUSY and the next try, taken

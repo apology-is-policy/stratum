@@ -50,6 +50,10 @@ void stm_btree_engine_set_heal_hook_for_test(stm_btree_engine_heal_hook fn,
  * nanoseconds; 0 restores it. */
 void stm_btree_engine_set_window_wait_for_test(uint64_t ns);
 
+/* For how long a trylocked salvage scan takes the last answer of a node that did not read
+ * (UINT64_MAX: as built). */
+void stm_btree_engine_set_unread_kept_for_test(uint64_t ns);
+
 /* The pin check (engine.c). An engine stm_dataset_index_get_engine_pinned
  * resolved may be read only under the EBR pin it was resolved under; every
  * concurrent entry point (lookup, insert, delete, scan) reports a call

@@ -117,9 +117,136 @@ checked by its tag as it is read: a file whose block another write took
 answers `STM_EBADTAG` there. Where extents of one file overlap, the one that
 begins first is read. A lookup elsewhere stops at the last record before
 its offset, since no two overlap; here (`overlaps`) it asks all that begin
-within the longest length before it, in the trees of snapshots too, which no
-mount compares. Without that a long extent would read as a hole behind a
-short one within it.
+within the longest length before it. Without that a long extent would read
+as a hole behind a short one within it.
+
+No mount looks into the trees of snapshots, so a pool whose live trees are
+sound may have a snapshot in which extents of one file overlap. That is found
+where it is read. A lookup nearer than 128 KiB to the file's beginning sees
+all records before its offset anyway. One behind that belongs to a window of
+16 MiB, and no extent that begins before the window in front of it reaches
+into it: so the records that begin in the two are walked once
+(`ex_captured_overlaps`), up to the first two that overlap, and if there are
+any, lookups in this window go back the longest length as above. The answer
+is kept by the checksum of the tree's root, the file's number and the window,
+in a table of 1,024 places; one that has lost its place is found again by
+another walk. A walk is bounded by the two windows, whatever the size of the
+file: 8,192 records where each has one block. A file read from end to end has
+each record compared twice.
+
+A node or a record that does not read is passed over, and what else begins in
+the two windows is still compared: damage in one place takes no other place
+away, and hides no overlap but its own. The walk says of a node that it could
+not read which keys the node may have (24-btree-engine.md, "A scan past a node
+that does not read"), so the offsets that are missing are known. The answer
+then says that it is partial, and where the first two such places are. Lookups
+in such a window go back no further than elsewhere, or each read beside a
+damaged place would cost what one among overlaps does. But what did not read
+may read later, and hold a long extent. So a partial answer lasts 10 s, and a
+lookup whose own scan went through such a place, and met nothing that does not
+read, has the window compared anew before it answers.
+
+A lookup's own scan passes damage over as well: a record that covers the offset
+is the answer, whatever does not read. Where none does, the damage is, if it
+may have held one that does: anywhere in the scan where extents of the window
+overlap, or where the offset is in the file's first 128 KiB, whose extents
+nobody has compared; else only behind the last record that begins at or before
+the offset, so that the other holes of a file with a damaged node stay holes. A
+node that has only what begins behind the offset is no error for it: the hole
+ends where the node may begin. For want of memory the lookup fails, and nothing
+is kept.
+
+A lookup in a live tree is first made as in a tree that reads whole, and looks
+past damage only when it has met some (`ex_around_live`), by the same rules:
+the mount has compared a live tree's extents, so only the last record counts
+unless they overlap. The lookup without the index's lock leaves this to the
+locked one. A change of the tree in a range (a write, a
+truncation, a hole, a move) finds what begins before the range by the same rule
+(`ex_around_live`) and ends at damage where a node that does not read may hold a
+record of the range or take one of its keys: beside such a node a file is written
+as it is read. Where extents overlap it ends there too when such a node may hold
+one that reaches into the range. The scrub's lookup ends at any node that does
+not read. `stm_extent_range_is_lost` tells the write path whether a change that
+failed can ever succeed (26-fs-write-path.md).
+
+Live lookups run under the index's lock, and a damaged sector may cost its device
+seconds at each reading. So the index keeps the file near which one was met last
+(`damaged`), for ten seconds, and begins there with the scan that passes over what
+does not read; that scan takes the engine's last answer for such a node, also for
+ten seconds (24-btree-engine.md). Near a damaged node the locked lookups so read it
+twice in ten seconds, not each of them; each look without the lock that comes to
+it still reads it once. A node that reads again is found by the first such look, by
+a write path that asks for the medium's word, or when the ten seconds are over:
+until then a write there may still be refused.
+
+**What goes live is asked first.** Nothing names a file of a snapshot, and no
+mount asks its tree anything. So whatever makes that tree a live one, a clone
+of it or a rollback to it, asks before it does (`stm_sync_may_go_live`) what
+the next mount that writes would ask, and what no mount can see:
+
+- Each replica of a hot record, on the devices that a mount asks, is held by its
+  device's allocator, in a run at least as long as the record's. A write takes its run as one entry, so a
+  shorter one at the first block is another write's, and the rest is anybody's.
+- The chunk of each cold record is in the content index and has a name left.
+- With this tree beside all live ones no block has two writes, a chunk's blocks
+  included, and no two extents of a file one place
+  (`stm_extent_index_validate_with`, which shares its body with
+  `mount_validate`, but marks no dataset).
+- No block of its runs is on a list for anything but this tree
+  (`stm_snapshot_index_each_block`, 13-snapshot.md): an entry frees its block one
+  day, under the live tree. A drop beside another record of the block makes no
+  entry, only the last one does. So an entry is sound only as the word that the
+  last live record of this very write went after the capture: on a list of the
+  snapshot's own dataset, not from before the capture, with the record's birth.
+
+Records of one write are no contradiction: the live file that a snapshot's
+record is the twin of, a reflink, another clone. A rollback leaves out what it
+takes away itself: the live tree of its dataset, and the entries of the
+dataset's lists since the capture. If one of those names a block of the view it
+goes without the block being freed, also in a step that a commit for room takes
+on the way. No deref of the rollback takes a name that a cold record of the
+view has in its chunk, where the chunk's count was short before. And of the tree
+that goes only blocks written since the capture are freed: an older one that the
+view does not name may be an older snapshot's. A rollback asks behind its drain and first
+commit, since a drop in the drain may free what the view names; a refusal there
+leaves the dataset as if the caller had committed.
+
+A dataset that this mount has marked DAMAGED is read once more, by the root that
+the pool has for it, since the next mount begins without marks; if that fails
+again it is left out, and a snapshot that may be the last good one stays
+clonable (vote 182). If a tree that is not marked, or a list, is on a device that
+does not give it now, there is no answer, and the question ends with `STM_EIO`.
+What contradicts itself is `STM_ECORRUPT`; a node or a record of the snapshot
+that does not read answers with its damage, `STM_EBADTAG` among them, and want of
+memory is `STM_ENOMEM`. A node of the lists that fails two readings is left out
+from then on, as wherever it is met (13-snapshot.md, "Damage"): an entry that
+nobody can read frees nothing.
+
+Two things are not asked. The blocks of the tree's own nodes: a mount takes back
+a free node that a snapshot names, and nothing here leaves one. And whether a
+chunk has as many names as records: only that it has one. A rollback has the
+view's records at hand and raises a count that is short to their number behind
+the swap, as it sets the blocks' counts. A clone's records hold no name and
+nobody counts them, so a clone beside a chunk whose count is short can lose it,
+when other files give up the names that are left.
+
+It costs one walk of all live extents, of the snapshot's and of all lists, and
+the memory of a mount's comparison, with every call on the pool waiting, reads
+too (`fs->global` is held exclusively). On GitHub's Linux machines, with the pool
+in the system's cache, a clone of a snapshot of 100,000 extents took 0.13 to
+0.18 s to be asked beside one live tree of as many, and 0.26 to 0.36 s beside
+five; the mount of the pool with the one took 0.36 to 0.63 s. A list of 100,000
+entries added nothing that one could measure. The memory is 24 bytes for each
+run of the snapshot, in one piece that doubles as it grows; the leaves of the
+lists are let go every 4,096 entries.
+
+A send of a snapshot in which extents of a file overlap is refused as well: its
+receiver writes one extent after the other, and the short one would drop the
+long one whole. An incremental send compares all records, those that it does
+not send too, since the receiver has them. A receiver refuses a stream in which
+an extent begins before the end of the one before it, or whose files go back.
+The files can be copied out of the snapshot.
+
 `stm_sync_conflicts` and `stm_fs_conflicts` hand it on; stratumd says the
 files by their paths (21-stratumd.md).
 
@@ -235,7 +362,7 @@ persisted gen.
 ```c
 stm_status stm_extent_index_collect_engine_data_paddrs_at(
         idx, dataset_id, root_paddr, root_gen, root_csum[32],
-        stm_extent_paddr_cb cb, void *cb_ctx);
+        born_lo, stm_extent_paddr_cb cb, void *cb_ctx);
 ```
 
 `collect_engine_data_paddrs_at` enumerates every DATA-tier
@@ -251,8 +378,9 @@ corrupt COLD value still aborts the walk) but contribute no paddr —
 their CAS-tier storage is reclaimed separately (9.7-impl-4c-ii).
 
 `stm_fs_rollback_snapshot`'s `fs_rollback_reclaim_diverged_extents`
-calls it on the pre-rollback live root AND the snapshot root, then
-set-differences the two paddr sets and `stm_alloc_free`s `old \ snap`
+calls it on the pre-rollback live root with the capture as `born_lo`, so
+that only blocks written since come up, and `stm_alloc_free`s those that
+are not in the view (the snapshot's blocks, read in full before the swap)
 — the data half of `dead_tree.tla::Rollback`'s `since`. A paddr a HOT extent reflink-shares across the
 snapshot boundary is referenced by a snapshot-tree extent, so it
 lands in the snapshot set and the difference excludes it. An all-zero
@@ -690,7 +818,7 @@ layout changes.
 
 | Suite | Count | Coverage |
 |---|---|---|
-| `test_extent_index` | 90 | Lifecycle (create / close / advance_txg with all error paths including R34 P3-2 NULL-idx parity). Write — basic insert + lookup roundtrip; refuses zero-len, zero-args, off+len overflow, future write_gen, overlap with existing in-ino, paddr already-in-use. Overwrite — into hole returns no drops; drops one extent; drops multiple overlapping; doesn't touch other (ds, ino); refuses paddr-cycle (new_paddr equals a dropped extent); refuses paddr-collision with live extent in different (ds, ino); refuses bad args. Truncate — drops past-size extents; truncate-to-zero drops all; no drops when new_size > max extent end; doesn't touch other (ds, ino). DeleteFile — drops all in (ds, ino); idempotent on empty (ds, ino). Lookup — hole boundaries (off < extent.off, off ≥ extent.off+extent.len, off=last byte); unknown (ds, ino) returns ENOENT. Iter — returns off-ascending despite insertion order; early terminate on cb=false; filters by (ds, ino). Multi-replica write / overwrite / truncate / reflink (P7-6 / P7-16). ERRORCHECK reentry — cb-runs-under-lock smoke test. Concurrent stress — 4 workers × 256 ops each on disjoint (ds, ino) all serialize cleanly. **R34 P2-1 regression** — out-arg zeroing on `idx==NULL` early return for overwrite / truncate / delete_file. **9.7-impl-4c `collect_engine_data_paddrs_at`** (2 tests) — arg validation (NULL idx / NULL cb / dataset_id=0 / dataset-index-unattached EINVAL); all-zero "empty dataset" triple → STM_OK with cb never invoked (the real-tree walk on committed trees is covered end-to-end by `test_fs`'s rollback-reclaim integration test). **9.7-impl-4c-ii `collect_engine_cold_records_at`** (2 tests) — same arg-validation + empty-triple shape for the COLD-record collector. What a mount asks of records that share a block, field by field (`ex_validate_refuses_records_that_share_a_block_and_differ`, past the write checks by `stm_extent_put_for_test`), and the same of random sets against a comparison of all pairs (`ex_validate_answers_as_all_pairs_do`); each of its allocations refused once; what a tree said that does not read to its end is left out. The serials an encoder refuses. |
+| `test_extent_index` | 105 | Lifecycle (create / close / advance_txg with all error paths including R34 P3-2 NULL-idx parity). Write — basic insert + lookup roundtrip; refuses zero-len, zero-args, off+len overflow, future write_gen, overlap with existing in-ino, paddr already-in-use. Overwrite — into hole returns no drops; drops one extent; drops multiple overlapping; doesn't touch other (ds, ino); refuses paddr-cycle (new_paddr equals a dropped extent); refuses paddr-collision with live extent in different (ds, ino); refuses bad args. Truncate — drops past-size extents; truncate-to-zero drops all; no drops when new_size > max extent end; doesn't touch other (ds, ino). DeleteFile — drops all in (ds, ino); idempotent on empty (ds, ino). Lookup — hole boundaries (off < extent.off, off ≥ extent.off+extent.len, off=last byte); unknown (ds, ino) returns ENOENT. Iter — returns off-ascending despite insertion order; early terminate on cb=false; filters by (ds, ino). Multi-replica write / overwrite / truncate / reflink (P7-6 / P7-16). ERRORCHECK reentry — cb-runs-under-lock smoke test. Concurrent stress — 4 workers × 256 ops each on disjoint (ds, ino) all serialize cleanly. **R34 P2-1 regression** — out-arg zeroing on `idx==NULL` early return for overwrite / truncate / delete_file. **9.7-impl-4c `collect_engine_data_paddrs_at`** (2 tests) — arg validation (NULL idx / NULL cb / dataset_id=0 / dataset-index-unattached EINVAL); all-zero "empty dataset" triple → STM_OK with cb never invoked (the real-tree walk on committed trees is covered end-to-end by `test_fs`'s rollback-reclaim integration test). **9.7-impl-4c-ii `collect_engine_cold_records_at`** (2 tests) — same arg-validation + empty-triple shape for the COLD-record collector. What a mount asks of records that share a block, field by field (`ex_validate_refuses_records_that_share_a_block_and_differ`, past the write checks by `stm_extent_put_for_test`), and the same of random sets against a comparison of all pairs (`ex_validate_answers_as_all_pairs_do`); each of its allocations refused once; what a tree said that does not read to its end is left out. The serials an encoder refuses. |
 | `test_fs` | 298 | The fs-integration suite, with the binaries split from it (`test_fs_phase8`, `test_fs_write_path`, `test_fs_identity`, `test_fs_windows`, `test_fs_frag`, `test_fs_clone`) (cross-referenced here for the data-path coverage it exercises via the extent index). Extent-relevant: write/read 4 KiB roundtrip; read-hole returns zeros; write-args validation; COW-drop routing (to alloc-free without a snapshot, to the snap dead-list with one); cross-mount durability; multi-extent per ino; **9.7-impl-4c** `fs_rollback_reclaims_diverged_data_extents`; **9.7-impl-4c-ii** `fs_rollback_reclaims_diverged_cold_extents`; **9.7-impl-4c-iii** `fs_rollback_gives_back_what_only_newer_snapshots_held_cold`; **9.7-impl-4d (this chunk)** lifts the impl-4 newer-snapshot refusal and adds 6 new tests: `fs_rollback_destroys_newer_snapshot_cascade` (rolling back past a newer snap now succeeds + the newer snap is destroyed -- replaces the prior `..._refuses_when_newer_snapshot_exists` which pinned the impl-4 STM_ENOTSUPPORTED behavior); `fs_rollback_refuses_when_newer_snapshot_held` (R160 P1-1 -- pre-drain `STM_EBUSY` refusal as a true no-op; both snapshots remain PRESENT post-refusal); `fs_rollback_4d_frees_newer_snap_case_b_data_garbage` (case-(b) HOT-extent garbage in a newer snap's data dead-list IS reclaimed at rollback); `fs_rollback_4d_keeps_case_a_data_paddrs_live` (case-(a) -- a paddr in s.view that ALSO appears in a newer snap's data dead-list stays allocated; the post-rollback live tree reads through it); `fs_rollback_4d_destroys_multiple_newer_snaps` (a chain of 3 newer snaps -> all ABSENT post-rollback, target is most-recent); `fs_rollback_4d_cold_dedup_correct` (cold-tier counted subtraction -- a hash unique to the newer snap's dead-list dereffes correctly; the case-(a) hash in s.view stays at refcount 1). API-surface tests: `snapshot_collect_newer_empty_returns_ok_null` + `snapshot_collect_newer_returns_ascending_present` (ascending order, only PRESENT snaps, ABSENT slots skipped, args validation). Per-test detail lives in the fs / snapshot reference sections. |
 
 `test_extent` (Phase 4) covers the AEAD-wrap helpers; that suite is
