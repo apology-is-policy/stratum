@@ -159,11 +159,12 @@ stm_status stm_dead_tree_read(stm_dead_tree *t, const stm_dead_range *r,
                               stm_dead_place *at, uint64_t *seeks,
                               stm_dead_damage damage, uint64_t *passed,
                               stm_dead_entry *out, size_t cap, size_t *n);
-/* The same for every node entry of every dataset; *n is 0 at the end only. */
+/* The same for every entry of one kind, of every dataset; *n is 0 at the end only. `at`
+ * begins with length 0. */
 STM_MUST_USE
-stm_status stm_dead_tree_read_nodes(stm_dead_tree *t, stm_dead_place *at,
-                                    uint64_t *passed, stm_dead_entry *out,
-                                    size_t cap, size_t *n);
+stm_status stm_dead_tree_read_kind(stm_dead_tree *t, uint8_t kind, stm_dead_place *at,
+                                   uint64_t *passed, stm_dead_entry *out,
+                                   size_t cap, size_t *n);
 
 /* The three phases of a commit. A flush with nothing changed answers the
  * durable root and writes nothing. A flush that fails opens nothing, and the tree
