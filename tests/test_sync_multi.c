@@ -34,6 +34,7 @@
 #include <stratum/cas.h>
 #include <stratum/cas_testing.h>
 #include <stratum/crypto.h>
+#include <stratum/dataset.h>
 #include <stratum/extent.h>
 #include <stratum/extent_testing.h>
 #include <stratum/hash.h>
@@ -14296,6 +14297,13 @@ static void reopen_mirror_pool(stm_bdev *bds[NDEV], stm_alloc *as[NDEV],
  * and both files read by their other replicas. On a device that stays, the same blocks in
  * two records refuse the pool; where that device is missing, nobody asks. So they do on one
  * that is DEGRADED, OFFLINE or in no state: it is written and committed as an ONLINE one. */
+static stm_status evacuated_blocks_go_live(stm_sync *s) {
+    stm_dataset_entry d;
+    STM_ASSERT_OK(stm_dataset_lookup(stm_sync_dataset_index(s), 1, &d));
+    STM_ASSERT_TRUE(d.di_tree_root != 0u);
+    return stm_sync_may_go_live(s, 0u, 1u, d.di_tree_root, d.di_root_gen, d.di_root_csum);
+}
+
 static void evacuated_blocks_leg(const char *tag, bool cold, bool leaves, stm_device_state second) {
     enum { K = 4096 };
     static uint8_t e_was[K], f_was[5 * K], back[5 * K];
@@ -14343,6 +14351,8 @@ static void evacuated_blocks_leg(const char *tag, bool cold, bool leaves, stm_de
     }
     STM_ASSERT(f.paddrs[1] < named && named <= f.paddrs[1] + f_len / K);
     STM_ASSERT_OK(stm_sync_commit(s));
+    /* Whether a tree may go live is asked of the same devices, and of their allocators. */
+    STM_ASSERT_EQ(evacuated_blocks_go_live(s), leaves ? STM_OK : STM_ECORRUPT);
 
     for (int gone = 0; gone < 2; gone++) {
         stm_pool_open_opts po;
@@ -14375,8 +14385,10 @@ static void evacuated_blocks_leg(const char *tag, bool cold, bool leaves, stm_de
         STM_ASSERT(got == K && memcmp(back, e_was, K) == 0);
         STM_ASSERT_OK(stm_sync_read_extent(s, 1, 3, 0, back, sizeof back, &got));
         STM_ASSERT(got == f_len && memcmp(back, f_was, f_len) == 0);
+        STM_ASSERT_OK(evacuated_blocks_go_live(s));
         if (gone) break;
         for (uint16_t i = 1; i < NDEV; i++) STM_ASSERT_OK(stm_sync_attach_alloc(s, i, as[i]));
+        STM_ASSERT_OK(evacuated_blocks_go_live(s));
         stm_status es;
         do es = stm_sync_evacuation_step(s, 1, 2, &was, &is); while (es == STM_OK);
         STM_ASSERT_ERR(es, STM_ENOENT);

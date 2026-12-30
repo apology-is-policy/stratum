@@ -1,0 +1,1394 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/*
+ * fs tests of a damaged dataset (OPEN-BUGS (ca)): a node of one dataset's
+ * live tree that fails its check at mount refuses that dataset, and the
+ * rest of the pool mounts, serves and commits. Each damaged run has an
+ * undamaged twin one variable away.
+ */
+#include "tharness.h"
+#include "test_fs_common.h"
+
+#include <stratum/alloc.h>
+#include <stratum/block_inject.h>
+#include <stratum/bootstrap.h>
+#include <stratum/btree_engine.h>
+#include <stratum/cas.h>
+#include <stratum/cas_testing.h>
+#include <stratum/dataset.h>
+#include <stratum/extent.h>
+#include <stratum/extent_testing.h>
+#include <stratum/fs.h>
+#include <stratum/fs_testing.h>
+#include <stratum/inode.h>
+#include <stratum/metakey.h>
+#include <stratum/send_recv.h>
+#include <stratum/snapshot.h>
+#include <stratum/super.h>
+#include <stratum/sync.h>
+#include <stratum/types.h>
+
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static const uint8_t k_bytes_a[] = "the pool's own dataset";
+static const uint8_t k_bytes_b[] = "the dataset that is damaged";
+
+typedef struct {
+    uint64_t b;        /* the second dataset */
+    uint64_t rb;       /* its root directory */
+    uint64_t fa;       /* a file in dataset 1 */
+    uint64_t fb;       /* a file in b */
+    uint64_t fr;       /* a file in b with a record */
+    uint64_t fc;       /* two empty files in b */
+    uint64_t fd;
+    uint64_t snap;     /* a snapshot of b */
+    uint64_t root_a;   /* the trees' roots at the unmount */
+    uint64_t root_b;
+} dmg_pool_ids;
+
+static uint64_t dmg_root_of(stm_fs *fs, uint64_t ds)
+{
+    stm_dataset_entry e;
+    memset(&e, 0, sizeof e);
+    STM_ASSERT_OK(stm_fs_dataset_lookup(fs, ds, &e));
+    return e.di_tree_root;
+}
+
+static void dmg_smash(uint64_t paddr)
+{
+    uint8_t junk[4096];
+    memset(junk, 0x5a, sizeof junk);
+    int fd = open(g_tmp_path, O_WRONLY);
+    STM_ASSERT(fd >= 0);
+    if (fd < 0) return;
+    ssize_t w = pwrite(fd, junk, sizeof junk,
+                       (off_t)(stm_paddr_offset(paddr) * 4096u));
+    STM_ASSERT_EQ(w, (ssize_t)sizeof junk);
+    close(fd);
+}
+
+/* Formats and mounts a pool with dataset 1 and a dataset "b", a file in
+ * each, a snapshot of b, and `extra` more files in b (to give its tree
+ * more than one node); commits and unmounts. */
+static void dmg_build(const char *tag, unsigned extra, dmg_pool_ids *ids)
+{
+    memset(ids, 0, sizeof *ids);
+    make_tmp(tag);
+    stm_fs_format_opts fopts = default_format_opts();
+    STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
+    stm_fs_mount_opts mopts = rw_mount_opts();
+    stm_fs *fs = NULL;
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+    if (!fs) return;
+    uint64_t r = 0;
+    STM_ASSERT_OK(stm_fs_init_dataset_root(fs, 1, 0755u, 0, 0, &r));
+    STM_ASSERT_OK(stm_fs_create_dataset(fs, 1, "b", &ids->b));
+    STM_ASSERT_OK(stm_fs_init_dataset_root(fs, ids->b, 0755u, 0, 0, &ids->rb));
+    STM_ASSERT_OK(stm_fs_create_file(fs, 1, 1, (const uint8_t *)"fa", 2,
+                                     0644u, 0, 0, &ids->fa));
+    STM_ASSERT_OK(stm_fs_create_file(fs, ids->b, ids->rb,
+                                     (const uint8_t *)"fb", 2,
+                                     0644u, 0, 0, &ids->fb));
+    STM_ASSERT_OK(stm_fs_create_file(fs, ids->b, ids->rb,
+                                     (const uint8_t *)"fr", 2,
+                                     0644u, 0, 0, &ids->fr));
+    STM_ASSERT_OK(stm_fs_create_file(fs, ids->b, ids->rb,
+                                     (const uint8_t *)"fc", 2,
+                                     0644u, 0, 0, &ids->fc));
+    STM_ASSERT_OK(stm_fs_create_file(fs, ids->b, ids->rb,
+                                     (const uint8_t *)"fd", 2,
+                                     0644u, 0, 0, &ids->fd));
+    static uint8_t rec[8192];
+    memset(rec, 'R', sizeof rec);
+    STM_ASSERT_OK(stm_fs_write(fs, ids->b, ids->fr, 0, rec, sizeof rec));
+    STM_ASSERT_OK(stm_fs_write(fs, 1, ids->fa, 0, k_bytes_a, sizeof k_bytes_a));
+    STM_ASSERT_OK(stm_fs_write(fs, ids->b, ids->fb, 0, k_bytes_b,
+                               sizeof k_bytes_b));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_create_snapshot(fs, ids->b, "s", 1, &ids->snap));
+    for (unsigned i = 0; i < extra; i++) {
+        char nm[40];
+        int n = snprintf(nm, sizeof nm, "file-with-a-long-name-%04u", i);
+        uint64_t ino = 0;
+        STM_ASSERT_OK(stm_fs_create_file(fs, ids->b, ids->rb,
+                                         (const uint8_t *)nm, (uint8_t)n,
+                                         0644u, 0, 0, &ino));
+    }
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    ids->root_a = dmg_root_of(fs, 1);
+    ids->root_b = dmg_root_of(fs, ids->b);
+    STM_ASSERT(ids->root_a != 0u && ids->root_b != 0u);
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+}
+
+static stm_fs *dmg_mount(bool read_only, stm_status *out_mount)
+{
+    stm_fs_mount_opts mopts = rw_mount_opts();
+    mopts.read_only = read_only;
+    stm_fs *fs = NULL;
+    *out_mount = stm_fs_mount(g_tmp_path, &mopts, &fs);
+    return fs;
+}
+
+static bool dmg_reads(stm_fs *fs, uint64_t ds, uint64_t ino,
+                      const uint8_t *want, size_t len)
+{
+    uint8_t buf[64];
+    size_t got = 0;
+    if (stm_fs_read(fs, ds, ino, 0, buf, len, &got) != STM_OK) return false;
+    return got == len && memcmp(buf, want, len) == 0;
+}
+
+/* One op of the battery: its name and what it answered. */
+typedef struct { const char *op; stm_status rc; } dmg_rc;
+enum { DMG_OPS = 22 };
+
+/* Every kind of op on dataset b, in an order in which each succeeds on a
+ * whole b; init_dataset_root on a rooted dataset answers STM_EEXIST. */
+static void dmg_battery(stm_fs *fs, const dmg_pool_ids *id, dmg_rc out[DMG_OPS])
+{
+    const uint64_t b = id->b, rb = id->rb, fb = id->fb;
+    unsigned k = 0;
+    uint8_t buf[64];
+    size_t got = 0;
+    uint64_t ino = 0, cur = 0, copied = 0;
+    struct stm_inode_value iv;
+    stm_fs_dirent_entry ents[4];
+    size_t nret = 0;
+    uint32_t xsz = 0;
+    bool replaced = false;
+#define DMG_OP(name, call) do { out[k].op = (name); out[k].rc = (call); k++; } while (0)
+    DMG_OP("read", stm_fs_read(fs, b, fb, 0, buf, sizeof k_bytes_b, &got));
+    static uint8_t rec[8192];
+    memset(rec, 'r', sizeof rec);
+    DMG_OP("write", stm_fs_write(fs, b, fb, 0, "W", 1));
+    DMG_OP("write-record", stm_fs_write(fs, b, id->fr, 8192, rec, sizeof rec));
+    DMG_OP("stat", stm_fs_stat(fs, b, fb, &iv));
+    DMG_OP("lookup", stm_fs_lookup(fs, b, rb, (const uint8_t *)"fb", 2, &ino));
+    DMG_OP("readdir", stm_fs_readdir(fs, b, rb, rb, 0, &cur, ents, 4, &nret));
+    DMG_OP("create", stm_fs_create_file(fs, b, rb, (const uint8_t *)"n1", 2,
+                                        0644u, 0, 0, &ino));
+    DMG_OP("mkdir", stm_fs_mkdir(fs, b, rb, (const uint8_t *)"d1", 2,
+                                 0755u, 0, 0, &ino));
+    DMG_OP("symlink", stm_fs_symlink(fs, b, rb, (const uint8_t *)"s1", 2,
+                                     (const uint8_t *)"fb", 2, 0, 0, &ino));
+    DMG_OP("link", stm_fs_link(fs, b, rb, (const uint8_t *)"fb", 2,
+                               rb, (const uint8_t *)"l1", 2));
+    DMG_OP("rename", stm_fs_rename(fs, b, rb, (const uint8_t *)"l1", 2,
+                                   rb, (const uint8_t *)"l2", 2, 0));
+    DMG_OP("setxattr", stm_fs_setxattr(fs, b, fb, (const uint8_t *)"user.k", 6,
+                                       (const uint8_t *)"v", 1, 0, &replaced));
+    DMG_OP("getxattr", stm_fs_getxattr(fs, b, fb, (const uint8_t *)"user.k", 6,
+                                       buf, sizeof buf, &xsz));
+    DMG_OP("truncate", stm_fs_truncate(fs, b, fb, 4));
+    DMG_OP("fallocate", stm_fs_fallocate(fs, b, fb, 0, 8, 0));
+    DMG_OP("reflink", stm_fs_reflink(fs, b, id->fr, b, id->fc));
+    DMG_OP("copy", stm_fs_copy_file_range(fs, b, id->fr, 0, b, id->fd, 0,
+                                          16384, &copied));   /* fr's size */
+    DMG_OP("unlink", stm_fs_unlink(fs, b, rb, (const uint8_t *)"l2", 2));
+    stm_sync *s = stm_fs_sync_for_test(fs);
+    const uint64_t gen = stm_sync_current_gen(s);
+    DMG_OP("snapshot", stm_fs_create_snapshot(fs, b, "s2", 2, &cur));
+    DMG_OP("init-root", stm_fs_init_dataset_root(fs, b, 0755u, 0, 0, &ino));
+    DMG_OP("rollback", stm_fs_rollback_snapshot(fs, b, id->snap, true));
+    DMG_OP("clone", stm_fs_create_clone(fs, 1, "c", id->snap, &ino));
+    /* Refused, each answers before it commits anything. */
+    if (stm_fs_dataset_damaged(fs, b))
+        STM_ASSERT_EQ(stm_sync_current_gen(s), gen);
+#undef DMG_OP
+    STM_ASSERT_EQ(k, (unsigned)DMG_OPS);
+}
+
+/* `snap_whole`: the battery's snapshot of b reads whole, so its clone is
+ * made even when b is damaged (vote 182). */
+static void dmg_expect(const dmg_rc rc[DMG_OPS], bool damaged, bool snap_whole)
+{
+    for (unsigned i = 0; i < DMG_OPS; i++) {
+        stm_status want = damaged ? STM_ECORRUPT
+                        : (strcmp(rc[i].op, "init-root") == 0 ? STM_EEXIST
+                                                               : STM_OK);
+        if (snap_whole && strcmp(rc[i].op, "clone") == 0) want = STM_OK;
+        if (rc[i].rc != want)
+            fprintf(stderr, "  op %s answered %d, want %d\n",
+                    rc[i].op, (int)rc[i].rc, (int)want);
+        STM_ASSERT_EQ(rc[i].rc, want);
+    }
+}
+
+/* The damaged run and its whole twin: the same pool, the same ops. */
+static void dmg_one(bool damage)
+{
+    dmg_pool_ids id;
+    dmg_build(damage ? "dmg_one" : "dmg_whole", 0, &id);
+    if (damage) dmg_smash(id.root_b);
+    stm_status ms = STM_OK;
+    stm_fs *fs = dmg_mount(false, &ms);
+    STM_ASSERT_OK(ms);
+    if (!fs) return;
+    STM_ASSERT_EQ(stm_fs_dataset_damaged(fs, id.b), damage);
+    STM_ASSERT(!stm_fs_dataset_damaged(fs, 1));
+    STM_ASSERT_EQ(stm_fs_damaged_count(fs), damage ? 1u : 0u);
+    /* The reconcile could not mark b's tree, so it swept nothing. */
+    STM_ASSERT_EQ(stm_fs_reconcile_status(fs), damage ? STM_ECORRUPT : STM_OK);
+    /* The set is sealed once the mount hands the fs out. */
+    STM_ASSERT_ERR(stm_dataset_index_mark_damaged(
+                       stm_sync_dataset_index(stm_fs_sync_for_test(fs)), 1,
+                       STM_ECORRUPT), STM_EBUSY);
+    STM_ASSERT(!stm_fs_dataset_damaged(fs, 1));
+
+    /* What needs nothing inside b still works. */
+    stm_dataset_entry e;
+    STM_ASSERT_OK(stm_fs_dataset_lookup(fs, id.b, &e));
+    uint64_t found = 0, child = 0;
+    STM_ASSERT_OK(stm_fs_lookup_child_dataset(fs, 1, "b", 1, &found));
+    STM_ASSERT_EQ(found, id.b);
+    STM_ASSERT_OK(stm_fs_set_dataset_property(fs, id.b, STM_PROP_COMPRESS, 1));
+    STM_ASSERT_OK(stm_fs_create_dataset(fs, id.b, "child", &child));
+
+    /* Dataset 1 serves before b's ops... */
+    STM_ASSERT(dmg_reads(fs, 1, id.fa, k_bytes_a, sizeof k_bytes_a));
+    dmg_rc rc[DMG_OPS];
+    dmg_battery(fs, &id, rc);
+    /* The snapshot's tree is the live one: the smash reaches it too. */
+    dmg_expect(rc, damage, !damage);
+
+    /* A policy pass over the pool says which dataset it could not touch. */
+    STM_ASSERT_OK(stm_fs_set_dataset_property(fs, id.b, STM_PROP_TIERING, 1));
+    stm_fs_migrate_policy_params mp;
+    memset(&mp, 0, sizeof mp);
+    mp.min_age_txgs = UINT64_MAX;               /* nothing old enough to move */
+    stm_fs_migrate_policy_pass_all_stats ps;
+    memset(&ps, 0, sizeof ps);
+    STM_ASSERT_OK(stm_fs_migrate_policy_pass_all(fs, &mp, &ps));
+    STM_ASSERT_EQ(ps.last_err, damage ? STM_ECORRUPT : STM_OK);
+    if (damage) STM_ASSERT_EQ(ps.last_err_dataset_id, id.b);
+    stm_fs_promote_policy_params pp;
+    memset(&pp, 0, sizeof pp);
+    stm_fs_promote_policy_pass_all_stats pps;
+    memset(&pps, 0, sizeof pps);
+    STM_ASSERT_OK(stm_fs_promote_policy_pass_all(fs, &pp, &pps));
+    STM_ASSERT_EQ(pps.last_err, damage ? STM_ECORRUPT : STM_OK);
+    if (damage) STM_ASSERT_EQ(pps.last_err_dataset_id, id.b);
+
+    /* ...and after them it writes and commits: nothing wedged. */
+    static const uint8_t later[] = "written after the mount";
+    static uint8_t rec[8192];
+    memset(rec, 'L', sizeof rec);
+    memcpy(rec, later, sizeof later);
+    STM_ASSERT_OK(stm_fs_write(fs, 1, id.fa, 0, rec, sizeof rec));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT(dmg_reads(fs, 1, id.fa, later, sizeof later));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+
+    /* Each mount finds the damage again; dataset 1 kept its write. */
+    fs = dmg_mount(false, &ms);
+    STM_ASSERT_OK(ms);
+    if (!fs) return;
+    STM_ASSERT_EQ(stm_fs_dataset_damaged(fs, id.b), damage);
+    STM_ASSERT(dmg_reads(fs, 1, id.fa, later, sizeof later));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
+STM_TEST(fs_a_damaged_dataset_refuses_only_itself_at_mount)
+{
+    dmg_one(true);
+}
+
+STM_TEST(fs_the_same_pool_whole_serves_both_datasets)
+{
+    dmg_one(false);
+}
+
+/* The walk meets the damage at the first dataset it reads: dataset 1. */
+STM_TEST(fs_damage_to_the_pools_first_dataset_spares_the_others)
+{
+    dmg_pool_ids id;
+    dmg_build("dmg_first", 0, &id);
+    dmg_smash(id.root_a);
+    stm_status ms = STM_OK;
+    stm_fs *fs = dmg_mount(false, &ms);
+    STM_ASSERT_OK(ms);
+    if (!fs) return;
+    STM_ASSERT(stm_fs_dataset_damaged(fs, 1));
+    STM_ASSERT(!stm_fs_dataset_damaged(fs, id.b));
+    STM_ASSERT(dmg_reads(fs, id.b, id.fb, k_bytes_b, sizeof k_bytes_b));
+    uint8_t buf[64];
+    size_t got = 0;
+    STM_ASSERT_ERR(stm_fs_read(fs, 1, id.fa, 0, buf, sizeof buf, &got),
+                   STM_ECORRUPT);
+    static uint8_t rec[8192];
+    memset(rec, 'Z', sizeof rec);
+    STM_ASSERT_OK(stm_fs_write(fs, id.b, id.fr, 0, rec, sizeof rec));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
+typedef struct { uint64_t *p; size_t n, cap; } dmg_paddrs;
+
+static int dmg_collect(uint64_t paddr, void *ctx)
+{
+    dmg_paddrs *v = ctx;
+    if (v->n == v->cap) {
+        size_t nc = v->cap ? v->cap * 2u : 64u;
+        uint64_t *np = realloc(v->p, nc * sizeof *np);
+        if (!np) return 1;
+        v->p = np;
+        v->cap = nc;
+    }
+    v->p[v->n++] = paddr;
+    return 0;
+}
+
+/* Every block of dataset `ds`'s durable tree, from a fresh mount. */
+static void dmg_tree_blocks(uint64_t ds, dmg_paddrs *out)
+{
+    stm_status ms = STM_OK;
+    stm_fs *fs = dmg_mount(true, &ms);
+    STM_ASSERT_OK(ms);
+    if (!fs) return;
+    stm_btree_engine *eng = NULL;
+    STM_ASSERT_OK(stm_dataset_index_get_engine(
+        stm_sync_dataset_index(stm_fs_sync_for_test(fs)), ds, &eng));
+    if (eng) STM_ASSERT_OK(stm_btree_engine_walk_paddrs(eng, dmg_collect, out));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+}
+
+/* A damaged tree's nodes stay allocated through a read-write mount and a
+ * run of commits that allocate: the reconcile cannot mark them, so it
+ * must sweep nothing. Damage on a node below the root: the walk fails
+ * part way and the records it read before leave the checks. */
+static void dmg_nodes_kept(bool damage)
+{
+    dmg_pool_ids id;
+    dmg_build(damage ? "dmg_kept" : "dmg_kept_whole", 300, &id);
+    dmg_paddrs blocks = {0};
+    dmg_tree_blocks(id.b, &blocks);
+    STM_ASSERT(blocks.n >= 3u);                 /* a tree with a node below its root */
+    if (blocks.n < 3u) { free(blocks.p); return; }
+    uint64_t victim = 0;
+    for (size_t i = 0; i < blocks.n; i++)
+        if (blocks.p[i] != id.root_b) victim = blocks.p[i];
+    if (damage) dmg_smash(victim);
+
+    stm_status ms = STM_OK;
+    stm_fs *fs = dmg_mount(false, &ms);
+    STM_ASSERT_OK(ms);
+    if (!fs) { free(blocks.p); return; }
+    STM_ASSERT_EQ(stm_fs_dataset_damaged(fs, id.b), damage);
+    stm_sync *s = stm_fs_sync_for_test(fs);
+    if (damage) STM_ASSERT_EQ(stm_sync_reconcile_freed_nodes(s), 0u);
+    /* With only a leaf gone most of b's records still read: every op
+     * on b is refused all the same, but for a clone of its snapshot,
+     * taken before the 300 files and so reading whole. (Whole, the
+     * battery's rollback would free b's nodes; dmg_one runs it on a
+     * whole pool.) */
+    if (damage) {
+        dmg_rc rc[DMG_OPS];
+        dmg_battery(fs, &id, rc);
+        dmg_expect(rc, true, true);
+    }
+    for (unsigned i = 0; i < 200; i++) {
+        char nm[16];
+        int n = snprintf(nm, sizeof nm, "a%04u", i);
+        uint64_t ino = 0;
+        STM_ASSERT_OK(stm_fs_create_file(fs, 1, 1, (const uint8_t *)nm,
+                                         (uint8_t)n, 0644u, 0, 0, &ino));
+        if (i % 50u == 49u) STM_ASSERT_OK(stm_fs_commit(fs));
+    }
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    stm_bootstrap *boot = stm_alloc_bootstrap(stm_sync_alloc(s, 0));
+    STM_ASSERT(boot != NULL);
+    size_t freed = 0;
+    for (size_t i = 0; boot && i < blocks.n; i++) {
+        bool held = false;
+        STM_ASSERT_OK(stm_bootstrap_is_allocated(boot, blocks.p[i], &held));
+        if (!held) freed++;
+    }
+    STM_ASSERT_EQ(freed, 0u);
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    free(blocks.p);
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
+STM_TEST(fs_a_damaged_trees_nodes_stay_allocated)
+{
+    dmg_nodes_kept(true);
+}
+
+STM_TEST(fs_a_whole_trees_nodes_stay_allocated)
+{
+    dmg_nodes_kept(false);
+}
+
+/* A read-only mount runs no reconcile; it serves the rest the same way. */
+STM_TEST(fs_a_damaged_dataset_refuses_only_itself_read_only)
+{
+    dmg_pool_ids id;
+    dmg_build("dmg_ro", 0, &id);
+    dmg_smash(id.root_b);
+    stm_status ms = STM_OK;
+    stm_fs *fs = dmg_mount(true, &ms);
+    STM_ASSERT_OK(ms);
+    if (!fs) return;
+    STM_ASSERT(stm_fs_dataset_damaged(fs, id.b));
+    STM_ASSERT(dmg_reads(fs, 1, id.fa, k_bytes_a, sizeof k_bytes_a));
+    uint8_t buf[64];
+    size_t got = 0;
+    STM_ASSERT_ERR(stm_fs_read(fs, id.b, id.fb, 0, buf, sizeof buf, &got),
+                   STM_ECORRUPT);
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
+/* A read of b's root that the device fails, armed as the mount opens the
+ * pool: an I/O error marks b DAMAGED and the rest mounts; an answer that
+ * is not damage still refuses the pool, with `refused`. */
+typedef struct { uint64_t off; stm_status answer; } dmg_fault;
+
+static void dmg_fault_hook(struct stm_bdev *d, int phase, void *arg)
+{
+    const dmg_fault *f = arg;
+    if (phase == STM_FS_MOUNT_HOOK_SYNC_OPEN)
+        stm_bdev_inject_read_range(d, f->off, f->off + 4096u, -1, f->answer);
+}
+
+static void dmg_read_fault(stm_status answer, stm_status refused)
+{
+    dmg_pool_ids id;
+    dmg_build(answer == STM_EIO ? "dmg_eio" : "dmg_busy", 0, &id);
+    dmg_fault f = { stm_paddr_offset(id.root_b) * 4096u, answer };
+    stm_fs_set_mount_open_hook_for_test(dmg_fault_hook, &f);
+    stm_status ms = STM_OK;
+    stm_fs *fs = dmg_mount(false, &ms);
+    stm_fs_set_mount_open_hook_for_test(NULL, NULL);
+    if (answer == STM_EIO) {
+        STM_ASSERT_OK(ms);
+        if (!fs) return;
+        STM_ASSERT(stm_fs_dataset_damaged(fs, id.b));
+        STM_ASSERT_EQ(stm_fs_dataset_damaged_why(fs, id.b), STM_EIO);
+        STM_ASSERT_EQ(stm_fs_dataset_damaged_why(fs, 1), STM_OK);
+        STM_ASSERT(dmg_reads(fs, 1, id.fa, k_bytes_a, sizeof k_bytes_a));
+        STM_ASSERT_OK(stm_fs_unmount(fs));
+    } else {
+        STM_ASSERT_EQ(ms, refused);
+        STM_ASSERT(fs == NULL);
+        if (fs) (void)stm_fs_unmount(fs);
+    }
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
+STM_TEST(fs_a_read_the_device_fails_marks_the_dataset_damaged)
+{
+    dmg_read_fault(STM_EIO, STM_OK);
+}
+
+/* A device that answers busy is not damage: the engine reads it as the
+ * device's try-again, and the mount refuses the pool with it. */
+STM_TEST(fs_a_walk_fault_that_is_not_damage_still_refuses_the_pool)
+{
+    dmg_read_fault(STM_EBUSY, STM_EAGAIN);
+}
+
+static void dmg_rw_block(uint64_t paddr, uint8_t *buf, bool write)
+{
+    int fd = open(g_tmp_path, write ? O_WRONLY : O_RDONLY);
+    STM_ASSERT(fd >= 0);
+    if (fd < 0) return;
+    off_t at = (off_t)(stm_paddr_offset(paddr) * 4096u);
+    ssize_t n = write ? pwrite(fd, buf, 4096, at) : pread(fd, buf, 4096, at);
+    STM_ASSERT_EQ(n, (ssize_t)4096);
+    close(fd);
+}
+
+/* Smashes a node of dataset `ds`'s tree, not its root, that the mount's
+ * extent sweep never reads (it holds only names and inodes): one a
+ * read-only mount, which runs no reconcile, leaves unmarked. */
+static bool dmg_smash_off_extents(uint64_t ds, uint64_t root)
+{
+    dmg_paddrs blocks = {0};
+    dmg_tree_blocks(ds, &blocks);
+    bool found = false;
+    static uint8_t keep[4096];
+    for (size_t i = 0; i < blocks.n && !found; i++) {
+        if (blocks.p[i] == root) continue;
+        dmg_rw_block(blocks.p[i], keep, false);
+        dmg_smash(blocks.p[i]);
+        stm_status ms = STM_OK;
+        stm_fs *fs = dmg_mount(true, &ms);
+        bool unmarked = (ms == STM_OK && fs && !stm_fs_dataset_damaged(fs, ds));
+        if (fs) STM_ASSERT_OK(stm_fs_unmount(fs));
+        if (unmarked) { found = true; break; }
+        dmg_rw_block(blocks.p[i], keep, true);      /* not this one: put it back */
+    }
+    free(blocks.p);
+    return found;
+}
+
+/* A node of b's tree that the mount's extent sweep never reads: the
+ * read-only mount leaves b unmarked; the read-write mount's reconcile
+ * walks every node, marks b DAMAGED and sweeps nothing (OPEN-BUGS (ck)). */
+STM_TEST(fs_damage_outside_the_extent_range_is_marked_by_a_read_write_mount)
+{
+    dmg_pool_ids id;
+    dmg_build("dmg_names", 300, &id);
+    bool found = dmg_smash_off_extents(id.b, id.root_b);
+    STM_ASSERT(found);
+    if (found) {
+        stm_status ms = STM_OK;
+        stm_fs *fs = dmg_mount(false, &ms);
+        STM_ASSERT_OK(ms);
+        if (fs) {
+            STM_ASSERT(stm_fs_dataset_damaged(fs, id.b));
+            STM_ASSERT(!stm_fs_dataset_damaged(fs, 1));
+            STM_ASSERT_EQ(stm_sync_reconcile_freed_nodes(stm_fs_sync_for_test(fs)), 0u);
+            uint8_t buf[64];
+            size_t got = 0;
+            STM_ASSERT_ERR(stm_fs_read(fs, id.b, id.fb, 0, buf, sizeof buf, &got),
+                           STM_ECORRUPT);
+            STM_ASSERT(dmg_reads(fs, 1, id.fa, k_bytes_a, sizeof k_bytes_a));
+            STM_ASSERT_OK(stm_fs_write(fs, 1, id.fa, 0, "N", 1));
+            STM_ASSERT_OK(stm_fs_commit(fs));
+            STM_ASSERT_OK(stm_fs_unmount(fs));
+        }
+    }
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
+/* Two datasets damaged outside the extent range: the one read-write
+ * mount's reconcile marks the first and walks on, so one pass names both,
+ * and the rest of the pool serves. */
+STM_TEST(fs_one_reconcile_pass_names_every_damaged_tree)
+{
+    dmg_pool_ids id;
+    dmg_build("dmg_two", 300, &id);
+    stm_status ms = STM_OK;
+    stm_fs *fs = dmg_mount(false, &ms);
+    STM_ASSERT_OK(ms);
+    if (!fs) return;
+    uint64_t c = 0, rc = 0;
+    STM_ASSERT_OK(stm_fs_create_dataset(fs, 1, "c", &c));
+    STM_ASSERT_OK(stm_fs_init_dataset_root(fs, c, 0755u, 0, 0, &rc));
+    for (unsigned i = 0; i < 300u; i++) {
+        char nm[40];
+        int n = snprintf(nm, sizeof nm, "another-long-file-name-%04u", i);
+        uint64_t ino = 0;
+        STM_ASSERT_OK(stm_fs_create_file(fs, c, rc, (const uint8_t *)nm,
+                                         (uint8_t)n, 0644u, 0, 0, &ino));
+    }
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    uint64_t root_c = dmg_root_of(fs, c);
+    STM_ASSERT(dmg_root_of(fs, id.b) == id.root_b);
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+
+    bool found_b = dmg_smash_off_extents(id.b, id.root_b);
+    bool found_c = dmg_smash_off_extents(c, root_c);
+    STM_ASSERT(found_b && found_c);
+    fs = dmg_mount(false, &ms);
+    STM_ASSERT_OK(ms);
+    if (!fs) return;
+    STM_ASSERT(stm_fs_dataset_damaged(fs, id.b));
+    STM_ASSERT(stm_fs_dataset_damaged(fs, c));
+    STM_ASSERT(!stm_fs_dataset_damaged(fs, 1));
+    STM_ASSERT_EQ(stm_fs_damaged_count(fs), 2u);
+    STM_ASSERT_EQ(stm_fs_reconcile_status(fs), STM_ECORRUPT);
+    STM_ASSERT(dmg_reads(fs, 1, id.fa, k_bytes_a, sizeof k_bytes_a));
+    STM_ASSERT_OK(stm_fs_write(fs, 1, id.fa, 0, "N", 1));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
+static int dmg_has(const dmg_paddrs *v, uint64_t p)
+{
+    for (size_t i = 0; i < v->n; i++)
+        if (v->p[i] == p) return 1;
+    return 0;
+}
+
+/* A node only a snapshot holds, damaged: the live tree reads whole, so
+ * the dataset is not marked, and nothing checks a snapshot's tree at
+ * mount. A clone of that snapshot would make the node live; it is
+ * refused, and every later commit in the pool still lands. Whole, the
+ * clone is made (review (ca) R1 P1-1). */
+static void dmg_clone_of_bad_snapshot(bool damage)
+{
+    dmg_pool_ids id;
+    dmg_build(damage ? "dmg_snaponly" : "dmg_snaponly_whole", 300, &id);
+    /* A snapshot of the 300-file tree, then names that sort after every
+     * one of them: the live tree rewrites its last leaves, and the
+     * snapshot alone keeps the old ones. */
+    stm_status ms = STM_OK;
+    stm_fs *fs = dmg_mount(false, &ms);
+    STM_ASSERT_OK(ms);
+    if (!fs) return;
+    STM_ASSERT_OK(stm_fs_create_snapshot(fs, id.b, "s2", 2, &id.snap));
+    for (unsigned i = 0; i < 200; i++) {
+        char nm[16];
+        int n = snprintf(nm, sizeof nm, "zz%04u", i);
+        uint64_t ino = 0;
+        STM_ASSERT_OK(stm_fs_create_file(fs, id.b, id.rb, (const uint8_t *)nm,
+                                         (uint8_t)n, 0644u, 0, 0, &ino));
+    }
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    dmg_paddrs live = {0};
+    dmg_tree_blocks(id.b, &live);
+    fs = dmg_mount(true, &ms);
+    STM_ASSERT_OK(ms);
+    if (!fs) { free(live.p); return; }
+    stm_sync *s = stm_fs_sync_for_test(fs);
+    stm_snapshot_entry se;
+    memset(&se, 0, sizeof se);
+    STM_ASSERT_OK(stm_snapshot_lookup(stm_sync_snapshot_index(s), id.snap, &se));
+    dmg_paddrs snap = {0};
+    STM_ASSERT_OK(stm_dataset_index_collect_engine_paddrs_at(
+        stm_sync_dataset_index(s), id.b, se.tree_root_paddr, se.root_gen,
+        se.root_csum, dmg_collect, &snap));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    /* Not its root: anything that touches the tree reads the root, and
+     * would refuse the clone without the check under test. */
+    uint64_t victim = 0;
+    for (size_t i = 0; i < snap.n; i++)
+        if (!dmg_has(&live, snap.p[i]) && snap.p[i] != se.tree_root_paddr)
+            victim = snap.p[i];
+    STM_ASSERT(snap.n >= 3u);
+    STM_ASSERT(victim != 0u);
+    if (damage && victim) dmg_smash(victim);
+
+    fs = dmg_mount(false, &ms);
+    STM_ASSERT_OK(ms);
+    if (!fs) { free(live.p); free(snap.p); return; }
+    STM_ASSERT(!stm_fs_dataset_damaged(fs, id.b));
+    uint64_t clone = 0;
+    stm_status cs = stm_fs_create_clone(fs, 1, "c", id.snap, &clone);
+    if (damage) STM_ASSERT(cs == STM_ECORRUPT || cs == STM_EBADTAG);
+    else        STM_ASSERT_OK(cs);
+    static uint8_t rec[8192];
+    memset(rec, 'K', sizeof rec);
+    STM_ASSERT_OK(stm_fs_write(fs, 1, id.fa, 0, rec, sizeof rec));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    fs = dmg_mount(false, &ms);
+    STM_ASSERT_OK(ms);
+    if (fs) {
+        STM_ASSERT(dmg_reads(fs, 1, id.fa, rec, 16));
+        STM_ASSERT_OK(stm_fs_unmount(fs));
+    }
+    free(live.p);
+    free(snap.p);
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
+STM_TEST(fs_a_clone_of_a_snapshot_whose_tree_does_not_read_is_refused)
+{
+    dmg_clone_of_bad_snapshot(true);
+}
+
+STM_TEST(fs_a_clone_of_a_whole_snapshot_is_made)
+{
+    dmg_clone_of_bad_snapshot(false);
+}
+
+/* A damaged dataset's older snapshot, whose tree the damage did not
+ * reach, clones (vote 182: recover from the last good snapshot): the
+ * clone serves the snapshot's files and takes writes, and the pool
+ * commits. The whole twin clones the same. */
+static void dmg_clone_of_damaged_datasets_snapshot(bool damage)
+{
+    dmg_pool_ids id;
+    /* The snapshot is taken before the 300 files: the live tree has
+     * rewritten every node it holds, so smashing the live root leaves
+     * the snapshot whole. */
+    dmg_build(damage ? "dmg_v182" : "dmg_v182_whole", 300, &id);
+    if (damage) dmg_smash(id.root_b);
+    stm_status ms = STM_OK;
+    stm_fs *fs = dmg_mount(false, &ms);
+    STM_ASSERT_OK(ms);
+    if (!fs) return;
+    STM_ASSERT_EQ(stm_fs_dataset_damaged(fs, id.b), damage);
+    uint64_t c = 0;
+    STM_ASSERT_OK(stm_fs_create_clone(fs, 1, "c", id.snap, &c));
+    STM_ASSERT(!stm_fs_dataset_damaged(fs, c));
+    STM_ASSERT(dmg_reads(fs, c, id.fb, k_bytes_b, sizeof k_bytes_b));
+    static uint8_t rec[8192];
+    memset(rec, 'R', sizeof rec);
+    STM_ASSERT(dmg_reads(fs, c, id.fr, rec, 16));
+    static const uint8_t mine[] = "the clone's own bytes";
+    STM_ASSERT_OK(stm_fs_write(fs, c, id.fb, 0, mine, sizeof mine));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    fs = dmg_mount(false, &ms);
+    STM_ASSERT_OK(ms);
+    if (fs) {
+        STM_ASSERT_EQ(stm_fs_dataset_damaged(fs, id.b), damage);
+        STM_ASSERT(dmg_reads(fs, c, id.fb, mine, sizeof mine));
+        STM_ASSERT(dmg_reads(fs, c, id.fr, rec, 16));
+        STM_ASSERT(dmg_reads(fs, 1, id.fa, k_bytes_a, sizeof k_bytes_a));
+        STM_ASSERT_OK(stm_fs_unmount(fs));
+    }
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
+STM_TEST(fs_a_damaged_datasets_whole_snapshot_clones)
+{
+    dmg_clone_of_damaged_datasets_snapshot(true);
+}
+
+STM_TEST(fs_a_whole_datasets_snapshot_clones_the_same)
+{
+    dmg_clone_of_damaged_datasets_snapshot(false);
+}
+
+/* A snapshot whose nodes all read but one of whose records does not
+ * decode (a value of the wrong length, put straight into the tree), of
+ * each kind in turn: the clone would serve it, so it is refused and
+ * nothing is made. The mount marks a dataset damaged for an extent record
+ * only; the others the clone's own check finds. The twin, without the
+ * record, clones. Kind 0 is the twin. */
+static void dmg_clone_of_snapshot_with_bad_record(int kind)
+{
+    const bool bad = kind != 0;
+    dmg_pool_ids id;
+    dmg_build(bad ? "dmg_badrec" : "dmg_badrec_whole", 0, &id);
+    stm_status ms = STM_OK;
+    stm_fs *fs = dmg_mount(false, &ms);
+    STM_ASSERT_OK(ms);
+    if (!fs) return;
+    if (bad) {
+        stm_btree_engine *eng = NULL;
+        STM_ASSERT_OK(stm_dataset_index_get_engine(
+            stm_sync_dataset_index(stm_fs_sync_for_test(fs)), id.b, &eng));
+        uint8_t body[16], key[32], val[7];
+        /* An extent at a real file's offset 0; the others under an ino
+         * no record names, so only a whole scan meets them. */
+        stm_put_be64(body, kind == STM_METAKEY_KIND_EXTENT ? id.fd : 999999u);
+        stm_put_be64(body + 8, kind == STM_METAKEY_KIND_EXTENT ? 0u : 77u);
+        size_t klen = 0;
+        STM_ASSERT_OK(stm_metakey_compose((stm_metakey_kind)kind, body,
+                                          kind == STM_METAKEY_KIND_INODE ? 8u : sizeof body,
+                                          key, sizeof key, &klen));
+        memset(val, 0x33, sizeof val);
+        STM_ASSERT_OK(stm_fs_claim_raw_for_test(fs, id.b, 1u, 0u, NULL));
+        if (eng) STM_ASSERT_OK(stm_btree_engine_insert(eng, key, klen, val, sizeof val));
+    }
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    uint64_t snap = 0, c = 0;
+    STM_ASSERT_OK(stm_fs_create_snapshot(fs, id.b, "bad", 3, &snap));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    fs = dmg_mount(false, &ms);
+    STM_ASSERT_OK(ms);
+    if (!fs) return;
+    stm_sync *s = stm_fs_sync_for_test(fs);
+    const uint64_t gen = stm_sync_current_gen(s);
+    stm_status cs = stm_fs_create_clone(fs, 1, "c", snap, &c);
+    uint64_t found = 0;
+    if (bad) {
+        STM_ASSERT_ERR(cs, STM_ECORRUPT);
+        STM_ASSERT_EQ(stm_sync_current_gen(s), gen);
+        STM_ASSERT_ERR(stm_fs_lookup_child_dataset(fs, 1, "c", 1, &found), STM_ENOENT);
+    } else {
+        STM_ASSERT_OK(cs);
+        STM_ASSERT_OK(stm_fs_lookup_child_dataset(fs, 1, "c", 1, &found));
+        STM_ASSERT(dmg_reads(fs, c, id.fb, k_bytes_b, sizeof k_bytes_b));
+    }
+    STM_ASSERT_OK(stm_fs_write(fs, 1, id.fa, 0, k_bytes_a, sizeof k_bytes_a));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
+STM_TEST(fs_a_clone_of_a_snapshot_with_a_record_that_does_not_decode_is_refused)
+{
+    dmg_clone_of_snapshot_with_bad_record(STM_METAKEY_KIND_EXTENT);
+}
+
+STM_TEST(fs_a_clone_of_a_snapshot_with_an_inode_that_does_not_decode_is_refused)
+{
+    dmg_clone_of_snapshot_with_bad_record(STM_METAKEY_KIND_INODE);
+}
+
+STM_TEST(fs_a_clone_of_a_snapshot_with_a_dirent_that_does_not_decode_is_refused)
+{
+    dmg_clone_of_snapshot_with_bad_record(STM_METAKEY_KIND_DIRENT);
+}
+
+STM_TEST(fs_a_clone_of_a_snapshot_with_an_xattr_that_does_not_decode_is_refused)
+{
+    dmg_clone_of_snapshot_with_bad_record(STM_METAKEY_KIND_XATTR);
+}
+
+STM_TEST(fs_a_clone_of_the_same_snapshot_without_it_is_made)
+{
+    dmg_clone_of_snapshot_with_bad_record(0);
+}
+
+/* A tree that stops reading AFTER the mount (vote 177): the mount found
+ * it whole, so it is not marked, and only its own ops meet the fault. A
+ * write, a reflink and the commits in dataset 1 go on: no write walks
+ * the pool in a production build, and the TESTING build's oracle passes
+ * over a tree that does not read. A rollback of b to a fresh snapshot
+ * retires its engine (the mount had read the tree whole) and the epoch
+ * after reads only its internal nodes, so the next walk of its leaves
+ * goes to the device. The control is the fault itself: it fired, and b's
+ * own read answers it. */
+STM_TEST(fs_damage_after_the_mount_spares_the_other_datasets_writes)
+{
+    dmg_pool_ids id;
+    dmg_build("dmg_late", 300, &id);
+    dmg_paddrs blocks = {0};
+    dmg_tree_blocks(id.b, &blocks);
+    STM_ASSERT(blocks.n >= 3u && blocks.n <= STM_BDEV_INJECT_READ_RANGES);
+    stm_status ms = STM_OK;
+    stm_fs *fs = dmg_mount(false, &ms);
+    STM_ASSERT_OK(ms);
+    if (!fs) { free(blocks.p); return; }
+    STM_ASSERT(!stm_fs_dataset_damaged(fs, id.b));
+    uint64_t late = 0;
+    STM_ASSERT_OK(stm_fs_create_snapshot(fs, id.b, "late", 1, &late));
+    STM_ASSERT_OK(stm_fs_rollback_snapshot(fs, id.b, late, false));
+    STM_ASSERT_EQ(dmg_root_of(fs, id.b), id.root_b);
+    struct stm_bdev *d = stm_fs_bdev_for_test(fs);
+    for (size_t i = 0; i < blocks.n && blocks.n <= STM_BDEV_INJECT_READ_RANGES; i++) {
+        if (blocks.p[i] == id.root_b) continue;
+        uint64_t off = stm_paddr_offset(blocks.p[i]) * 4096u;
+        stm_bdev_inject_read_range(d, off, off + 4096u, -1, STM_EIO);
+    }
+    free(blocks.p);
+
+    static uint8_t data[8192];
+    memset(data, 'L', sizeof data);
+    STM_ASSERT_OK(stm_fs_write(fs, 1, id.fa, 0, data, sizeof data));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    uint64_t fe = 0;
+    STM_ASSERT_OK(stm_fs_create_file(fs, 1, 1, (const uint8_t *)"fe", 2,
+                                     0644u, 0, 0, &fe));
+    STM_ASSERT_OK(stm_fs_reflink(fs, 1, id.fa, 1, fe));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT(stm_bdev_inject_read_range_fired(d) > 0u);
+    uint8_t buf[64];
+    size_t got = 0;
+    STM_ASSERT_ERR(stm_fs_read(fs, id.b, id.fb, 0, buf, sizeof buf, &got),
+                   STM_EIO);
+    STM_ASSERT(!stm_fs_dataset_damaged(fs, id.b));
+    stm_bdev_inject_read_range_clear(d);
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+
+    fs = dmg_mount(false, &ms);
+    STM_ASSERT_OK(ms);
+    if (!fs) return;
+    STM_ASSERT_EQ(stm_fs_damaged_count(fs), 0u);
+    STM_ASSERT(dmg_reads(fs, 1, id.fa, data, 64));
+    STM_ASSERT(dmg_reads(fs, 1, fe, data, 64));
+    STM_ASSERT(dmg_reads(fs, id.b, id.fb, k_bytes_b, sizeof k_bytes_b));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
+/* The record of a file of two blocks is moved on to a block of another file's two: to the
+ * first, or to the second, where the two runs begin apart. Which of the two files is right
+ * nobody can say, so no mount that writes takes the volume; a read-only one names the two. */
+enum { DMG_NOT_MOVED, DMG_ON_THE_FIRST, DMG_ON_THE_SECOND, DMG_WITH_ITS_NONCE };
+
+/* The mounts of a volume whose records contradict each other, or do not: to write, to read,
+ * and to write again. Of the files, `whole` reads and `lost` does not, where the volume is
+ * not sound; `n` of the two are named, `lost` the first of them where it is one. */
+static void dmg_mounts_of(bool sound, uint64_t ds, uint64_t whole, const uint8_t *whole_has,
+                          uint64_t lost, const uint8_t *lost_had, uint64_t other,
+                          const uint64_t *named, uint32_t n)
+{
+    for (int leg = 0; leg < 3; leg++) {
+        const bool read_only = leg == 1;
+        stm_status ms = STM_OK;
+        stm_fs *fs = dmg_mount(read_only, &ms);
+        STM_ASSERT_EQ(ms, sound || read_only ? STM_OK : STM_ECORRUPT);
+        STM_ASSERT((fs != NULL) == (sound || read_only));
+        if (!fs) continue;
+        /* The pool of a read-only mount takes no change of its devices either. */
+        if (read_only)
+            STM_ASSERT_ERR(stm_pool_begin_evacuation(stm_fs_pool(fs), 0, 0), STM_EROFS);
+        STM_ASSERT_EQ(stm_fs_damaged_count(fs), 0u);
+        const stm_extent_conflicts *c = stm_fs_conflicts(fs);
+        STM_ASSERT_EQ(c->places, sound ? 0u : 1u);
+        STM_ASSERT_EQ(c->files, sound ? 0u : (uint64_t)n);
+        STM_ASSERT_EQ(c->n, sound ? 0u : n);
+        for (uint32_t i = 0; !sound && i < n; i++) {
+            STM_ASSERT_EQ(c->named[i].dataset_id, ds);
+            STM_ASSERT_EQ(c->named[i].ino, named[i]);
+        }
+        STM_ASSERT(dmg_reads(fs, ds, whole, whole_has, 64));
+        STM_ASSERT(dmg_reads(fs, ds, other, k_bytes_b, sizeof k_bytes_b));
+        if (lost != 0) {
+            uint8_t buf[64];
+            size_t got = 0;
+            const stm_status rs = stm_fs_read(fs, ds, lost, 0, buf, sizeof buf, &got);
+            STM_ASSERT_EQ(rs, sound ? STM_OK : STM_EBADTAG);
+            if (sound) STM_ASSERT_MEM_EQ(buf, lost_had, sizeof buf);
+        }
+        STM_ASSERT_OK(stm_fs_unmount(fs));
+    }
+}
+
+static void dmg_one_block_in_two_files(int moved)
+{
+    static uint8_t data[8192];
+    dmg_pool_ids id;
+    dmg_build("fs_twice", 0, &id);
+    stm_status ms = STM_OK;
+    stm_fs *fs = dmg_mount(false, &ms);
+    STM_ASSERT_OK(ms);
+    if (!fs) return;
+    memset(data, 'C', sizeof data);
+    STM_ASSERT_OK(stm_fs_write(fs, id.b, id.fc, 0, data, sizeof data));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    memset(data, 'D', sizeof data);
+    STM_ASSERT_OK(stm_fs_write(fs, id.b, id.fd, 0, data, sizeof data));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    stm_extent_index *idx = stm_sync_extent_index(stm_fs_sync_for_test(fs));
+    stm_extent_record c, d;
+    STM_ASSERT_OK(stm_extent_lookup_at(idx, id.b, id.fc, 0, &c));
+    STM_ASSERT_OK(stm_extent_lookup_at(idx, id.b, id.fd, 0, &d));
+    STM_ASSERT_EQ(c.len, (uint64_t)sizeof data);
+    if (moved != DMG_NOT_MOVED) d.paddrs[0] = c.paddrs[0] + (moved == DMG_ON_THE_SECOND);
+    if (moved == DMG_WITH_ITS_NONCE) {          /* only whose it was tells them apart */
+        d.gen = c.gen;
+        d.link_gen = c.link_gen;
+        d.serial = c.serial;
+        STM_ASSERT_EQ(d.len, c.len);
+        STM_ASSERT_TRUE(d.origin_ino != c.origin_ino);
+    }
+    raw_claim(fs, id.b, 4u, 4u);
+    STM_ASSERT_OK(stm_extent_put_for_test(idx, &d));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+
+    static uint8_t first[8192];
+    memset(first, 'C', sizeof first);
+    const uint64_t named[2] = { id.fc < id.fd ? id.fc : id.fd, id.fc < id.fd ? id.fd : id.fc };
+    dmg_mounts_of(moved == DMG_NOT_MOVED, id.b, id.fc, first, id.fd, data, id.fb, named, 2u);
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
+STM_TEST(fs_two_files_on_blocks_of_their_own_mount) { dmg_one_block_in_two_files(DMG_NOT_MOVED); }
+STM_TEST(fs_two_files_on_one_first_block_do_not_mount) { dmg_one_block_in_two_files(DMG_ON_THE_FIRST); }
+STM_TEST(fs_two_files_whose_runs_overlap_do_not_mount) { dmg_one_block_in_two_files(DMG_ON_THE_SECOND); }
+/* The first one's plaintext is in the cache when the second one is read. */
+STM_TEST(fs_two_files_with_one_nonce_do_not_read_each_other) { dmg_one_block_in_two_files(DMG_WITH_ITS_NONCE); }
+
+/* A file has an extent within another of its own, one long before it. */
+enum { DMG_LONG = 1024 * 1024 };
+static uint8_t dmg_long[DMG_LONG];
+
+/* The snapshot in `ids` has the long one alone; `cold` in chunks of its data. */
+static stm_fs *dmg_one_place_twice(const char *tag, bool cold, dmg_pool_ids *ids)
+{
+    dmg_build(tag, 0, ids);
+    const dmg_pool_ids id = *ids;
+    stm_status ms = STM_OK;
+    stm_fs *fs = dmg_mount(false, &ms);
+    STM_ASSERT_OK(ms);
+    if (!fs) return NULL;
+    uint8_t *data = dmg_long;
+    for (size_t i = 0; i < DMG_LONG; i++) data[i] = (uint8_t)(1u + (i / 4096u * 7u + i) % 255u);
+    STM_ASSERT_OK(stm_fs_write(fs, id.b, id.fc, 0, data, DMG_LONG));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    if (cold) STM_ASSERT_OK(stm_fs_migrate_to_cold(fs, id.b, id.fc));
+    STM_ASSERT_OK(stm_fs_create_snapshot(fs, id.b, "long", 4, &ids->snap));
+    STM_ASSERT_OK(stm_fs_write(fs, id.b, id.fd, 0, data + 4096, 4096u));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    stm_extent_index *idx = stm_sync_extent_index(stm_fs_sync_for_test(fs));
+    stm_extent_record c, d;
+    STM_ASSERT_OK(stm_extent_lookup_at(idx, id.b, id.fc, DMG_LONG / 2, &c));
+    STM_ASSERT_OK(stm_extent_lookup_at(idx, id.b, id.fd, 0, &d));
+    STM_ASSERT_EQ(c.kind, cold ? STM_EXTENT_KIND_COLD : STM_EXTENT_KIND_HOT);
+    STM_ASSERT_TRUE(cold ? c.len > 8192u : c.len == DMG_LONG);
+    STM_ASSERT_EQ(d.len, 4096u);
+    d.ino = id.fc;                              /* the same write, as a reflink names it */
+    d.off = cold ? c.off + 4096u : DMG_LONG / 2;
+    raw_claim(fs, id.b, 4u, 4u);
+    STM_ASSERT_OK(stm_extent_put_for_test(idx, &d));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    return fs;
+}
+
+/* A mount that is only read gives the long one's bytes, in reads of any size, and no zeros
+ * behind the short one. */
+STM_TEST(fs_a_file_whose_extents_overlap_reads_whole) {
+    enum { LONG = DMG_LONG };
+    static uint8_t back[LONG];
+    const uint8_t *data = dmg_long;
+    dmg_pool_ids id;
+    stm_fs *fs = dmg_one_place_twice("fs_overlap", false, &id);
+    if (!fs) return;
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+
+    stm_status ms = STM_OK;
+    STM_ASSERT(dmg_mount(false, &ms) == NULL);
+    STM_ASSERT_ERR(ms, STM_ECORRUPT);
+    fs = dmg_mount(true, &ms);
+    STM_ASSERT_OK(ms);
+    if (!fs) return;
+    const stm_extent_conflicts *f = stm_fs_conflicts(fs);
+    STM_ASSERT_TRUE(f->places == 0u && f->files == 1u && f->n == 1u);
+    STM_ASSERT_TRUE(f->named[0].dataset_id == id.b && f->named[0].ino == id.fc);
+    static const size_t STEP[] = { 4096u, 65536u, 100000u, LONG };
+    for (size_t k = 0; k < sizeof STEP / sizeof STEP[0]; k++) {
+        memset(back, 0, sizeof back);
+        for (size_t at = 0; at < sizeof back;) {
+            const size_t want = sizeof back - at < STEP[k] ? sizeof back - at : STEP[k];
+            size_t got = 0;
+            STM_ASSERT_OK(stm_fs_read(fs, id.b, id.fc, at, back + at, want, &got));
+            STM_ASSERT_TRUE(got != 0u && got <= want);
+            if (got == 0u) break;
+            at += got;
+        }
+        STM_ASSERT_MEM_EQ(back, data, sizeof back);
+    }
+    STM_ASSERT(dmg_reads(fs, id.b, id.fd, data + 4096, 64));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
+/* What makes the tree of `id`'s snapshot live: a clone, and a rollback of its dataset. A
+ * refusal changes nothing. */
+static void dmg_goes_live(stm_fs *fs, const dmg_pool_ids *id, bool cloned, bool rolled_back)
+{
+    const stm_sync *s = stm_fs_sync_for_test(fs);
+    uint64_t c = 0, gen = stm_sync_current_gen(s);
+    STM_ASSERT_EQ(stm_fs_create_clone(fs, STM_DATASET_ROOT_ID, "again", id->snap, &c),
+                  cloned ? STM_OK : STM_ECORRUPT);
+    if (!cloned) {
+        STM_ASSERT_EQ(stm_sync_current_gen(s), gen);
+        STM_ASSERT_ERR(stm_fs_lookup_child_dataset(fs, STM_DATASET_ROOT_ID, "again", 5, &c), STM_ENOENT);
+    }
+    gen = stm_sync_current_gen(s);
+    STM_ASSERT_EQ(stm_fs_rollback_snapshot(fs, id->b, id->snap, false),
+                  rolled_back ? STM_OK : STM_ECORRUPT);
+    if (!rolled_back) STM_ASSERT_EQ(stm_sync_current_gen(s), gen);
+}
+
+/* Only a snapshot has such a file still. No mount looks into it, so the pool is written as
+ * any, and the snapshot's file reads whole. Nothing makes its tree a live one or hands on what
+ * a receiver would lose, and the refusals change nothing. */
+static void dmg_a_snapshots_overlap(bool cold)
+{
+    static uint8_t back[DMG_LONG];
+    dmg_pool_ids id;
+    stm_fs *fs = dmg_one_place_twice(cold ? "fs_overlap_cold" : "fs_overlap_snap", cold, &id);
+    if (!fs) return;
+    const uint64_t before = id.snap;
+    STM_ASSERT_OK(stm_fs_create_snapshot(fs, id.b, "two", 3, &id.snap));
+    STM_ASSERT_OK(stm_fs_unlink(fs, id.b, id.rb, (const uint8_t *)"fc", 2));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+
+    stm_status ms = STM_OK;
+    fs = dmg_mount(false, &ms);
+    STM_ASSERT_OK(ms);
+    if (!fs) return;
+    stm_sync *s = stm_fs_sync_for_test(fs);
+    stm_snapshot_entry e;
+    STM_ASSERT_OK(stm_snapshot_lookup(stm_sync_snapshot_index(s), id.snap, &e));
+    for (size_t at = 0; at < sizeof back;) {
+        const size_t want = sizeof back - at < 65536u ? sizeof back - at : 65536u;
+        size_t got = 0;
+        STM_ASSERT_OK(stm_sync_read_extent_at_snap(s, id.b, e.tree_root_paddr, e.root_gen,
+                                                   e.root_csum, id.fc, at, back + at, want, &got));
+        STM_ASSERT_TRUE(got != 0u && got <= want);
+        if (got == 0u) break;
+        at += got;
+    }
+    STM_ASSERT_MEM_EQ(back, dmg_long, sizeof back);
+
+    uint64_t clone = 0;
+    dmg_goes_live(fs, &id, false, false);
+    stm_send_handle *sh = NULL;
+    STM_ASSERT_ERR(stm_send_init(s, id.b, 0, id.snap, &sh), STM_ECORRUPT);
+    STM_ASSERT_TRUE(sh == NULL);
+    /* The receiver has the long one since the snapshot before, and would drop it. */
+    STM_ASSERT_ERR(stm_send_init(s, id.b, before, id.snap, &sh), STM_ECORRUPT);
+    STM_ASSERT_TRUE(sh == NULL);
+    /* A sound one is sent and cloned: two files with an extent in the same place, and in one of
+     * them two that touch. */
+    STM_ASSERT_OK(stm_fs_write(fs, id.b, id.fd, 4096u, dmg_long, 4096u));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    stm_extent_record r;
+    STM_ASSERT_OK(stm_extent_lookup_at(stm_sync_extent_index(s), id.b, id.fd, 4096u, &r));
+    STM_ASSERT_TRUE(r.off == 4096u && r.len == 4096u);
+    uint64_t sound = 0;
+    STM_ASSERT_OK(stm_fs_create_snapshot(fs, id.b, "three", 5, &sound));
+    STM_ASSERT_OK(stm_send_init(s, id.b, 0, sound, &sh));
+    stm_send_close(sh);
+    STM_ASSERT_OK(stm_fs_create_clone(fs, STM_DATASET_ROOT_ID, "again", sound, &clone));
+    STM_ASSERT_OK(stm_fs_write(fs, id.b, id.fd, 0, dmg_long, 4096u));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    fs = dmg_mount(false, &ms);
+    STM_ASSERT_OK(ms);
+    if (!fs) return;
+    STM_ASSERT(dmg_reads(fs, id.b, id.fd, dmg_long, 64));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
+STM_TEST(fs_a_snapshots_file_whose_extents_overlap_reads_whole) { dmg_a_snapshots_overlap(false); }
+STM_TEST(fs_a_snapshots_cold_file_whose_extents_overlap_reads_whole) { dmg_a_snapshots_overlap(true); }
+
+/* A snapshot has a record of a block that another write has: of its own files, of a chunk's
+ * data, or of a file that is live. The live trees agree, so the pool is written as any. With the
+ * snapshot's tree live as well the next mount would refuse it: so no clone is made, and no
+ * rollback to it, but where what it contradicts is what the rollback takes away. Records of one
+ * write, and cold ones, are no contradiction. */
+enum { DMG_TWO_ON_ONE_BLOCK, DMG_TWO_WHOSE_RUNS_OVERLAP, DMG_ONE_ON_A_CHUNKS, DMG_ONE_ON_ANOTHER_DATASETS,
+       DMG_ONE_ON_ITS_OWN_DATASETS, DMG_ONE_WRITE_TWICE };
+
+static void dmg_a_snapshot_on_anothers_block(int how)
+{
+    static uint8_t a[8192], c[8192], d[8192];
+    const bool within = how <= DMG_ONE_ON_A_CHUNKS, sound = how == DMG_ONE_WRITE_TWICE;
+    dmg_pool_ids id;
+    dmg_build("fs_snap_twice", 0, &id);
+    stm_status ms = STM_OK;
+    stm_fs *fs = dmg_mount(false, &ms);
+    STM_ASSERT_OK(ms);
+    if (!fs) return;
+    memset(a, 'A', sizeof a);
+    memset(c, 'C', sizeof c);
+    memset(d, sound ? 'C' : 'D', sizeof d);
+    STM_ASSERT_OK(stm_fs_write(fs, 1, id.fa, 0, a, sizeof a));
+    STM_ASSERT_OK(stm_fs_write(fs, id.b, id.fc, 0, c, sizeof c));
+    if (sound) STM_ASSERT_OK(stm_fs_reflink(fs, id.b, id.fc, id.b, id.fd));
+    else STM_ASSERT_OK(stm_fs_write(fs, id.b, id.fd, 0, d, sizeof d));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    if (sound) STM_ASSERT_OK(stm_fs_migrate_to_cold(fs, id.b, id.fr));
+    if (how == DMG_ONE_ON_A_CHUNKS) STM_ASSERT_OK(stm_fs_migrate_to_cold(fs, id.b, id.fc));
+    if (!within) STM_ASSERT_OK(stm_fs_create_snapshot(fs, id.b, "two", 3, &id.snap));
+    if (!sound) {
+        stm_sync *s = stm_fs_sync_for_test(fs);
+        stm_extent_index *idx = stm_sync_extent_index(s);
+        const uint64_t ds = how == DMG_ONE_ON_ANOTHER_DATASETS ? 1u : id.b;
+        stm_extent_record has, moves;
+        STM_ASSERT_OK(stm_extent_lookup_at(idx, id.b, id.fc, 0, &has));
+        STM_ASSERT_OK(stm_extent_lookup_at(idx, ds, ds == 1u ? id.fa : id.fd, 0, &moves));
+        if (has.kind == STM_EXTENT_KIND_COLD) {
+            stm_cas_record chunk;
+            STM_ASSERT_OK(stm_cas_lookup(stm_sync_cas_index(s), has.content_hash, &chunk));
+            has.paddrs[0] = chunk.paddrs[0];
+        }
+        STM_ASSERT_TRUE(moves.n_replicas == 1u && has.paddrs[0] != 0u);
+        const stm_extent_record was = moves;
+        moves.paddrs[0] = has.paddrs[0] + (how == DMG_TWO_WHOSE_RUNS_OVERLAP);
+        raw_claim(fs, ds, 4u, 4u);
+        STM_ASSERT_OK(stm_extent_put_for_test(idx, &moves));
+        STM_ASSERT_OK(stm_fs_commit(fs));
+        if (within) {                           /* and the live one has its own again */
+            STM_ASSERT_OK(stm_fs_create_snapshot(fs, id.b, "two", 3, &id.snap));
+            raw_claim(fs, ds, 4u, 4u);
+            STM_ASSERT_OK(stm_extent_put_for_test(idx, &was));
+        } else {
+            STM_ASSERT_OK(stm_fs_unlink(fs, id.b, id.rb, (const uint8_t *)"fc", 2));
+        }
+    }
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+
+    for (int leg = 0; leg < 2; leg++) {
+        fs = dmg_mount(false, &ms);
+        STM_ASSERT_OK(ms);
+        if (!fs) return;
+        STM_ASSERT_EQ(stm_fs_conflicts(fs)->places, 0u);
+        STM_ASSERT_EQ(stm_fs_damaged_count(fs), 0u);
+        STM_ASSERT(dmg_reads(fs, id.b, id.fb, k_bytes_b, sizeof k_bytes_b));
+        if (leg == 0) dmg_goes_live(fs, &id, sound, sound || how == DMG_ONE_ON_ITS_OWN_DATASETS);
+        if (within || (leg == 1 && how != DMG_ONE_ON_ANOTHER_DATASETS)) {
+            STM_ASSERT(dmg_reads(fs, id.b, id.fc, c, 64));
+            STM_ASSERT(dmg_reads(fs, id.b, id.fd, d, 64));
+        }
+        STM_ASSERT_OK(stm_fs_write(fs, 1, id.fa, 8192u, a, sizeof a));
+        STM_ASSERT_OK(stm_fs_commit(fs));
+        STM_ASSERT_OK(stm_fs_unmount(fs));
+    }
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
+STM_TEST(fs_a_snapshot_of_two_files_on_one_block_is_not_made_live) {
+    dmg_a_snapshot_on_anothers_block(DMG_TWO_ON_ONE_BLOCK);
+}
+STM_TEST(fs_a_snapshot_of_two_files_whose_runs_overlap_is_not_made_live) {
+    dmg_a_snapshot_on_anothers_block(DMG_TWO_WHOSE_RUNS_OVERLAP);
+}
+STM_TEST(fs_a_snapshot_of_a_file_on_a_chunks_block_is_not_made_live) {
+    dmg_a_snapshot_on_anothers_block(DMG_ONE_ON_A_CHUNKS);
+}
+STM_TEST(fs_a_snapshot_of_a_file_on_a_live_ones_block_is_not_made_live) {
+    dmg_a_snapshot_on_anothers_block(DMG_ONE_ON_ANOTHER_DATASETS);
+}
+STM_TEST(fs_a_snapshot_goes_live_in_place_of_what_contradicts_it) {
+    dmg_a_snapshot_on_anothers_block(DMG_ONE_ON_ITS_OWN_DATASETS);
+}
+STM_TEST(fs_a_snapshot_goes_live_beside_its_twins) { dmg_a_snapshot_on_anothers_block(DMG_ONE_WRITE_TWICE); }
+
+/* A chunk of cold data has blocks as a file has them. A file's record is moved on to one of
+ * a chunk's, or a second chunk has one of them in its second replica. */
+enum { DMG_CHUNKS_APART, DMG_FILE_ON_ITS_FIRST, DMG_FILE_ON_ITS_SECOND, DMG_CHUNK_ON_ITS_FIRST,
+       DMG_CHUNK_ON_ITS_SECOND };
+
+static void dmg_one_block_in_a_chunk_too(int how)
+{
+    static uint8_t cold[8192], hot[4096];
+    dmg_pool_ids id;
+    dmg_build("fs_chunk", 0, &id);
+    stm_status ms = STM_OK;
+    stm_fs *fs = dmg_mount(false, &ms);
+    STM_ASSERT_OK(ms);
+    if (!fs) return;
+    memset(cold, 'C', sizeof cold);
+    memset(hot, 'H', sizeof hot);
+    STM_ASSERT_OK(stm_fs_write(fs, id.b, id.fc, 0, cold, sizeof cold));
+    STM_ASSERT_OK(stm_fs_write(fs, id.b, id.fd, 0, hot, sizeof hot));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+
+    stm_sync *sync = stm_fs_sync_for_test(fs);
+    stm_extent_index *idx = stm_sync_extent_index(sync);
+    stm_cas_index *cas = stm_sync_cas_index(sync);
+    raw_claim(fs, id.b, 8u, 8u);
+    raw_claim_stores(fs, 8u, 8u, 0u);
+    STM_ASSERT_OK(stm_sync_migrate_to_cold(sync, id.b, id.fc));
+    stm_extent_record c, h;
+    stm_cas_record chunk;
+    STM_ASSERT_OK(stm_extent_lookup_at(idx, id.b, id.fc, 0, &c));
+    STM_ASSERT_EQ(c.kind, STM_EXTENT_KIND_COLD);
+    STM_ASSERT_OK(stm_cas_lookup(cas, c.content_hash, &chunk));
+    STM_ASSERT_EQ(chunk.length, (uint64_t)sizeof cold);
+    STM_ASSERT_EQ(chunk.n_replicas, 1u);
+
+    STM_ASSERT_OK(stm_extent_lookup_at(idx, id.b, id.fd, 0, &h));
+    if (how == DMG_FILE_ON_ITS_FIRST) h.paddrs[0] = chunk.paddrs[0];
+    if (how == DMG_FILE_ON_ITS_SECOND) h.paddrs[0] = chunk.paddrs[0] + 1u;
+    raw_claim(fs, id.b, 4u, 4u);
+    STM_ASSERT_OK(stm_extent_put_for_test(idx, &h));
+    /* Of the last blocks of the device, which nothing has. Where all are apart the second
+     * chunk begins right behind the first one's 8192 bytes and their tag. */
+    const uint64_t end = TEST_DEVICE_BYTES / 4096u;
+    uint64_t second[2] = { stm_paddr_make(0, end - 1000u), stm_paddr_make(0, end - 990u) };
+    if (how == DMG_CHUNK_ON_ITS_SECOND) second[1] = chunk.paddrs[0] + 1u;
+    if (how == DMG_CHUNKS_APART) second[0] = chunk.paddrs[0] + 3u;
+    uint8_t hash[STM_CAS_HASH_LEN];
+    memset(hash, 0x5A, sizeof hash);
+    raw_claim_stores(fs, 4u, 0u, 0u);
+    STM_ASSERT_OK(stm_cas_insert(cas, hash, second, 2u, 4096u, chunk.gen));
+    if (how == DMG_CHUNK_ON_ITS_FIRST)              /* which no insert takes */
+        STM_ASSERT_OK(stm_cas_move_for_test(cas, hash, 1u, chunk.paddrs[0]));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+
+    /* The second chunk is of no file, so where the two chunks meet only the first's is named. */
+    const bool file = how == DMG_FILE_ON_ITS_FIRST || how == DMG_FILE_ON_ITS_SECOND;
+    const uint64_t both[2] = { id.fc < id.fd ? id.fc : id.fd, id.fc < id.fd ? id.fd : id.fc };
+    dmg_mounts_of(how == DMG_CHUNKS_APART, id.b, id.fc, cold, file || how == DMG_CHUNKS_APART ? id.fd : 0,
+                  hot, id.fb, file ? both : &id.fc, file ? 2u : 1u);
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
+STM_TEST(fs_a_file_and_chunks_on_blocks_of_their_own_mount) { dmg_one_block_in_a_chunk_too(DMG_CHUNKS_APART); }
+STM_TEST(fs_a_file_on_a_chunks_first_block_does_not_mount) { dmg_one_block_in_a_chunk_too(DMG_FILE_ON_ITS_FIRST); }
+STM_TEST(fs_a_file_on_a_chunks_second_block_does_not_mount) { dmg_one_block_in_a_chunk_too(DMG_FILE_ON_ITS_SECOND); }
+STM_TEST(fs_two_chunks_on_one_first_block_do_not_mount) { dmg_one_block_in_a_chunk_too(DMG_CHUNK_ON_ITS_FIRST); }
+STM_TEST(fs_two_chunks_whose_runs_overlap_do_not_mount) { dmg_one_block_in_a_chunk_too(DMG_CHUNK_ON_ITS_SECOND); }
+
+
+/* A block once freed wrongly: the snapshot has it for fc, a live file of another dataset for a write of its own, and the
+ * allocator counts one. fc goes, so the snapshot's list has it. What does the snapshot's end do? */
+STM_TEST(second) {
+    static uint8_t a[8192], c[8192], back[8192], big[65536];
+    dmg_pool_ids id;
+    dmg_build("fs_second", 0, &id);
+    stm_status ms = STM_OK;
+    stm_fs *fs = dmg_mount(false, &ms);
+    STM_ASSERT_OK(ms);
+    if (!fs) return;
+    memset(c, 'C', sizeof c); memset(a, 'A', sizeof a); memset(big, 'B', sizeof big);
+    STM_ASSERT_OK(stm_fs_write(fs, id.b, id.fc, 0, c, sizeof c));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_create_snapshot(fs, id.b, "two", 3, &id.snap));
+    stm_sync *s = stm_fs_sync_for_test(fs);
+    stm_extent_index *idx = stm_sync_extent_index(s);
+    stm_extent_record has;
+    STM_ASSERT_OK(stm_extent_lookup_at(idx, id.b, id.fc, 0, &has));
+    const uint64_t p = has.paddrs[0];
+    /* fc goes while the snapshot lives: the list has P. Then the wrong free, and P is given out again. */
+    STM_ASSERT_OK(stm_fs_unlink(fs, id.b, id.rb, (const uint8_t *)"fc", 2));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    stm_alloc *al = stm_sync_alloc(s, stm_paddr_device(p));
+    uint64_t len = 0; uint32_t rc = 0;
+    stm_status ls = stm_alloc_lookup(al, p, &len, &rc);
+    printf("SECOND the snapshot has P: lookup %d, %u names, %llu blocks\n", (int)ls, rc, (unsigned long long)len);
+    STM_ASSERT_OK(stm_alloc_free(al, p, stm_sync_current_gen(s)));
+    for (int i = 0; i < 6; i++) STM_ASSERT_OK(stm_fs_commit(fs));
+    bool got = false;
+    for (unsigned n = 0; n < 4096u && !got; n++) {
+        STM_ASSERT_OK(stm_fs_write(fs, 1, id.fa, (uint64_t)n * 8192u, a, sizeof a));
+        if (n % 16u == 15u) STM_ASSERT_OK(stm_fs_commit(fs));
+        stm_extent_record r;
+        if (n % 16u == 15u)
+            for (unsigned k = n - 15u; k <= n; k++)
+                if (stm_extent_lookup_at(idx, 1, id.fa, (uint64_t)k * 8192u, &r) == STM_OK && r.paddrs[0] == p) { got = true; has = r; }
+    }
+    printf("SECOND a live file's write got P: %d (off %llu)\n", got, (unsigned long long)has.off);
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    fs = dmg_mount(false, &ms);
+    printf("SECOND the next mount: %d\n", (int)ms);
+    if (!fs) return;
+    s = stm_fs_sync_for_test(fs);
+    al = stm_sync_alloc(s, stm_paddr_device(p));
+    ls = stm_alloc_lookup(al, p, &len, &rc);
+    printf("SECOND before the snapshot goes: lookup %d, %u names\n", (int)ls, rc);
+    uint32_t freed = 0;
+    const stm_status ds = stm_fs_delete_snapshot(fs, id.snap, NULL);
+    (void)freed;
+    for (int i = 0; i < 6; i++) (void)stm_fs_commit(fs);
+    ls = stm_alloc_lookup(al, p, &len, &rc);
+    printf("SECOND the snapshot's deletion %d; P: lookup %d, %u names\n", (int)ds, (int)ls, rc);
+    size_t n = 0;
+    printf("SECOND the live file reads %d\n", (int)stm_fs_read(fs, 1, id.fa, has.off, back, sizeof back, &n));
+    for (unsigned k = 0; k < 512u; k++) if (stm_fs_write(fs, id.b, id.fb, 65536u + (uint64_t)k * 65536u, big, sizeof big) != STM_OK) break;
+    (void)stm_fs_commit(fs);
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    fs = dmg_mount(false, &ms);
+    printf("SECOND the mount after more writes: %d\n", (int)ms);
+    if (!fs) fs = dmg_mount(true, &ms);
+    if (!fs) return;
+    memset(back, 0, sizeof back);
+    const stm_status rs = stm_fs_read(fs, 1, id.fa, has.off, back, sizeof back, &n);
+    printf("SECOND the live file reads %d, its own %d\n", (int)rs, memcmp(back, a, sizeof a) == 0);
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
+STM_TEST_MAIN("second")
