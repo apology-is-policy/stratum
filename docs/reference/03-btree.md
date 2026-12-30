@@ -117,8 +117,9 @@ Plain Bε-tree, mutable in place:
   they are, the node stays over its target, and a later change goes on.
 - **Delete**: same message-buffer path as insert; delete messages
   cancel with insert messages when they collide in a buffer.
-- **Scan**: flushes all pending messages first so iteration sees a
-  flat view. Single-threaded only; thread-safe variants (mt / lf)
+- **Scan**: moves the pending messages on the way to its range down first, so
+  iteration sees a flat view; those of other keys stay where they are, and a scan of
+  a short range visits the nodes of that range alone. Single-threaded only; thread-safe variants (mt / lf)
   layer their own concurrency guards on top.
 
 ### Rwlock variant — `src/btree/btree_mt.c` (106 lines)
@@ -250,7 +251,7 @@ Spec-to-code:
 
 | Suite | Count | Coverage |
 |---|---|---|
-| `test_btree` | 11 | Single-threaded: insert / lookup / delete / scan; upsert semantics; stats; message-buffer flush through multi-level splits. |
+| `test_btree` | 13 | Single-threaded: insert / lookup / delete / scan; upsert semantics; stats; message-buffer flush through multi-level splits. |
 | `test_btree_mt` | ~10 | Wrapper sanity + concurrent-read / writer-exclusion stress. |
 | `test_btree_lf` | 26 | INSERT / DELETE / BASE delta chain; CAS contention; helping consolidation; multi-leaf concurrent stress; SPLIT 3-CAS protocol; MERGE 4-CAS protocol; MERGE-then-reinsert; rightmost-merge edge cases; bounded stress under TSan; observability accessors under EBR. The long stress variant runs `STM_BT_LF_LONG_SEC` seconds (default 2s; operators run hours). |
 | `test_btnode` | 29 | On-disk 4 KiB node encoding: leaf entry layout, internal pivot layout, common header, csum/AEAD-tag slot. |

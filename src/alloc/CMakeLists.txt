@@ -1,5 +1,6 @@
 add_library(stm_alloc STATIC
-    alloc.c)
+    alloc.c
+    free_map.c)
 
 target_include_directories(stm_alloc PUBLIC
     ${CMAKE_SOURCE_DIR}/include)
