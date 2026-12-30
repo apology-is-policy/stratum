@@ -527,7 +527,9 @@ uint64_t stm_btree_engine_left_out(stm_btree_engine *eng, uint64_t *out_since);
  * is put to `on_bad`, and when it passes the node over, the pending
  * messages its ancestors hold for its keys are still applied -- each is
  * newer than anything under it, so an INSERT among them is that key's
- * pair -- before the scan goes on past it. Keys only the node's subtree
+ * pair -- before the scan goes on past it. Behind such messages, or the one
+ * that `cb` ended the scan with, the node is put to `on_bad` once more: what it
+ * held between them and behind them is not known. Keys only the node's subtree
  * held are not enumerated. Serial path only; same returns as scan_range,
  * plus `why` from a stopping `on_bad`.
  */
@@ -718,6 +720,19 @@ stm_status stm_btree_engine_scan_moment_or_trylock(stm_btree_engine *eng,
                                                    stm_btree_engine_iter_cb cb,
                                                    void (*again)(void *ctx),
                                                    void *ctx);
+
+/*
+ * scan_range_salvage for such a caller: under serial_mu from the start, which it
+ * only tries, so STM_EBUSY says that it was held, and that nothing was given.
+ */
+STM_MUST_USE
+stm_status stm_btree_engine_scan_range_salvage_or_trylock(
+                                        stm_btree_engine *eng,
+                                        const void *lo_key, size_t lo_key_len,
+                                        const void *hi_key, size_t hi_key_len,
+                                        stm_btree_engine_iter_cb cb,
+                                        stm_btree_engine_unreadable_cb on_bad,
+                                        void *ctx);
 
 /*
  * The wait between a trylocked form's STM_EBUSY and the next try, taken

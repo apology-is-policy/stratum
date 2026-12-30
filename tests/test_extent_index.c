@@ -29,7 +29,9 @@
 #include "tharness.h"
 #include "test_cx.h"
 
+#include <stratum/alloc.h>
 #include <stratum/block.h>
+#include <stratum/block_inject.h>
 #include <stratum/bootstrap.h>
 #include <stratum/crypto.h>
 #include <stratum/dataset.h>
@@ -37,6 +39,7 @@
 #include <stratum/extent.h>
 #include <stratum/extent_testing.h>
 #include <stratum/btree_engine_testing.h>
+#include <stratum/metakey.h>
 #include <stratum/types.h>
 
 #include <errno.h>
@@ -1873,84 +1876,93 @@ static stm_status ex_name_others(void *ctx, stm_extent_run_fn name, void *to) {
     return o->end;
 }
 
+/* A set of at most EX_MOST records of two datasets, the first `*extents` of them in a tree. */
+#define EX_MOST 9u
+static unsigned ex_draw_set(uint64_t *x, stm_extent_record r[EX_MOST], unsigned *extents, unsigned *shared) {
+#define DRAW(n) ex_draw(x, (n))
+    unsigned n = 0;
+    memset(r, 0, EX_MOST * sizeof *r);
+    const unsigned want = 2u + DRAW(EX_MOST - 1u);
+    for (unsigned i = 0; i < want; i++) {
+        stm_extent_record *a = &r[n];
+        const bool link = n != 0 && DRAW(2) == 0;
+        a->len = 4096u * (1u + DRAW(4));
+        if (DRAW(2)) a->len -= 20u;         /* room for the tag in its last block */
+        if (link) {                         /* the same write, in another file or place */
+            *a = r[DRAW(n)];
+            if (DRAW(20) == 0) a->gen ^= 1u;
+            if (DRAW(20) == 0) a->serial += a->n_replicas != 0;
+            if (DRAW(20) == 0) a->origin_off += 4096u;
+            if (DRAW(20) == 0) a->key_id ^= 1u;
+            if (DRAW(20) == 0) a->origin_ino++;
+            if (DRAW(20) == 0) a->origin_dataset_id++;
+            if (DRAW(20) == 0) a->len += 4096u;
+            if (a->n_replicas != 0) {
+                uint64_t *last = &a->paddrs[a->n_replicas - 1u];
+                if (DRAW(20) == 0) *last = ex_draw_block(x);
+                if (DRAW(20) == 0) *last += DRAW(6);
+                if (DRAW(20) == 0) *last ^= 1ull << (DRAW(2) ? 33 : 49);
+            }
+            if (DRAW(8) == 0 && a->n_replicas > 1u) {   /* the first is in the nonce */
+                const unsigned k = DRAW(a->n_replicas - 1u);
+                const uint64_t was = a->paddrs[k];
+                a->paddrs[k] = a->paddrs[k + 1u];
+                a->paddrs[k + 1u] = was;
+            }
+            if (DRAW(20) == 0 && a->n_replicas > 1u) a->paddrs[--a->n_replicas] = 0;
+        } else {
+            a->kind = DRAW(6) ? STM_EXTENT_KIND_HOT : STM_EXTENT_KIND_COLD;
+            a->gen = a->link_gen = 4u + DRAW(2);
+            a->origin_dataset_id = a->origin_ino = 1u;
+            if (a->kind == STM_EXTENT_KIND_HOT) {
+                a->n_replicas = (uint8_t)(1u + DRAW(STM_EXTENT_MAX_REPLICAS));
+                for (unsigned k = 0; k < a->n_replicas; k++) a->paddrs[k] = ex_draw_block(x);
+                a->serial = DRAW(3);
+            } else {
+                a->content_hash[0] = (uint8_t)(1u + DRAW(3));
+            }
+        }
+        a->dataset_id = 1u + DRAW(2);
+        a->ino = 1u + DRAW(3);
+        if (DRAW(2)) a->ino |= 1ull << 34;
+        a->off = 4096u * DRAW(12);
+        if (DRAW(2)) a->off |= 1ull << 34;
+        bool ok = true;                     /* one a decoder refuses, or in another's place */
+        for (unsigned k = 0; k < a->n_replicas; k++)
+            for (unsigned l = 0; l < k; l++) ok = ok && a->paddrs[k] != a->paddrs[l];
+        for (unsigned j = 0; j < n; j++)
+            ok = ok && !(r[j].dataset_id == a->dataset_id && r[j].ino == a->ino && r[j].off == a->off);
+        if (!ok) { memset(a, 0, sizeof *a); continue; }
+        *shared += link;
+        n++;
+    }
+    *extents = n - DRAW(3) % n;
+    for (unsigned i = *extents; i < n; i++) {        /* chunks, some of them of no file */
+        memset(r[i].content_hash, 0, sizeof r[i].content_hash);
+        r[i].content_hash[0] = (uint8_t)(1u + DRAW(4));
+    }
+    return n;
+#undef DRAW
+}
+
 /* The mount's check looks at neighbours only: it answers as the comparison of all pairs
  * does, over files, places and blocks that often meet, some of them past 32 bits, with some
  * of the records in no tree, and with its runs of blocks in parts of any size. One that goes
  * on names the files that a pair of those is of, and no other. */
 STM_TEST(ex_validate_answers_as_all_pairs_do) {
-    enum { SETS = 3000, MOST = 9 };
+    enum { SETS = 3000 };
     stm_extent_index *idx = ex_test_idx(9);
     uint64_t x = 0x9E3779B97F4A7C15ull;
     unsigned clashes = 0, whole = 0, shared = 0, by_others = 0, by_chunk = 0, spared = 0;
-#define DRAW(n) ex_draw(&x, (n))
     for (unsigned set = 0; set < SETS; set++) {
-        stm_extent_record r[MOST];
-        unsigned n = 0;
-        memset(r, 0, sizeof r);
-        const unsigned want = 2u + DRAW(MOST - 1u);
-        for (unsigned i = 0; i < want; i++) {
-            stm_extent_record *a = &r[n];
-            const bool link = n != 0 && DRAW(2) == 0;
-            a->len = 4096u * (1u + DRAW(4));
-            if (DRAW(2)) a->len -= 20u;         /* room for the tag in its last block */
-            if (link) {                         /* the same write, in another file or place */
-                *a = r[DRAW(n)];
-                if (DRAW(20) == 0) a->gen ^= 1u;
-                if (DRAW(20) == 0) a->serial += a->n_replicas != 0;
-                if (DRAW(20) == 0) a->origin_off += 4096u;
-                if (DRAW(20) == 0) a->key_id ^= 1u;
-                if (DRAW(20) == 0) a->origin_ino++;
-                if (DRAW(20) == 0) a->origin_dataset_id++;
-                if (DRAW(20) == 0) a->len += 4096u;
-                if (a->n_replicas != 0) {
-                    uint64_t *last = &a->paddrs[a->n_replicas - 1u];
-                    if (DRAW(20) == 0) *last = ex_draw_block(&x);
-                    if (DRAW(20) == 0) *last += DRAW(6);
-                    if (DRAW(20) == 0) *last ^= 1ull << (DRAW(2) ? 33 : 49);
-                }
-                if (DRAW(8) == 0 && a->n_replicas > 1u) {   /* the first is in the nonce */
-                    const unsigned k = DRAW(a->n_replicas - 1u);
-                    const uint64_t was = a->paddrs[k];
-                    a->paddrs[k] = a->paddrs[k + 1u];
-                    a->paddrs[k + 1u] = was;
-                }
-                if (DRAW(20) == 0 && a->n_replicas > 1u) a->paddrs[--a->n_replicas] = 0;
-            } else {
-                a->kind = DRAW(6) ? STM_EXTENT_KIND_HOT : STM_EXTENT_KIND_COLD;
-                a->gen = a->link_gen = 4u + DRAW(2);
-                a->origin_dataset_id = a->origin_ino = 1u;
-                if (a->kind == STM_EXTENT_KIND_HOT) {
-                    a->n_replicas = (uint8_t)(1u + DRAW(STM_EXTENT_MAX_REPLICAS));
-                    for (unsigned k = 0; k < a->n_replicas; k++) a->paddrs[k] = ex_draw_block(&x);
-                    a->serial = DRAW(3);
-                } else {
-                    a->content_hash[0] = (uint8_t)(1u + DRAW(3));
-                }
-            }
-            a->dataset_id = 1u + DRAW(2);
-            a->ino = 1u + DRAW(3);
-            if (DRAW(2)) a->ino |= 1ull << 34;
-            a->off = 4096u * DRAW(12);
-            if (DRAW(2)) a->off |= 1ull << 34;
-            bool ok = true;                     /* one a decoder refuses, or in another's place */
-            for (unsigned k = 0; k < a->n_replicas; k++)
-                for (unsigned l = 0; l < k; l++) ok = ok && a->paddrs[k] != a->paddrs[l];
-            for (unsigned j = 0; j < n; j++)
-                ok = ok && !(r[j].dataset_id == a->dataset_id && r[j].ino == a->ino && r[j].off == a->off);
-            if (!ok) { memset(a, 0, sizeof *a); continue; }
-            shared += link;
-            n++;
-        }
-        const unsigned extents = n - DRAW(3) % n;
-        for (unsigned i = extents; i < n; i++) {        /* chunks, some of them of no file */
-            memset(r[i].content_hash, 0, sizeof r[i].content_hash);
-            r[i].content_hash[0] = (uint8_t)(1u + DRAW(4));
-        }
+        stm_extent_record r[EX_MOST];
+        unsigned extents = 0;
+        const unsigned n = ex_draw_set(&x, r, &extents, &shared);
         for (unsigned i = 0; i < extents; i++) STM_ASSERT_OK(stm_extent_put_for_test(idx, &r[i]));
         ex_others o = { .r = r + extents, .n = n - extents };
         const bool clash = ex_clash_of_any_two(r, extents, extents, NULL);
         const bool clash_at_mount = ex_clash_of_any_two(r, n, extents, NULL);
-        const size_t part = DRAW(6);
+        const size_t part = ex_draw(&x, 6);
         stm_extent_set_check_part_for_test(part);
         const stm_status s = stm_extent_index_verify(idx);
         const stm_status at_mount = stm_extent_index_mount_validate(idx, UINT64_MAX, ex_name_others, &o, NULL);
@@ -1992,12 +2004,78 @@ STM_TEST(ex_validate_answers_as_all_pairs_do) {
         }
         STM_ASSERT_OK(stm_extent_index_verify(idx));
     }
-#undef DRAW
     stm_extent_set_check_part_for_test(0);
     /* Both answers were given often, and by sets with links in them. */
     STM_ASSERT_TRUE(clashes > SETS / 5u && whole > SETS / 5u && shared > SETS && by_others > SETS / 10u);
     STM_ASSERT_TRUE(by_chunk > SETS / 50u && spared > SETS / 5u);
     ex_test_idx_close(idx);
+}
+
+/* Would a mount take the pool with one tree more? It answers as the comparison of all pairs
+ * does too: of the committed tree of either dataset with the live ones, or with all but one of
+ * them, and once more when the first dataset's live tree has lost what its committed one has. */
+STM_TEST(ex_validate_with_a_committed_tree_answers_as_all_pairs_do) {
+    enum { POOLS = 25, SETS = 16 };
+    uint64_t x = 0xD1B54A32D192ED03ull;
+    unsigned refused = 0, taken = 0, shared = 0, by_the_live = 0, by_what_goes = 0;
+    for (unsigned pool = 0; pool < POOLS; pool++) {
+        stm_extent_index *idx = ex_test_idx(9);
+        for (unsigned set = 0; set < SETS; set++) {
+            stm_extent_record r[EX_MOST];
+            unsigned extents = 0;
+            const unsigned n = ex_draw_set(&x, r, &extents, &shared);
+            for (unsigned i = 0; i < extents; i++) STM_ASSERT_OK(stm_extent_put_for_test(idx, &r[i]));
+            ex_commit_tree(10u + 2u * set);
+            stm_dataset_entry d[3];
+            for (uint64_t ds = 1; ds < 3u; ds++) STM_ASSERT_OK(stm_dataset_lookup(ex_g_fx_ds_idx, ds, &d[ds]));
+            ex_others o = { .r = r + extents, .n = n - extents };
+            const bool whole = ex_clash_of_any_two(r, n, extents, NULL);
+            for (unsigned gone = 0; gone < 2u; gone++) {
+                for (unsigned k = 0; k < 6u; k++) {
+                    const uint64_t of = 1u + k / 3u, without = k % 3u;
+                    stm_extent_record q[EX_MOST];
+                    size_t in = 0, all = 0;
+                    bool clash[2];
+                    for (unsigned with_live = 0; with_live < 2u; with_live++) {
+                        in = 0;
+                        for (unsigned i = 0; i < extents; i++) {
+                            const bool live = r[i].dataset_id != without && !(gone && r[i].dataset_id == 1u);
+                            if ((with_live && live) || r[i].dataset_id == of) q[in++] = r[i];
+                        }
+                        all = in;
+                        for (unsigned i = extents; i < n; i++) q[all++] = r[i];
+                        clash[with_live] = ex_clash_of_any_two(q, all, in, NULL);
+                    }
+                    stm_extent_set_check_part_for_test(ex_draw(&x, 6));
+                    const stm_status s = stm_extent_index_validate_with(idx, UINT64_MAX, ex_name_others, &o, without, of,
+                                                                        d[of].di_tree_root, d[of].di_root_gen,
+                                                                        d[of].di_root_csum, NULL, NULL);
+                    if (s != (clash[1] ? STM_ECORRUPT : STM_OK)) {
+                        fprintf(stderr, "pool %u, set %u of %u extents and %u others, the tree of %llu without %llu%s: "
+                                "the check says %d, all pairs %s\n", pool, set, extents, n - extents,
+                                (unsigned long long)of, (unsigned long long)without, gone ? ", the first emptied" : "",
+                                (int)s, clash[1] ? "clash" : "do not clash");
+                        STM_ASSERT_TRUE(false);
+                    }
+                    refused += clash[1];
+                    taken += !clash[1];
+                    by_the_live += clash[1] && !clash[0];
+                    by_what_goes += whole && !clash[1];
+                }
+                for (size_t j = 0; j < extents; j++) {
+                    uint64_t *drops = NULL;
+                    size_t many = 0;
+                    if (r[j].dataset_id != 1u + gone) continue;
+                    STM_ASSERT_OK(stm_extent_delete_file(idx, r[j].dataset_id, r[j].ino, &drops, &many));
+                    free(drops);
+                }
+            }
+        }
+        ex_test_idx_close(idx);
+    }
+    stm_extent_set_check_part_for_test(0);
+    STM_ASSERT_TRUE(refused > POOLS * SETS && taken > POOLS * SETS && shared > POOLS * SETS);
+    STM_ASSERT_TRUE(by_the_live > POOLS && by_what_goes > POOLS);
 }
 
 /* A record of one block's bytes at `block`, which a write of its own put there. */
@@ -2096,7 +2174,7 @@ STM_TEST(ex_where_extents_overlap_the_one_that_begins_first_is_read) {
     stm_extent_index *idx = ex_test_idx(9);
     static ex_run r[FILES][RUNS];
     uint64_t x = 88172645463325252u, paddr = 100u;
-    uint64_t overlap = 0, hidden[EX_WAYS] = { 0 }, holes[EX_WAYS] = { 0 };
+    uint64_t overlap = 0;
     for (unsigned f = 0; f < FILES; f++) {
         for (unsigned n = 0; n < RUNS;) {
             const uint64_t off = 4096u * (uint64_t)ex_draw(&x, BLOCKS);
@@ -2116,12 +2194,20 @@ STM_TEST(ex_where_extents_overlap_the_one_that_begins_first_is_read) {
         overlap += two;
     }
     ex_commit_tree(10u);
-    stm_extent_conflicts got;
-    STM_ASSERT_ERR(stm_extent_index_mount_validate(idx, UINT64_MAX, NULL, NULL, NULL), STM_ECORRUPT);
-    STM_ASSERT_OK(stm_extent_index_mount_validate(idx, UINT64_MAX, NULL, NULL, &got));
-    STM_ASSERT_TRUE(got.places == 0u && got.files == overlap && overlap > FILES / 2u);
-    for (ex_way w = EX_LOCKED; w < EX_WAYS; w++) {
+    /* First the captured tree alone, which no mount looks into. */
+    for (unsigned pass = 0; pass <= EX_WAYS; pass++) {
+        const ex_way w = pass == 0 ? EX_FROZEN : (ex_way)(pass - 1u);
+        uint64_t hidden = 0, holes = 0;
+        if (pass == 1u) {
+            stm_extent_conflicts got;
+            STM_ASSERT_ERR(stm_extent_index_mount_validate(idx, UINT64_MAX, NULL, NULL, NULL), STM_ECORRUPT);
+            STM_ASSERT_OK(stm_extent_index_mount_validate(idx, UINT64_MAX, NULL, NULL, &got));
+            STM_ASSERT_TRUE(got.places == 0u && got.files == overlap && overlap > FILES / 2u);
+        }
+        const uint64_t walks = stm_extent_captured_walks_for_test();
+        uint64_t windows = 0;
         for (unsigned f = 0; f < FILES; f++) {
+            bool asked[8] = { false };
             for (unsigned i = 0; i < RUNS; i += w == EX_FROZEN ? 3u : 1u) {
                 const uint64_t a = r[f][i].off, z = a + r[f][i].len;
                 const uint64_t probe[] = { a, z - 1u, z, z + 4096u, a ? a - 1u : 0u };
@@ -2134,15 +2220,461 @@ STM_TEST(ex_where_extents_overlap_the_one_that_begins_first_is_read) {
                      * and that is further back than a sound file's lookup goes at first. */
                     for (unsigned k = 0; s == STM_OK && k < RUNS; k++)
                         if (probe[p] - e.off > 128u * 1024u && r[f][k].off <= probe[p] &&
-                            probe[p] - r[f][k].off <= 128u * 1024u) { hidden[w]++; break; }
-                    holes[w] += s == STM_ENOENT;
+                            probe[p] - r[f][k].off <= 128u * 1024u) { hidden++; break; }
+                    holes += s == STM_ENOENT;
+                    if (probe[p] > 128u * 1024u && !asked[probe[p] >> 24]) {
+                        asked[probe[p] >> 24] = true;
+                        windows++;
+                    }
                 }
             }
         }
-        STM_ASSERT_TRUE(hidden[w] >= 30u && holes[w] >= 10u);
+        STM_ASSERT_TRUE(hidden >= 30u && holes >= 10u);
+        STM_ASSERT_EQ(stm_extent_captured_walks_for_test() - walks, pass == 0 ? windows : 0u);
     }
     ex_test_idx_close(idx);
 }
+
+static stm_status ex_no_memory_once(uint64_t ds, const struct stm_btree_engine *eng, void *arg) {
+    (void)ds; (void)eng;
+    unsigned *left = arg;
+    return *left != 0u && (*left)-- == 1u ? STM_ENOMEM : STM_OK;
+}
+
+static stm_status ex_count_records(uint64_t ds, const struct stm_btree_engine *eng, void *arg) {
+    (void)ds; (void)eng;
+    ++*(unsigned *)arg;
+    return STM_OK;
+}
+
+#define EX_LOOKS(file, at, begins, walks) do { \
+        STM_ASSERT_OK(ex_ask(idx, EX_FROZEN, (file), (at), &e, &next)); \
+        STM_ASSERT_EQ(e.off, (uint64_t)(begins)); \
+        STM_ASSERT_EQ(stm_extent_captured_walks_for_test() - was, (uint64_t)(walks)); \
+    } while (0)
+
+/* The records near a place of a captured tree are compared once for each window of 16 MiB, and
+ * not for the file's first 128 KiB, which a lookup sees whole. Without memory for it the lookup
+ * fails, and the next one compares. Another file or another tree is asked for itself, and so is a
+ * window that has lost its place to the one that is as many behind it as there are places. */
+STM_TEST(ex_each_window_of_a_captured_file_is_compared_once) {
+    enum { KEPT = 1024, STEP = 128 * 1024 };
+    const uint64_t window = 1ull << 24;
+    stm_extent_index *idx = ex_test_idx(0);
+    for (uint64_t f = 1; f <= 2u; f++)
+        for (uint64_t i = 0; i < 3u; i++)
+            STM_ASSERT_OK(EX_WRITE1(idx, 1, f, i * STEP, STEP, 1u + (f * 3u + i) * 64u, 0));
+    for (uint64_t i = 0; i < KEPT + 1u; i++)
+        STM_ASSERT_OK(EX_WRITE1(idx, 1, 3u, i * window + STEP, STEP, 10000u + i * 64u, 0));
+    ex_commit_tree(1u);
+    const uint64_t was = stm_extent_captured_walks_for_test();
+    stm_extent_record e;
+    uint64_t next = 0;
+    EX_LOOKS(1u, 0u, 0u, 0u);
+    EX_LOOKS(1u, STEP, STEP, 0u);
+    unsigned left = 1u;
+    stm_extent_set_walk_hook_for_test(ex_no_memory_once, &left);
+    STM_ASSERT_ERR(ex_ask(idx, EX_FROZEN, 1u, STEP + 1u, &e, &next), STM_ENOMEM);
+    STM_ASSERT_EQ(left, 0u);
+    stm_extent_set_walk_hook_for_test(NULL, NULL);
+    EX_LOOKS(1u, STEP + 1u, STEP, 2u);
+    EX_LOOKS(1u, 3u * STEP - 1u, 2u * STEP, 2u);
+    EX_LOOKS(2u, 2u * STEP, 2u * STEP, 3u);
+    EX_LOOKS(1u, 2u * STEP, 2u * STEP, 3u);
+    for (unsigned pass = 0; pass < 2u; pass++)
+        for (uint64_t i = 0; i < KEPT; i++)
+            EX_LOOKS(3u, i * window + STEP + 1u, i * window + STEP, pass ? 3u + KEPT : 4u + i);
+    EX_LOOKS(3u, KEPT * window + STEP + 1u, KEPT * window + STEP, 4u + KEPT);
+    EX_LOOKS(3u, window + STEP + 1u, window + STEP, 4u + KEPT);
+    EX_LOOKS(3u, STEP + 1u, STEP, 5u + KEPT);
+    /* A walk reads what begins in two windows and the lookup one record, of 1,025 that the file has. */
+    unsigned read = 0;
+    stm_extent_set_walk_hook_for_test(ex_count_records, &read);
+    EX_LOOKS(3u, KEPT * window + STEP + 1u, KEPT * window + STEP, 6u + KEPT);
+    stm_extent_set_walk_hook_for_test(NULL, NULL);
+    STM_ASSERT_EQ(read, 3u);
+    /* The third file's windows have taken every place, so the first file is compared again. Then
+     * one extent more, from the second's middle over the whole third. */
+    EX_LOOKS(1u, 2u * STEP + 4096u, 2u * STEP, 7u + KEPT);
+    EX_LOOKS(1u, 2u * STEP + 4096u, 2u * STEP, 7u + KEPT);
+    stm_extent_record more = ex_lone(1u, 1u, STEP + 4096u, 1000000u, 1u);
+    more.len = 2u * STEP - 4096u;
+    STM_ASSERT_OK(stm_extent_put_for_test(idx, &more));
+    ex_commit_tree(2u);
+    EX_LOOKS(1u, 2u * STEP + 4096u, STEP + 4096u, 8u + KEPT);
+    ex_test_idx_close(idx);
+}
+
+/* Whatever shares a place, each answer is of the file, the window and the tree that were asked. */
+STM_TEST(ex_captured_files_windows_and_trees_that_share_a_place) {
+    const uint64_t window = 1ull << 24, at = 900u * 1024u, hides = 884u * 1024u;
+    stm_extent_index *idx = ex_test_idx(9);
+    for (uint64_t f = 1; f <= 2u; f++)
+        for (uint64_t k = 0; k < 2u; k++) {
+            const stm_extent_record s = ex_lone(1u, f, 4u * k * window + hides, 1000u * f + 100u * k, 4u);
+            STM_ASSERT_OK(stm_extent_put_for_test(idx, &s));
+        }
+    stm_extent_record l = ex_lone(1u, 1u, 0u, 50000u, 4u);      /* file 1, its first window */
+    l.len = 1024u * 1024u;
+    STM_ASSERT_OK(stm_extent_put_for_test(idx, &l));
+    ex_commit_tree(10u);
+    stm_dataset_entry d;
+    STM_ASSERT_OK(stm_dataset_lookup(ex_g_fx_ds_idx, 1, &d));
+    stm_extent_set_captured_places_for_test(1u);
+    stm_extent_record e;
+    uint64_t next = 0, was = stm_extent_captured_walks_for_test();
+    for (unsigned pass = 0; pass < 2u; pass++) {
+        EX_LOOKS(1u, at, 0u, 3u * pass + 1u);
+        EX_LOOKS(1u, at, 0u, 3u * pass + 1u);
+        STM_ASSERT_ERR(ex_ask(idx, EX_FROZEN, 2u, at, &e, &next), STM_ENOENT);
+        EX_LOOKS(1u, 4u * window + hides, 4u * window + hides, 3u * pass + 3u);
+    }
+    /* The next tree has the long one in the other file. */
+    STM_ASSERT_OK(ex_ask(idx, EX_FROZEN, 1u, at, &e, &next));
+    l.ino = l.origin_ino = 2u;
+    l.paddrs[0] = 60000u;
+    STM_ASSERT_OK(stm_extent_put_for_test(idx, &l));
+    ex_commit_tree(11u);
+    was = stm_extent_captured_walks_for_test();
+    EX_LOOKS(2u, at, 0u, 1u);
+    STM_ASSERT_ERR(stm_extent_index_lookup_or_next_at_root(idx, 1, d.di_tree_root, d.di_root_gen, d.di_root_csum,
+                                                           2u, at, &e, &next), STM_ENOENT);
+    EX_LOOKS(2u, at, 0u, 3u);
+    stm_extent_set_captured_places_for_test(0);
+    ex_test_idx_close(idx);
+}
+
+/* An extent of the longest length reaches into the next window from the first block that can, and
+ * what hides it there may begin in either. */
+STM_TEST(ex_a_captured_extent_reaches_into_the_next_window) {
+    const uint64_t window = 1ull << 24, longest = window - 4096u;
+    stm_extent_index *idx = ex_test_idx(9);
+    for (uint64_t f = 1; f <= 2u; f++) {
+        stm_extent_record l = ex_lone(1u, f, window + 8192u, f * 10000u, 4u);
+        l.len = longest;                        /* to 4 KiB behind the second window's beginning */
+        STM_ASSERT_OK(stm_extent_put_for_test(idx, &l));
+        const stm_extent_record hides = ex_lone(1u, f, f == 1u ? 2u * window - 8192u : 2u * window,
+                                                100000u + f, 4u);
+        STM_ASSERT_OK(stm_extent_put_for_test(idx, &hides));
+    }
+    ex_commit_tree(10u);
+    const uint64_t was = stm_extent_captured_walks_for_test();
+    stm_extent_record e;
+    uint64_t next = 0;
+    EX_LOOKS(1u, 2u * window + 4095u, window + 8192u, 1u);
+    EX_LOOKS(2u, 2u * window, window + 8192u, 2u);
+    STM_ASSERT_ERR(ex_ask(idx, EX_FROZEN, 1u, 2u * window + 4096u, &e, &next), STM_ENOENT);
+    STM_ASSERT_EQ(next, UINT64_MAX);
+    ex_test_idx_close(idx);
+}
+
+typedef struct { uint64_t p[256]; size_t n; } ex_nodes;
+static int ex_note_node(uint64_t paddr, void *ctx) {
+    ex_nodes *all = ctx;
+    STM_ASSERT_TRUE(all->n < 256u);
+    all->p[all->n++] = paddr;
+    return 0;
+}
+
+/* Which records of file 1 read, by their place in it: one begins every `step` bytes. */
+typedef struct { bool reads[2560]; size_t n, records; uint64_t step; } ex_reads;
+static int ex_note_record(const stm_extent_record *r, void *ctx) {
+    ex_reads *all = ctx;
+    const uint64_t at = r->off / all->step;
+    if (r->ino == 1u && at < all->records) { all->reads[at] = true; all->n++; }
+    return 0;
+}
+
+/* Overwrites a leaf of the committed tree whose records are of file 1 and begin at the `from`th
+ * or behind it, with some of the first `records` left behind them. Its place on the device; `r`
+ * has what still reads. */
+static uint64_t ex_damage_a_leaf(stm_extent_index *idx, uint64_t step, size_t records, size_t from,
+                                 ex_reads *r) {
+    stm_dataset_entry d;
+    STM_ASSERT_OK(stm_dataset_lookup(ex_g_fx_ds_idx, 1, &d));
+    static ex_nodes nodes;
+    nodes.n = 0;
+    STM_ASSERT_OK(stm_dataset_index_collect_engine_paddrs_at(ex_g_fx_ds_idx, 1, d.di_tree_root, d.di_root_gen,
+                                                             d.di_root_csum, ex_note_node, &nodes));
+    for (size_t i = 0; i < nodes.n; i++) {
+        uint8_t was[4096], junk[4096];
+        const uint64_t at = stm_paddr_offset(nodes.p[i]) * 4096u;
+        memset(junk, 0x5a, sizeof junk);
+        STM_ASSERT_OK(stm_bdev_read(ex_g_fx_bdev, at, was, sizeof was));
+        STM_ASSERT_OK(stm_bdev_write(ex_g_fx_bdev, at, junk, sizeof junk));
+        stm_extent_salvage_stats got;
+        memset(r, 0, sizeof *r);
+        r->step = step;
+        r->records = records;
+        STM_ASSERT_OK(stm_extent_index_collect_engine_records_salvage_at(
+            idx, 1, d.di_tree_root, d.di_root_gen, d.di_root_csum, ex_note_record, r, &got));
+        STM_ASSERT_EQ(got.unreadable_nodes, 1u);
+        size_t first = 0;
+        while (first < records && r->reads[first]) first++;
+        if (first >= from && first < records && r->reads[records - 1u]) return at;
+        STM_ASSERT_OK(stm_bdev_write(ex_g_fx_bdev, at, was, sizeof was));
+    }
+    STM_ASSERT_TRUE(false);
+    return 0;
+}
+
+/* The live tree as its device has it: none of its nodes is in memory. */
+static void ex_live_from_the_device(void) {
+    stm_dataset_entry d;
+    STM_ASSERT_OK(stm_dataset_lookup(ex_g_fx_ds_idx, 1, &d));
+    STM_ASSERT_OK(stm_dataset_index_set_engine_root(ex_g_fx_ds_idx, 1, d.di_tree_root, d.di_root_gen,
+                                                    d.di_root_csum));
+}
+
+/* A node that does not read takes the records away that are in it, and no other: the rest of the
+ * file is compared all the same and no more often, and an overlap that begins right behind the
+ * node is found. Where extents overlap a place that no record covers may have been the node's, as
+ * far as an extent reaches. */
+STM_TEST(ex_damage_near_an_overlap_hides_only_itself) {
+    enum { SMALL = 2560 };                      /* 20 MiB, a block in every second place */
+    const uint64_t mib = 1024u * 1024u;
+    stm_extent_index *idx = ex_test_idx(9);
+    for (uint64_t i = 0; i < SMALL; i++)
+        STM_ASSERT_OK(EX_WRITE1(idx, 1, 1u, i * 8192u, 4096u, 1u + i, 0));
+    stm_extent_record l = ex_lone(1u, 1u, 21u * mib, 100000u, 4u);
+    const stm_extent_record hides = ex_lone(1u, 1u, 32u * mib + mib / 2u, 200000u, 4u);
+    l.len = 12u * mib;
+    STM_ASSERT_OK(stm_extent_put_for_test(idx, &l));
+    STM_ASSERT_OK(stm_extent_put_for_test(idx, &hides));
+    ex_commit_tree(10u);
+    stm_extent_conflicts got;
+    STM_ASSERT_OK(stm_extent_index_mount_validate(idx, UINT64_MAX, NULL, NULL, &got));
+    STM_ASSERT_EQ(got.files, 1u);
+
+    /* A leaf whose records begin behind 17 MiB, where a lookup at 33 MiB begins to look. */
+    static ex_reads r;
+    const uint64_t leaf = ex_damage_a_leaf(idx, 8192u, SMALL, 2200u, &r);
+    STM_ASSERT_TRUE(SMALL - r.n >= 10u);
+
+    const uint64_t walks = stm_extent_captured_walks_for_test();
+    stm_extent_record e;
+    uint64_t next = 0;
+    for (unsigned pass = 0; pass < 2u; pass++) {
+        for (uint64_t i = 0; i < SMALL; i++) {
+            const stm_status s = ex_ask(idx, EX_FROZEN, 1u, i * 8192u + 1u, &e, &next);
+            if (r.reads[i]) STM_ASSERT_TRUE(s == STM_OK && e.off == i * 8192u);
+            else STM_ASSERT_TRUE(stm_dataset_status_is_damage(s));
+        }
+        STM_ASSERT_ERR(ex_ask(idx, EX_FROZEN, 1u, (SMALL - 1u) * 8192u + 4096u, &e, &next), STM_ENOENT);
+        STM_ASSERT_EQ(next, 21u * mib);
+        /* The third window: what the short extent hides is found with the node in the way of the
+         * walk and of the lookup. */
+        STM_ASSERT_OK(ex_ask(idx, EX_FROZEN, 1u, hides.off + 8192u, &e, &next));
+        STM_ASSERT_EQ(e.off, 21u * mib);
+        STM_ASSERT_TRUE(stm_dataset_status_is_damage(ex_ask(idx, EX_FROZEN, 1u, 33u * mib + 8192u, &e, &next)));
+        STM_ASSERT_ERR(ex_ask(idx, EX_FROZEN, 1u, 40u * mib, &e, &next), STM_ENOENT);
+        STM_ASSERT_EQ(next, UINT64_MAX);
+    }
+    /* Want of memory for that node is not damage, whatever the nodes behind it say. */
+    stm_bdev_inject_read_range(ex_g_fx_bdev, leaf, leaf + 4096u, 1, STM_ENOMEM);
+    STM_ASSERT_ERR(ex_ask(idx, EX_FROZEN, 1u, hides.off + 8192u, &e, &next), STM_ENOMEM);
+    stm_bdev_inject_read_range_clear(ex_g_fx_bdev);
+    STM_ASSERT_EQ(stm_extent_captured_walks_for_test() - walks, 3u);
+
+    /* The mount found that extents overlap, so a lookup in the live tree asks all that can reach
+     * the offset, and the node may have had what covers it as far as that. */
+    ex_live_from_the_device();
+    for (uint64_t i = 0; i < SMALL; i++) {
+        const stm_status s = ex_ask(idx, EX_LOCKED, 1u, i * 8192u + 1u, &e, &next);
+        if (r.reads[i]) STM_ASSERT_TRUE(s == STM_OK && e.off == i * 8192u);
+        else STM_ASSERT_TRUE(stm_dataset_status_is_damage(s));
+    }
+    STM_ASSERT_TRUE(stm_dataset_status_is_damage(
+        ex_ask(idx, EX_LOCKED, 1u, (SMALL - 1u) * 8192u + 4096u, &e, &next)));
+    STM_ASSERT_OK(ex_ask(idx, EX_LOCKED, 1u, hides.off + 8192u, &e, &next));
+    STM_ASSERT_EQ(e.off, 21u * mib);
+    STM_ASSERT_TRUE(stm_dataset_status_is_damage(ex_ask(idx, EX_LOCKED, 1u, 33u * mib + 8192u, &e, &next)));
+    STM_ASSERT_ERR(ex_ask(idx, EX_LOCKED, 1u, 40u * mib, &e, &next), STM_ENOENT);
+    STM_ASSERT_EQ(next, UINT64_MAX);
+    ex_live_from_the_device();
+    stm_bdev_inject_read_range(ex_g_fx_bdev, leaf, leaf + 4096u, 1, STM_ENOMEM);
+    STM_ASSERT_ERR(ex_ask(idx, EX_LOCKED, 1u, hides.off + 8192u, &e, &next), STM_ENOMEM);
+    stm_bdev_inject_read_range_clear(ex_g_fx_bdev);
+    ex_test_idx_close(idx);
+}
+
+/* The same whatever the extents' length, in a file that is sound but for the node: its neighbours
+ * read whole. A hole between two extents that read is a hole; before and behind the node's own
+ * nobody knows what began there. */
+STM_TEST(ex_a_damaged_node_takes_no_neighbour_along) {
+    enum { RECORDS = 600 };
+    static const uint64_t STEP[] = { 128u * 1024u, 1u << 20, 4u << 20, 16u << 20 };
+    static ex_reads r;
+    for (size_t l = 0; l < sizeof STEP / sizeof STEP[0]; l++) {
+        const uint64_t step = STEP[l], len = step - 4096u;
+        stm_extent_index *idx = ex_test_idx(9);
+        for (uint64_t i = 0; i < RECORDS; i++) {
+            stm_extent_record x = ex_lone(1u, 1u, i * step, 1u + i * 8192u, 4u);
+            x.len = len;
+            STM_ASSERT_OK(stm_extent_put_for_test(idx, &x));
+        }
+        ex_commit_tree(10u);
+        (void)ex_damage_a_leaf(idx, step, RECORDS, RECORDS / 4u, &r);
+        STM_ASSERT_TRUE(RECORDS - r.n >= 10u);
+        ex_live_from_the_device();
+        for (ex_way w = EX_LOCKED; w < EX_WAYS; w++) {
+            stm_extent_record e;
+            uint64_t next = 0, holes = 0, ended = 0;
+            for (uint64_t i = 0; i < RECORDS; i++) {
+                const uint64_t at = i * step;
+                for (unsigned last = 0; last < 2u; last++) {
+                    const stm_status s = ex_ask(idx, w, 1u, last ? at + len - 1u : at, &e, &next);
+                    /* Under a pin the node ends a lookup that comes to it. */
+                    if (w == EX_PINNED && r.reads[i] && stm_dataset_status_is_damage(s)) ended++;
+                    else if (r.reads[i]) STM_ASSERT_TRUE(s == STM_OK && e.off == at);
+                    else STM_ASSERT_TRUE(stm_dataset_status_is_damage(s));
+                }
+                const bool end = i + 1u == RECORDS;
+                const stm_status s = ex_ask(idx, w, 1u, at + len, &e, &next);
+                if (w == EX_PINNED && stm_dataset_status_is_damage(s)) {
+                    ended++;
+                } else if (r.reads[i] && (end || r.reads[i + 1u])) {
+                    STM_ASSERT_ERR(s, STM_ENOENT);
+                    STM_ASSERT_EQ(next, end ? UINT64_MAX : at + step);
+                    holes++;
+                } else {
+                    STM_ASSERT_TRUE(stm_dataset_status_is_damage(s));
+                }
+            }
+            if (w == EX_PINNED) STM_ASSERT_TRUE(ended != 0u);
+            else STM_ASSERT_EQ(holes, r.n - 1u);
+        }
+        ex_test_idx_close(idx);
+    }
+}
+
+/* Extents laid down in the live tree since the node was read last, among those that it had: each
+ * is there, and what was between them and behind them is still not known. */
+STM_TEST(ex_what_is_written_over_a_damaged_node_hides_nothing) {
+    enum { RECORDS = 600 };
+    const uint64_t step = 1u << 20, len = step - 4096u;
+    static ex_reads r;
+    stm_extent_index *idx = ex_test_idx(9);
+    for (uint64_t i = 0; i < RECORDS; i++) {
+        stm_extent_record x = ex_lone(1u, 1u, i * step, 1u + i * 8192u, 4u);
+        x.len = len;
+        STM_ASSERT_OK(stm_extent_put_for_test(idx, &x));
+    }
+    ex_commit_tree(10u);
+    (void)ex_damage_a_leaf(idx, step, RECORDS, RECORDS / 4u, &r);
+    uint64_t gone = 0;
+    while (r.reads[gone]) gone++;
+    STM_ASSERT_TRUE(gone + 4u < RECORDS && !r.reads[gone + 4u]);
+    ex_live_from_the_device();
+    const uint64_t in = gone + 1u;              /* behind the ends of this one and the next */
+    for (uint64_t i = in; i < in + 2u; i++) {
+        const stm_extent_record x = ex_lone(1u, 1u, i * step + len, 6000000u + i * 8u, 5u);
+        STM_ASSERT_OK(stm_extent_put_for_test(idx, &x));
+    }
+    stm_extent_record e;
+    uint64_t next = 0;
+    for (uint64_t i = in; i < in + 2u; i++) {
+        STM_ASSERT_OK(ex_ask(idx, EX_LOCKED, 1u, i * step + len + 1u, &e, &next));
+        STM_ASSERT_EQ(e.off, i * step + len);
+    }
+    for (uint64_t i = in; i < in + 4u; i++) {
+        STM_ASSERT_TRUE(stm_dataset_status_is_damage(ex_ask(idx, EX_LOCKED, 1u, i * step, &e, &next)));
+        STM_ASSERT_TRUE(stm_dataset_status_is_damage(ex_ask(idx, EX_LOCKED, 1u, i * step + len - 1u, &e, &next)));
+    }
+    ex_test_idx_close(idx);
+}
+
+/* An extent of 8 MiB from 1 MiB on, and one of a block within it, at 5 MiB. */
+static stm_extent_index *ex_long_and_short(void) {
+    const uint64_t mib = 1024u * 1024u;
+    stm_extent_index *idx = ex_test_idx(9);
+    stm_extent_record l = ex_lone(1u, 1u, mib, 100000u, 4u);
+    const stm_extent_record hides = ex_lone(1u, 1u, 5u * mib, 200000u, 4u);
+    l.len = 8u * mib;
+    STM_ASSERT_OK(stm_extent_put_for_test(idx, &l));
+    STM_ASSERT_OK(stm_extent_put_for_test(idx, &hides));
+    return idx;
+}
+
+/* A device that is away while the records are compared: the answer is kept, and says that not all
+ * of them read, so the long one is looked for again, on the short extent and behind it. It need
+ * not be away for longer than one read. A node without memory is no such answer: nothing is
+ * kept. */
+STM_TEST(ex_what_did_not_read_once_is_looked_for_again) {
+    const uint64_t mib = 1024u * 1024u, at = 5u * mib + 65536u;
+    for (int leg = 0; leg < 3; leg++) {
+        stm_extent_index *idx = ex_long_and_short();
+        ex_commit_tree(10u);
+        stm_dataset_entry d;
+        STM_ASSERT_OK(stm_dataset_lookup(ex_g_fx_ds_idx, 1, &d));
+        const uint64_t root = stm_paddr_offset(d.di_tree_root) * 4096u;
+        const uint64_t was = stm_extent_captured_walks_for_test();
+        stm_extent_record e;
+        uint64_t next = 0;
+        stm_bdev_inject_read_range(ex_g_fx_bdev, root, root + 16384u, leg == 0 ? -1 : 1, leg == 2 ? STM_ENOMEM : STM_EIO);
+        if (leg == 0) STM_ASSERT_ERR(ex_ask(idx, EX_FROZEN, 1u, at, &e, &next), STM_EIO);
+        if (leg == 1) EX_LOOKS(1u, at, mib, 1u);
+        if (leg == 2) STM_ASSERT_ERR(ex_ask(idx, EX_FROZEN, 1u, at, &e, &next), STM_ENOMEM);
+        STM_ASSERT_TRUE(stm_bdev_inject_read_range_fired(ex_g_fx_bdev) != 0u);
+        stm_bdev_inject_read_range_clear(ex_g_fx_bdev);
+        for (int again = 0; again < 2; again++) {
+            EX_LOOKS(1u, at, mib, leg == 2 ? 2u : 1u);
+            EX_LOOKS(1u, 5u * mib, mib, leg == 2 ? 2u : 1u);
+        }
+        STM_ASSERT_ERR(ex_ask(idx, EX_FROZEN, 1u, 9u * mib, &e, &next), STM_ENOENT);
+        STM_ASSERT_EQ(next, UINT64_MAX);
+        ex_test_idx_close(idx);
+    }
+}
+
+/* The key of a record, and a value that is none. */
+static void ex_put_junk(uint64_t ino, uint64_t off) {
+    uint8_t body[16], key[32], val[7];
+    size_t klen = 0;
+    stm_put_be64(body, ino);
+    stm_put_be64(body + 8, off);
+    STM_ASSERT_OK(stm_metakey_compose(STM_METAKEY_KIND_EXTENT, body, sizeof body, key, sizeof key, &klen));
+    memset(val, 0x33, sizeof val);
+    stm_btree_engine *eng = NULL;
+    stm_ebr_thread *ebr = stm_ebr_thread_current();
+    STM_ASSERT_TRUE(ebr != NULL);
+    stm_ebr_enter(ebr);                         /* as the index puts its own */
+    STM_ASSERT_OK(stm_dataset_index_get_engine(ex_g_fx_ds_idx, 1, &eng));
+    STM_ASSERT_OK(stm_btree_engine_insert_or_trylock(eng, ebr, key, klen, val, sizeof val));
+    stm_ebr_exit(ebr);
+}
+
+/* A record that does not decode is passed over as a node is. It ends no walk, and where extents
+ * overlap it takes no other's answer away; a place that no other covers may have been its own,
+ * as far as it can reach. In a file's first 128 KiB nobody has compared its extents, and there
+ * it is the same; behind them a hole behind an extent that reads is one. */
+STM_TEST(ex_a_record_that_does_not_decode_hides_only_itself) {
+    const uint64_t mib = 1024u * 1024u, bad = mib / 2u;
+    stm_extent_index *idx = ex_long_and_short();
+    ex_put_junk(1u, bad);
+    const stm_extent_record second = ex_lone(1u, 2u, 65536u, 300000u, 4u);
+    STM_ASSERT_OK(stm_extent_put_for_test(idx, &second));
+    ex_put_junk(2u, 0u);
+    ex_commit_tree(10u);
+    const uint64_t was = stm_extent_captured_walks_for_test();
+    stm_extent_record e;
+    uint64_t next = 0;
+    EX_LOOKS(1u, 5u * mib + 1u, mib, 1u);       /* not the short one: the two were compared */
+    EX_LOOKS(1u, 5u * mib + 65536u, mib, 1u);
+    EX_LOOKS(1u, mib, mib, 1u);
+    for (ex_way w = EX_LOCKED; w < EX_WAYS; w++)
+        STM_ASSERT_ERR(ex_ask(idx, w, 1u, bad + 1u, &e, &next), STM_ECORRUPT);
+    STM_ASSERT_ERR(ex_ask(idx, EX_FROZEN, 1u, 10u * mib, &e, &next), STM_ECORRUPT);
+    STM_ASSERT_ERR(ex_ask(idx, EX_FROZEN, 1u, 17u * mib, &e, &next), STM_ENOENT);
+    STM_ASSERT_EQ(next, UINT64_MAX);
+    STM_ASSERT_OK(ex_ask(idx, EX_FROZEN, 2u, 65536u + 4095u, &e, &next));
+    STM_ASSERT_EQ(e.off, 65536u);
+    STM_ASSERT_ERR(ex_ask(idx, EX_FROZEN, 2u, 4096u, &e, &next), STM_ECORRUPT);
+    STM_ASSERT_ERR(ex_ask(idx, EX_FROZEN, 2u, 128u * 1024u, &e, &next), STM_ECORRUPT);
+    STM_ASSERT_ERR(ex_ask(idx, EX_FROZEN, 2u, 128u * 1024u + 1u, &e, &next), STM_ENOENT);
+    ex_test_idx_close(idx);
+}
+#undef EX_LOOKS
 
 /* Each allocation of the check refused once: it says so, and the next check is right. */
 STM_TEST(ex_validate_without_memory_says_so) {
@@ -2153,13 +2685,18 @@ STM_TEST(ex_validate_without_memory_says_so) {
     }
     stm_extent_record more[8];
     for (uint64_t i = 0; i < 8u; i++) more[i] = ex_lone(9u, 1u, 0u, 200u + 2u * i, 5u);
+    ex_commit_tree(6u);
+    stm_dataset_entry d;
+    STM_ASSERT_OK(stm_dataset_lookup(ex_g_fx_ds_idx, 1, &d));
     stm_extent_set_check_part_for_test(2u);     /* 20 parts, and room for 16 and then 32 of them */
-    for (int how = 0; how < 3; how++) {         /* the last with somebody who does not listen */
+    for (int how = 0; how < 4; how++) {         /* the third with somebody who does not listen */
         ex_others o = { .r = more, .n = 8u, .deaf = how == 2 };
         unsigned refused = 0;
         for (unsigned nth = 1;; nth++) {
             stm_extent_refuse_check_memory_for_test(nth);
             const stm_status s = how == 0 ? stm_extent_index_verify(idx)
+                               : how == 3 ? stm_extent_index_validate_with(idx, UINT64_MAX, ex_name_others, &o, 1u, 1u,
+                                                                           d.di_tree_root, d.di_root_gen, d.di_root_csum, NULL, NULL)
                                           : stm_extent_index_mount_validate(idx, UINT64_MAX, ex_name_others, &o, NULL);
             stm_extent_refuse_check_memory_for_test(0);
             if (s == STM_OK) break;
@@ -2281,6 +2818,64 @@ STM_TEST(ex_validate_leaves_out_what_a_damaged_tree_said) {
             STM_ASSERT_EQ(txg, leg == 3 ? (uint64_t)8 : (uint64_t)7);
         }
         stm_extent_set_check_part_for_test(0);
+        ex_test_idx_close(idx);
+    }
+}
+
+/* The question whether one tree more would be taken marks nothing and raises nothing. A live tree
+ * that is damaged leaves the comparison, as it would at a mount; one that a device does not give
+ * now may be there for the next mount, so there is no answer. A dataset that this open has marked
+ * is read all the same, for the next one begins without marks, and leaves the comparison if that
+ * fails again, for whatever reason. The tree that is asked about has to read, and so has memory to
+ * be there. */
+STM_TEST(ex_validate_with_a_tree_changes_nothing) {
+    static const struct { uint64_t fails, without; unsigned nth; stm_status why, want; bool marked; } of[] = {
+        { 0u, 0u, 0u, STM_OK,       STM_ECORRUPT, false },      /* the third's block is the fourth's */
+        { 0u, 3u, 0u, STM_OK,       STM_OK,       false },
+        { 3u, 0u, 2u, STM_ECORRUPT, STM_OK,       false },
+        { 3u, 0u, 2u, STM_EIO,      STM_EIO,      false },
+        { 3u, 0u, 2u, STM_ENOMEM,   STM_ENOMEM,   false },
+        { 2u, 0u, 1u, STM_ECORRUPT, STM_ECORRUPT, false },      /* another's damage is no matter */
+        { 4u, 4u, 1u, STM_EBADTAG,  STM_EBADTAG,  false },
+        { 4u, 4u, 1u, STM_EIO,      STM_EIO,      false },
+        { 0u, 0u, 0u, STM_OK,       STM_ECORRUPT, true },
+        { 0u, 3u, 0u, STM_OK,       STM_OK,       true },
+        { 3u, 0u, 2u, STM_ECORRUPT, STM_OK,       true },
+        { 3u, 0u, 2u, STM_EIO,      STM_OK,       true },
+        { 3u, 0u, 2u, STM_ENOMEM,   STM_ENOMEM,   true },
+    };
+    for (size_t i = 0; i < sizeof of / sizeof of[0]; i++) {
+        stm_extent_index *idx = ex_test_idx(5);
+        const stm_extent_record rs[] = {
+            ex_lone(2u, 1u, 0u, 100u, 7u), ex_lone(3u, 1u, 0u, 150u, 7u), ex_lone(3u, 2u, 0u, 120u, 5u),
+            ex_lone(4u, 1u, 0u, 150u, 9u), ex_lone(4u, 2u, 0u, 160u, 5u),
+        };
+        for (size_t k = 0; k < sizeof rs / sizeof rs[0]; k++)
+            STM_ASSERT_OK(stm_extent_put_for_test(idx, &rs[k]));
+        ex_commit_tree(10u);
+        stm_dataset_entry d;
+        STM_ASSERT_OK(stm_dataset_lookup(ex_g_fx_ds_idx, 4, &d));
+        if (of[i].marked) STM_ASSERT_OK(stm_dataset_index_mark_damaged(ex_g_fx_ds_idx, 3u, STM_EIO));
+        if (of[i].fails) stm_extent_fail_walk_at_for_test(of[i].fails, of[i].nth, of[i].why);
+        STM_ASSERT_EQ(stm_extent_index_validate_with(idx, UINT64_MAX, NULL, NULL, of[i].without, 4u, d.di_tree_root,
+                                                     d.di_root_gen, d.di_root_csum, NULL, NULL), of[i].want);
+        stm_extent_fail_walk_at_for_test(0u, 0u, STM_OK);
+        STM_ASSERT_EQ(stm_dataset_index_damaged_count(ex_g_fx_ds_idx), of[i].marked ? 1u : 0u);
+        uint64_t txg = 0;
+        STM_ASSERT_OK(stm_extent_index_current_txg(idx, &txg));
+        STM_ASSERT_EQ(txg, (uint64_t)5);
+        if (i == 0) {
+            STM_ASSERT_ERR(stm_extent_index_validate_with(NULL, 0u, NULL, NULL, 0u, 4u, 0u, 0u, d.di_root_csum, NULL, NULL), STM_EINVAL);
+            STM_ASSERT_ERR(stm_extent_index_validate_with(idx, 0u, NULL, NULL, 0u, 0u, 0u, 0u, d.di_root_csum, NULL, NULL), STM_EINVAL);
+            STM_ASSERT_ERR(stm_extent_index_validate_with(idx, 0u, NULL, NULL, 0u, 4u, 0u, 0u, NULL, NULL, NULL), STM_EINVAL);
+            stm_extent_index *alone = NULL;
+            STM_ASSERT_OK(stm_extent_index_create(0, &alone));
+            STM_ASSERT_ERR(stm_extent_index_validate_with(alone, 0u, NULL, NULL, 0u, 4u, 0u, 0u, d.di_root_csum, NULL, NULL), STM_EINVAL);
+            stm_extent_index_close(alone);
+            /* An empty dataset's tree is one that a mount takes. */
+            uint8_t none[32] = { 0 };
+            STM_ASSERT_OK(stm_extent_index_validate_with(idx, UINT64_MAX, NULL, NULL, 3u, 5u, 0u, 0u, none, NULL, NULL));
+        }
         ex_test_idx_close(idx);
     }
 }
@@ -2448,18 +3043,18 @@ STM_TEST(ex_collect_engine_data_paddrs_arg_validation) {
 
     /* NULL idx / NULL cb / dataset_id 0 — refused before the lock. */
     STM_ASSERT_ERR(stm_extent_index_collect_engine_data_paddrs_at(
-                       NULL, 2, 0xCAFEu, 5u, csum,
+                       NULL, 2, 0xCAFEu, 5u, csum, 0u,
                        ex_collect_data_count_cb, &cc), STM_EINVAL);
     stm_extent_index *bare = NULL;
     STM_ASSERT_OK(stm_extent_index_create(0, &bare));
     STM_ASSERT_ERR(stm_extent_index_collect_engine_data_paddrs_at(
-                       bare, 2, 0xCAFEu, 5u, csum, NULL, &cc), STM_EINVAL);
+                       bare, 2, 0xCAFEu, 5u, csum, 0u, NULL, &cc), STM_EINVAL);
     STM_ASSERT_ERR(stm_extent_index_collect_engine_data_paddrs_at(
-                       bare, 0, 0xCAFEu, 5u, csum,
+                       bare, 0, 0xCAFEu, 5u, csum, 0u,
                        ex_collect_data_count_cb, &cc), STM_EINVAL);
     /* Dataset index unattached — refused with STM_EINVAL. */
     STM_ASSERT_ERR(stm_extent_index_collect_engine_data_paddrs_at(
-                       bare, 2, 0xCAFEu, 5u, csum,
+                       bare, 2, 0xCAFEu, 5u, csum, 0u,
                        ex_collect_data_count_cb, &cc), STM_EINVAL);
     stm_extent_index_close(bare);
 }
@@ -2471,7 +3066,7 @@ STM_TEST(ex_collect_engine_data_paddrs_empty_triple) {
     ex_collect_data_count cc = {0};
     uint8_t zero[32] = {0};
     STM_ASSERT_OK(stm_extent_index_collect_engine_data_paddrs_at(
-                      idx, 2, 0, 0, zero, ex_collect_data_count_cb, &cc));
+                      idx, 2, 0, 0, zero, 0u, ex_collect_data_count_cb, &cc));
     STM_ASSERT_EQ(cc.n, (size_t)0);
 
     ex_test_idx_close(idx);

@@ -21,6 +21,7 @@
 #include <stratum/fs_testing.h>
 #include <stratum/inode.h>
 #include <stratum/metakey.h>
+#include <stratum/send_recv.h>
 #include <stratum/snapshot.h>
 #include <stratum/super.h>
 #include <stratum/sync.h>
@@ -44,6 +45,7 @@ typedef struct {
     uint64_t fc;       /* two empty files in b */
     uint64_t fd;
     uint64_t snap;     /* a snapshot of b */
+    uint64_t behind;   /* one behind it */
     uint64_t root_a;   /* the trees' roots at the unmount */
     uint64_t root_b;
 } dmg_pool_ids;
@@ -995,35 +997,54 @@ STM_TEST(fs_two_files_whose_runs_overlap_do_not_mount) { dmg_one_block_in_two_fi
 /* The first one's plaintext is in the cache when the second one is read. */
 STM_TEST(fs_two_files_with_one_nonce_do_not_read_each_other) { dmg_one_block_in_two_files(DMG_WITH_ITS_NONCE); }
 
-/* A file has an extent within another of its own, one long before it. A mount that is only read
- * gives the long one's bytes, in reads of any size, and no zeros behind the short one. */
-STM_TEST(fs_a_file_whose_extents_overlap_reads_whole) {
-    enum { LONG = 1024 * 1024 };
-    static uint8_t data[LONG], back[LONG];
-    dmg_pool_ids id;
-    dmg_build("fs_overlap", 0, &id);
+/* A file has an extent within another of its own, one long before it. */
+enum { DMG_LONG = 1024 * 1024 };
+static uint8_t dmg_long[DMG_LONG];
+
+/* The snapshot in `ids` has the long one alone; `cold` in chunks of its data. */
+static stm_fs *dmg_one_place_twice(const char *tag, bool cold, dmg_pool_ids *ids)
+{
+    dmg_build(tag, 0, ids);
+    const dmg_pool_ids id = *ids;
     stm_status ms = STM_OK;
     stm_fs *fs = dmg_mount(false, &ms);
     STM_ASSERT_OK(ms);
-    if (!fs) return;
-    for (size_t i = 0; i < sizeof data; i++) data[i] = (uint8_t)(1u + (i / 4096u * 7u + i) % 255u);
-    STM_ASSERT_OK(stm_fs_write(fs, id.b, id.fc, 0, data, sizeof data));
+    if (!fs) return NULL;
+    uint8_t *data = dmg_long;
+    for (size_t i = 0; i < DMG_LONG; i++) data[i] = (uint8_t)(1u + (i / 4096u * 7u + i) % 255u);
+    STM_ASSERT_OK(stm_fs_write(fs, id.b, id.fc, 0, data, DMG_LONG));
     STM_ASSERT_OK(stm_fs_commit(fs));
+    if (cold) STM_ASSERT_OK(stm_fs_migrate_to_cold(fs, id.b, id.fc));
+    STM_ASSERT_OK(stm_fs_create_snapshot(fs, id.b, "long", 4, &ids->snap));
     STM_ASSERT_OK(stm_fs_write(fs, id.b, id.fd, 0, data + 4096, 4096u));
     STM_ASSERT_OK(stm_fs_commit(fs));
     stm_extent_index *idx = stm_sync_extent_index(stm_fs_sync_for_test(fs));
     stm_extent_record c, d;
-    STM_ASSERT_OK(stm_extent_lookup_at(idx, id.b, id.fc, 0, &c));
+    STM_ASSERT_OK(stm_extent_lookup_at(idx, id.b, id.fc, DMG_LONG / 2, &c));
     STM_ASSERT_OK(stm_extent_lookup_at(idx, id.b, id.fd, 0, &d));
-    STM_ASSERT_EQ(c.len, (uint64_t)LONG);
+    STM_ASSERT_EQ(c.kind, cold ? STM_EXTENT_KIND_COLD : STM_EXTENT_KIND_HOT);
+    STM_ASSERT_TRUE(cold ? c.len > 8192u : c.len == DMG_LONG);
     STM_ASSERT_EQ(d.len, 4096u);
     d.ino = id.fc;                              /* the same write, as a reflink names it */
-    d.off = LONG / 2;
+    d.off = cold ? c.off + 4096u : DMG_LONG / 2;
     raw_claim(fs, id.b, 4u, 4u);
     STM_ASSERT_OK(stm_extent_put_for_test(idx, &d));
     STM_ASSERT_OK(stm_fs_commit(fs));
+    return fs;
+}
+
+/* A mount that is only read gives the long one's bytes, in reads of any size, and no zeros
+ * behind the short one. */
+STM_TEST(fs_a_file_whose_extents_overlap_reads_whole) {
+    enum { LONG = DMG_LONG };
+    static uint8_t back[LONG];
+    const uint8_t *data = dmg_long;
+    dmg_pool_ids id;
+    stm_fs *fs = dmg_one_place_twice("fs_overlap", false, &id);
+    if (!fs) return;
     STM_ASSERT_OK(stm_fs_unmount(fs));
 
+    stm_status ms = STM_OK;
     STM_ASSERT(dmg_mount(false, &ms) == NULL);
     STM_ASSERT_ERR(ms, STM_ECORRUPT);
     fs = dmg_mount(true, &ms);
@@ -1046,6 +1067,785 @@ STM_TEST(fs_a_file_whose_extents_overlap_reads_whole) {
         STM_ASSERT_MEM_EQ(back, data, sizeof back);
     }
     STM_ASSERT(dmg_reads(fs, id.b, id.fd, data + 4096, 64));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
+/* What makes the tree of `id`'s snapshot live: a clone, and a rollback of its dataset. A clone
+ * that is refused changes nothing, and a rollback no more than its drain and commit do. */
+static void dmg_goes_live(stm_fs *fs, const dmg_pool_ids *id, bool cloned, bool rolled_back)
+{
+    const stm_sync *s = stm_fs_sync_for_test(fs);
+    uint64_t c = 0, gen = stm_sync_current_gen(s);
+    STM_ASSERT_EQ(stm_fs_create_clone(fs, STM_DATASET_ROOT_ID, "again", id->snap, &c),
+                  cloned ? STM_OK : STM_ECORRUPT);
+    if (!cloned) {
+        STM_ASSERT_EQ(stm_sync_current_gen(s), gen);
+        STM_ASSERT_ERR(stm_fs_lookup_child_dataset(fs, STM_DATASET_ROOT_ID, "again", 5, &c), STM_ENOENT);
+    }
+    const uint64_t root = dmg_root_of(fs, id->b);
+    size_t before = 0, after = 0;
+    STM_ASSERT_OK(stm_snapshot_count(stm_sync_snapshot_index(stm_fs_sync_for_test(fs)), &before));
+    STM_ASSERT_EQ(stm_fs_rollback_snapshot(fs, id->b, id->snap, false),
+                  rolled_back ? STM_OK : STM_ECORRUPT);
+    if (rolled_back) return;
+    STM_ASSERT_EQ(dmg_root_of(fs, id->b), root);
+    STM_ASSERT_OK(stm_snapshot_count(stm_sync_snapshot_index(stm_fs_sync_for_test(fs)), &after));
+    STM_ASSERT_EQ(after, before);
+}
+
+/* Only a snapshot has such a file still. No mount looks into it, so the pool is written as
+ * any, and the snapshot's file reads whole. Nothing makes its tree a live one or hands on what
+ * a receiver would lose, and the refusals change nothing. */
+static void dmg_a_snapshots_overlap(bool cold)
+{
+    static uint8_t back[DMG_LONG];
+    dmg_pool_ids id;
+    stm_fs *fs = dmg_one_place_twice(cold ? "fs_overlap_cold" : "fs_overlap_snap", cold, &id);
+    if (!fs) return;
+    const uint64_t before = id.snap;
+    STM_ASSERT_OK(stm_fs_create_snapshot(fs, id.b, "two", 3, &id.snap));
+    STM_ASSERT_OK(stm_fs_unlink(fs, id.b, id.rb, (const uint8_t *)"fc", 2));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+
+    stm_status ms = STM_OK;
+    fs = dmg_mount(false, &ms);
+    STM_ASSERT_OK(ms);
+    if (!fs) return;
+    stm_sync *s = stm_fs_sync_for_test(fs);
+    stm_snapshot_entry e;
+    STM_ASSERT_OK(stm_snapshot_lookup(stm_sync_snapshot_index(s), id.snap, &e));
+    for (size_t at = 0; at < sizeof back;) {
+        const size_t want = sizeof back - at < 65536u ? sizeof back - at : 65536u;
+        size_t got = 0;
+        STM_ASSERT_OK(stm_sync_read_extent_at_snap(s, id.b, e.tree_root_paddr, e.root_gen,
+                                                   e.root_csum, id.fc, at, back + at, want, &got));
+        STM_ASSERT_TRUE(got != 0u && got <= want);
+        if (got == 0u) break;
+        at += got;
+    }
+    STM_ASSERT_MEM_EQ(back, dmg_long, sizeof back);
+
+    uint64_t clone = 0;
+    dmg_goes_live(fs, &id, false, false);
+    stm_send_handle *sh = NULL;
+    STM_ASSERT_ERR(stm_send_init(s, id.b, 0, id.snap, &sh), STM_ECORRUPT);
+    STM_ASSERT_TRUE(sh == NULL);
+    /* The receiver has the long one since the snapshot before, and would drop it. */
+    STM_ASSERT_ERR(stm_send_init(s, id.b, before, id.snap, &sh), STM_ECORRUPT);
+    STM_ASSERT_TRUE(sh == NULL);
+    /* A sound one is sent and cloned: two files with an extent in the same place, and in one of
+     * them two that touch. */
+    STM_ASSERT_OK(stm_fs_write(fs, id.b, id.fd, 4096u, dmg_long, 4096u));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    stm_extent_record r;
+    STM_ASSERT_OK(stm_extent_lookup_at(stm_sync_extent_index(s), id.b, id.fd, 4096u, &r));
+    STM_ASSERT_TRUE(r.off == 4096u && r.len == 4096u);
+    uint64_t sound = 0;
+    STM_ASSERT_OK(stm_fs_create_snapshot(fs, id.b, "three", 5, &sound));
+    STM_ASSERT_OK(stm_send_init(s, id.b, 0, sound, &sh));
+    stm_send_close(sh);
+    STM_ASSERT_OK(stm_fs_create_clone(fs, STM_DATASET_ROOT_ID, "again", sound, &clone));
+    STM_ASSERT_OK(stm_fs_write(fs, id.b, id.fd, 0, dmg_long, 4096u));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    fs = dmg_mount(false, &ms);
+    STM_ASSERT_OK(ms);
+    if (!fs) return;
+    STM_ASSERT(dmg_reads(fs, id.b, id.fd, dmg_long, 64));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
+STM_TEST(fs_a_snapshots_file_whose_extents_overlap_reads_whole) { dmg_a_snapshots_overlap(false); }
+STM_TEST(fs_a_snapshots_cold_file_whose_extents_overlap_reads_whole) { dmg_a_snapshots_overlap(true); }
+
+/* A snapshot has a record of a block that another write has: of its own files, of a chunk's
+ * data, or of a file that is live. The live trees agree, so the pool is written as any. With the
+ * snapshot's tree live as well the next mount would refuse it: so no clone is made, and no
+ * rollback to it, but where what it contradicts is what the rollback takes away. Records of one
+ * write, and cold ones, are no contradiction. */
+enum { DMG_TWO_ON_ONE_BLOCK, DMG_ONE_WITHIN_ANOTHERS_RUN, DMG_ONE_ON_A_CHUNKS, DMG_ONE_ON_ANOTHER_DATASETS,
+       DMG_ONE_ON_ITS_OWN_DATASETS, DMG_ONE_WRITE_TWICE };
+
+static void dmg_a_snapshot_on_anothers_block(int how)
+{
+    static uint8_t a[8192], c[8192], d[8192];
+    const bool within = how <= DMG_ONE_ON_A_CHUNKS, sound = how == DMG_ONE_WRITE_TWICE;
+    dmg_pool_ids id;
+    dmg_build("fs_snap_twice", 0, &id);
+    stm_status ms = STM_OK;
+    stm_fs *fs = dmg_mount(false, &ms);
+    STM_ASSERT_OK(ms);
+    if (!fs) return;
+    memset(a, 'A', sizeof a);
+    memset(c, 'C', sizeof c);
+    memset(d, sound ? 'C' : 'D', sizeof d);
+    STM_ASSERT_OK(stm_fs_write(fs, 1, id.fa, 0, a, sizeof a));
+    STM_ASSERT_OK(stm_fs_write(fs, id.b, id.fc, 0, c, sizeof c));
+    if (sound) STM_ASSERT_OK(stm_fs_reflink(fs, id.b, id.fc, id.b, id.fd));
+    else STM_ASSERT_OK(stm_fs_write(fs, id.b, id.fd, 0, d, sizeof d));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    if (sound) STM_ASSERT_OK(stm_fs_migrate_to_cold(fs, id.b, id.fr));
+    if (how == DMG_ONE_ON_A_CHUNKS) STM_ASSERT_OK(stm_fs_migrate_to_cold(fs, id.b, id.fc));
+    if (!within) STM_ASSERT_OK(stm_fs_create_snapshot(fs, id.b, "two", 3, &id.snap));
+    if (!sound) {
+        stm_sync *s = stm_fs_sync_for_test(fs);
+        stm_extent_index *idx = stm_sync_extent_index(s);
+        const uint64_t ds = how == DMG_ONE_ON_ANOTHER_DATASETS ? 1u : id.b;
+        stm_extent_record has, moves;
+        STM_ASSERT_OK(stm_extent_lookup_at(idx, id.b, id.fc, 0, &has));
+        STM_ASSERT_OK(stm_extent_lookup_at(idx, ds, ds == 1u ? id.fa : id.fd, 0, &moves));
+        if (has.kind == STM_EXTENT_KIND_COLD) {
+            stm_cas_record chunk;
+            STM_ASSERT_OK(stm_cas_lookup(stm_sync_cas_index(s), has.content_hash, &chunk));
+            has.paddrs[0] = chunk.paddrs[0];
+        }
+        STM_ASSERT_TRUE(moves.n_replicas == 1u && has.paddrs[0] != 0u);
+        const stm_extent_record was = moves;
+        moves.paddrs[0] = has.paddrs[0] + (how == DMG_ONE_WITHIN_ANOTHERS_RUN);
+        raw_claim(fs, ds, 4u, 4u);
+        STM_ASSERT_OK(stm_extent_put_for_test(idx, &moves));
+        STM_ASSERT_OK(stm_fs_commit(fs));
+        if (within) {                           /* and the live one has its own again */
+            STM_ASSERT_OK(stm_fs_create_snapshot(fs, id.b, "two", 3, &id.snap));
+            raw_claim(fs, ds, 4u, 4u);
+            STM_ASSERT_OK(stm_extent_put_for_test(idx, &was));
+        } else {
+            STM_ASSERT_OK(stm_fs_unlink(fs, id.b, id.rb, (const uint8_t *)"fc", 2));
+        }
+    }
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+
+    for (int leg = 0; leg < 2; leg++) {
+        fs = dmg_mount(false, &ms);
+        STM_ASSERT_OK(ms);
+        if (!fs) return;
+        STM_ASSERT_EQ(stm_fs_conflicts(fs)->places, 0u);
+        STM_ASSERT_EQ(stm_fs_damaged_count(fs), 0u);
+        STM_ASSERT(dmg_reads(fs, id.b, id.fb, k_bytes_b, sizeof k_bytes_b));
+        if (leg == 0) dmg_goes_live(fs, &id, sound, sound || how == DMG_ONE_ON_ITS_OWN_DATASETS);
+        if (within || (leg == 1 && how != DMG_ONE_ON_ANOTHER_DATASETS)) {
+            STM_ASSERT(dmg_reads(fs, id.b, id.fc, c, 64));
+            STM_ASSERT(dmg_reads(fs, id.b, id.fd, d, 64));
+        }
+        STM_ASSERT_OK(stm_fs_write(fs, 1, id.fa, 8192u, a, sizeof a));
+        STM_ASSERT_OK(stm_fs_commit(fs));
+        STM_ASSERT_OK(stm_fs_unmount(fs));
+    }
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
+STM_TEST(fs_a_snapshot_of_two_files_on_one_block_is_not_made_live) {
+    dmg_a_snapshot_on_anothers_block(DMG_TWO_ON_ONE_BLOCK);
+}
+/* Refused since no run begins there; the comparison itself is test_extent_index's. */
+STM_TEST(fs_a_snapshot_of_a_file_within_anothers_run_is_not_made_live) {
+    dmg_a_snapshot_on_anothers_block(DMG_ONE_WITHIN_ANOTHERS_RUN);
+}
+STM_TEST(fs_a_snapshot_of_a_file_on_a_chunks_block_is_not_made_live) {
+    dmg_a_snapshot_on_anothers_block(DMG_ONE_ON_A_CHUNKS);
+}
+STM_TEST(fs_a_snapshot_of_a_file_on_a_live_ones_block_is_not_made_live) {
+    dmg_a_snapshot_on_anothers_block(DMG_ONE_ON_ANOTHER_DATASETS);
+}
+STM_TEST(fs_a_snapshot_goes_live_in_place_of_what_contradicts_it) {
+    dmg_a_snapshot_on_anothers_block(DMG_ONE_ON_ITS_OWN_DATASETS);
+}
+STM_TEST(fs_a_snapshot_goes_live_beside_its_twins) { dmg_a_snapshot_on_anothers_block(DMG_ONE_WRITE_TWICE); }
+
+/* The blocks of a snapshot's file were freed once by mistake and given to another write, which
+ * took a run of its own at the first of them: as long, or shorter. That one is live, or it has
+ * gone and is left on a list for a snapshot behind it. The live trees agree and each block has one
+ * name in the allocator, so the pool is written as any. */
+enum { DMG_LIVE_HERE, DMG_LIVE_ELSEWHERE, DMG_LISTED_HERE, DMG_LISTED_ELSEWHERE };
+enum { DMG_RUN = 5 };                           /* 16 KiB and their tags */
+static uint8_t dmg_first[16384], dmg_later[16384];
+
+typedef struct { uint64_t paddr; size_t n; } dmg_listed;
+
+static stm_status dmg_listed_cb(void *ctx, uint64_t ds, uint64_t paddr, uint64_t born, uint64_t died)
+{
+    dmg_listed *l = ctx;
+    (void)ds;
+    STM_ASSERT_TRUE(born < died);
+    l->n += paddr == l->paddr;
+    return STM_OK;
+}
+
+static uint64_t dmg_block_given_again(int where, bool as_long, dmg_pool_ids *ids)
+{
+    dmg_build("fs_given_again", 0, ids);
+    const dmg_pool_ids id = *ids;
+    stm_status ms = STM_OK;
+    stm_fs *fs = dmg_mount(false, &ms);
+    STM_ASSERT_OK(ms);
+    if (!fs) return 0;
+    memset(dmg_first, 'C', sizeof dmg_first);
+    memset(dmg_later, 'W', sizeof dmg_later);
+    STM_ASSERT_OK(stm_fs_write(fs, id.b, id.fc, 0, dmg_first, sizeof dmg_first));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_create_snapshot(fs, id.b, "two", 3, &ids->snap));
+    stm_sync *s = stm_fs_sync_for_test(fs);
+    stm_extent_index *idx = stm_sync_extent_index(s);
+    stm_extent_record r;
+    STM_ASSERT_OK(stm_extent_lookup_at(idx, id.b, id.fc, 0, &r));
+    STM_ASSERT_TRUE(r.len == sizeof dmg_first && r.n_replicas == 1u);
+    const uint64_t p = r.paddrs[0];
+    STM_ASSERT_OK(stm_fs_unlink(fs, id.b, id.rb, (const uint8_t *)"fc", 2));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+
+    stm_alloc *a = stm_sync_alloc(s, stm_paddr_device(p));
+    uint64_t run = 0, got = 0;
+    uint32_t names = 0;
+    STM_ASSERT_OK(stm_alloc_lookup(a, p, &run, &names));
+    STM_ASSERT_TRUE(run == DMG_RUN && names == 1u);
+    raw_claim_stores(fs, 8u, 8u, 0u);
+    STM_ASSERT_OK(stm_alloc_free(a, p, stm_sync_current_gen(s)));
+    for (int i = 0; i < 6 && stm_alloc_lookup(a, p, NULL, NULL) == STM_OK; i++)
+        STM_ASSERT_OK(stm_fs_commit(fs));
+    raw_claim_stores(fs, 8u, 8u, 0u);
+    STM_ASSERT_OK(stm_alloc_reserve(a, as_long ? DMG_RUN : 2u, p, &got));
+    STM_ASSERT_EQ(got, p);
+
+    const bool here = where == DMG_LIVE_HERE || where == DMG_LISTED_HERE;
+    const bool listed = where == DMG_LISTED_HERE || where == DMG_LISTED_ELSEWHERE;
+    const uint64_t ds = here ? id.b : 1u, ino = here ? id.fd : id.fa;
+    STM_ASSERT_OK(stm_fs_write(fs, ds, ino, 0, dmg_later, as_long ? sizeof dmg_later : 4096u));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_extent_lookup_at(idx, ds, ino, 0, &r));
+    r.paddrs[0] = p;
+    raw_claim(fs, ds, 4u, 4u);
+    STM_ASSERT_OK(stm_extent_put_for_test(idx, &r));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    if (listed) {
+        uint64_t behind = 0;
+        STM_ASSERT_OK(stm_fs_create_snapshot(fs, ds, "three", 5, &behind));
+        ids->behind = behind;
+        STM_ASSERT_OK(stm_fs_unlink(fs, ds, here ? id.rb : 1u, (const uint8_t *)(here ? "fd" : "fa"), 2));
+        STM_ASSERT_OK(stm_fs_commit(fs));
+    }
+    /* Of the snapshot's own write there is one entry as well. */
+    dmg_listed l = { .paddr = p };
+    STM_ASSERT_OK(stm_snapshot_index_each_block(stm_sync_snapshot_index(s), dmg_listed_cb, &l));
+    STM_ASSERT_EQ(l.n, listed ? 2u : 1u);
+    STM_ASSERT_OK(stm_alloc_lookup(a, p, &run, &names));
+    STM_ASSERT_TRUE(run == (as_long ? DMG_RUN : 2u) && names == 1u);
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    return p;
+}
+
+/* The snapshot's tree is not made live beside that write. A rollback takes the write away if it
+ * is of the same dataset, and is made if the blocks are held whole then: they stay held behind
+ * it, for the tree that is live has them. */
+static void dmg_a_snapshot_on_a_block_given_again(int where, bool as_long)
+{
+    const bool back = as_long && (where == DMG_LIVE_HERE || where == DMG_LISTED_HERE);
+    dmg_pool_ids id;
+    const uint64_t p = dmg_block_given_again(where, as_long, &id);
+    stm_status ms = STM_OK;
+    for (int leg = 0; leg < 2; leg++) {
+        stm_fs *fs = dmg_mount(false, &ms);
+        STM_ASSERT_OK(ms);
+        if (!fs) return;
+        STM_ASSERT_EQ(stm_fs_conflicts(fs)->places, 0u);
+        STM_ASSERT_EQ(stm_fs_damaged_count(fs), 0u);
+        if (leg == 0) dmg_goes_live(fs, &id, false, back);
+        for (int i = 0; i < 4; i++) {
+            STM_ASSERT_OK(stm_fs_write(fs, id.b, id.fb, 65536u * (uint64_t)(1 + i), dmg_later, sizeof dmg_later));
+            STM_ASSERT_OK(stm_fs_commit(fs));
+        }
+        uint64_t run = 0;
+        uint32_t names = 0;
+        STM_ASSERT_OK(stm_alloc_lookup(stm_sync_alloc(stm_fs_sync_for_test(fs), stm_paddr_device(p)), p, &run, &names));
+        STM_ASSERT_TRUE(run == (as_long ? DMG_RUN : 2u) && names == 1u);
+        if (back) STM_ASSERT(dmg_reads(fs, id.b, id.fc, dmg_first, 64));
+        STM_ASSERT_OK(stm_fs_unmount(fs));
+    }
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
+STM_TEST(fs_a_snapshot_goes_live_in_place_of_a_later_write) {
+    dmg_a_snapshot_on_a_block_given_again(DMG_LIVE_HERE, true);
+}
+STM_TEST(fs_a_snapshot_goes_live_in_place_of_a_later_write_on_a_list) {
+    dmg_a_snapshot_on_a_block_given_again(DMG_LISTED_HERE, true);
+}
+STM_TEST(fs_a_snapshot_of_a_block_given_to_another_dataset_is_not_made_live) {
+    dmg_a_snapshot_on_a_block_given_again(DMG_LIVE_ELSEWHERE, true);
+}
+STM_TEST(fs_a_snapshot_of_a_block_on_another_datasets_list_is_not_made_live) {
+    dmg_a_snapshot_on_a_block_given_again(DMG_LISTED_ELSEWHERE, true);
+}
+STM_TEST(fs_a_snapshot_of_a_run_of_which_less_is_held_is_not_made_live) {
+    for (int where = DMG_LIVE_HERE; where <= DMG_LISTED_ELSEWHERE; where++)
+        dmg_a_snapshot_on_a_block_given_again(where, false);
+}
+
+/* The snapshot behind it was deleted, and what its list owes has not all gone back when a
+ * rollback, granted, finds no room and commits: the step in that commit has the later write's
+ * entry, and does not free the block that the rollback brings back. */
+STM_TEST(fs_a_rollback_that_commits_for_room_keeps_what_it_brings_back)
+{
+    dmg_pool_ids id;
+    const uint64_t p = dmg_block_given_again(DMG_LISTED_HERE, true, &id);
+    stm_status ms = STM_OK;
+    stm_fs *fs = dmg_mount(false, &ms);
+    STM_ASSERT_OK(ms);
+    if (!fs) return;
+    stm_fs_set_lists_step_for_test(fs, STM_FS_LISTS_NO_STEP);
+    STM_ASSERT_OK(stm_fs_delete_snapshot(fs, id.behind, NULL));
+    const uint64_t steps = stm_fs_lists_steps_for_test(fs);
+    stm_fs_set_lists_step_for_test(fs, 0);
+    stm_fs_lists_step_fits_for_test(fs, 0, 1u);         /* none in the first commit */
+    stm_fs_refuse_admissions_for_test(fs, 1u);
+    STM_ASSERT_OK(stm_fs_rollback_snapshot(fs, id.b, id.snap, false));
+    STM_ASSERT_EQ(stm_fs_lists_steps_for_test(fs), steps + 1u);
+    for (int leg = 0; leg < 2; leg++) {
+        uint64_t run = 0;
+        uint32_t names = 0;
+        STM_ASSERT_OK(stm_alloc_lookup(stm_sync_alloc(stm_fs_sync_for_test(fs), stm_paddr_device(p)), p, &run, &names));
+        STM_ASSERT_TRUE(run == DMG_RUN && names == 1u);
+        STM_ASSERT(dmg_reads(fs, id.b, id.fc, dmg_first, 64));
+        STM_ASSERT_OK(stm_fs_write(fs, id.b, id.fb, 65536u, dmg_later, sizeof dmg_later));
+        STM_ASSERT_OK(stm_fs_commit(fs));
+        STM_ASSERT_OK(stm_fs_unmount(fs));
+        if (leg == 1) break;
+        fs = dmg_mount(false, &ms);
+        STM_ASSERT_OK(ms);
+        if (!fs) return;
+    }
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
+/* The later write is overwritten in a buffer: the rollback's drain drops it, and with no snapshot
+ * behind it frees the block that the snapshot has. The rollback is refused then, with what was
+ * written durable, and the pool goes on. */
+STM_TEST(fs_a_snapshot_of_a_block_that_the_drain_frees_is_not_made_live)
+{
+    static uint8_t x[16384];
+    memset(x, 'X', sizeof x);
+    dmg_pool_ids id;
+    const uint64_t p = dmg_block_given_again(DMG_LIVE_HERE, true, &id);
+    stm_status ms = STM_OK;
+    stm_fs *fs = dmg_mount(false, &ms);
+    STM_ASSERT_OK(ms);
+    if (!fs) return;
+    stm_sync *s = stm_fs_sync_for_test(fs);
+    stm_alloc *a = stm_sync_alloc(s, stm_paddr_device(p));
+    stm_extent_record r;
+    stm_fs_stats st;
+    uint32_t names = 0;
+    STM_ASSERT_OK(stm_fs_write(fs, id.b, id.fd, 0, x, sizeof x));
+    STM_ASSERT_OK(stm_fs_stats_get(fs, &st));
+    STM_ASSERT_TRUE(st.data_dirty_reserved_blocks != 0u);
+    STM_ASSERT_OK(stm_extent_lookup_at(stm_sync_extent_index(s), id.b, id.fd, 0, &r));
+    STM_ASSERT_EQ(r.paddrs[0], p);
+    STM_ASSERT_OK(stm_alloc_lookup(a, p, NULL, &names));
+    STM_ASSERT_EQ(names, 1u);
+
+    STM_ASSERT_ERR(stm_fs_rollback_snapshot(fs, id.b, id.snap, false), STM_ECORRUPT);
+    const stm_status held = stm_alloc_lookup(a, p, NULL, &names);
+    STM_ASSERT_TRUE(held == STM_ENOENT || (held == STM_OK && names == 0u));
+    STM_ASSERT_OK(stm_fs_stats_get(fs, &st));
+    STM_ASSERT_EQ(st.data_dirty_reserved_blocks, 0u);
+    STM_ASSERT_OK(stm_extent_lookup_at(stm_sync_extent_index(s), id.b, id.fd, 0, &r));
+    STM_ASSERT_TRUE(r.paddrs[0] != p);
+    stm_snapshot_entry e;
+    STM_ASSERT_OK(stm_snapshot_lookup(stm_sync_snapshot_index(s), id.snap, &e));
+    STM_ASSERT_OK(stm_fs_write(fs, id.b, id.fb, 65536u, x, sizeof x));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    fs = dmg_mount(false, &ms);
+    STM_ASSERT_OK(ms);
+    if (!fs) return;
+    STM_ASSERT(dmg_reads(fs, id.b, id.fd, x, 64));
+    STM_ASSERT(dmg_reads(fs, id.b, id.fb, k_bytes_b, sizeof k_bytes_b));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
+/* An entry on a block of a snapshot's run, in whatever order its files have their blocks: that
+ * block goes back with the entry one day. Only the snapshot's own write may have one, on a list
+ * of its dataset and from since the capture: before that, or elsewhere, a record that the
+ * snapshot has cannot have been the last to go. One right behind the run is no matter. */
+enum { DMG_ENTRY_BEHIND, DMG_ENTRY_ITS_OWN, DMG_ENTRY_OF_ANOTHER_WRITE, DMG_ENTRY_OF_ANOTHER_DATASET,
+       DMG_ENTRY_FROM_BEFORE };
+
+static void dmg_a_snapshot_with_an_entry(int how)
+{
+    const bool made = how <= DMG_ENTRY_ITS_OWN;
+    dmg_pool_ids id;
+    dmg_build("fs_listed_within", 0, &id);
+    stm_status ms = STM_OK;
+    stm_fs *fs = dmg_mount(false, &ms);
+    STM_ASSERT_OK(ms);
+    if (!fs) return;
+    memset(dmg_first, 'C', sizeof dmg_first);
+    STM_ASSERT_OK(stm_fs_write(fs, id.b, id.fd, 0, dmg_first, sizeof dmg_first));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_write(fs, id.b, id.fc, 0, dmg_first, sizeof dmg_first));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    stm_sync *s = stm_fs_sync_for_test(fs);
+    stm_extent_record c, d;
+    STM_ASSERT_OK(stm_extent_lookup_at(stm_sync_extent_index(s), id.b, id.fc, 0, &c));
+    STM_ASSERT_OK(stm_extent_lookup_at(stm_sync_extent_index(s), id.b, id.fd, 0, &d));
+    STM_ASSERT_TRUE(id.fc < id.fd && d.paddrs[0] + DMG_RUN <= c.paddrs[0]);
+    uint64_t older = 0, other = 0, clone = 0;
+    STM_ASSERT_OK(stm_fs_create_snapshot(fs, id.b, "older", 5, &older));
+    STM_ASSERT_OK(stm_fs_create_snapshot(fs, 1, "three", 5, &other));
+    if (how != DMG_ENTRY_FROM_BEFORE) STM_ASSERT_OK(stm_fs_create_snapshot(fs, id.b, "two", 3, &id.snap));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    const uint64_t of[][3] = {                  /* its dataset, its block, its birth */
+        [DMG_ENTRY_BEHIND]             = { 1u,   c.paddrs[0] + DMG_RUN,      d.gen + 1u },
+        [DMG_ENTRY_ITS_OWN]            = { id.b, d.paddrs[0],                d.gen },
+        [DMG_ENTRY_OF_ANOTHER_WRITE]   = { 1u,   d.paddrs[0] + DMG_RUN - 1u, d.gen - 1u },
+        [DMG_ENTRY_OF_ANOTHER_DATASET] = { 1u,   d.paddrs[0],                d.gen },
+        [DMG_ENTRY_FROM_BEFORE]        = { id.b, d.paddrs[0],                d.gen },
+    };
+    bool go = true;
+    raw_claim_stores(fs, 0u, 4u, 0u);
+    STM_ASSERT_OK(stm_snapshot_index_overwrite_block(stm_sync_snapshot_index(s), of[how][0], of[how][1],
+                                                     of[how][2], stm_sync_current_gen(s), &go));
+    STM_ASSERT_FALSE(go);
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    if (how == DMG_ENTRY_FROM_BEFORE) STM_ASSERT_OK(stm_fs_create_snapshot(fs, id.b, "two", 3, &id.snap));
+    if (!made) STM_ASSERT_ERR(stm_fs_rollback_snapshot(fs, id.b, id.snap, false), STM_ECORRUPT);
+    STM_ASSERT_EQ(stm_fs_create_clone(fs, STM_DATASET_ROOT_ID, "again", id.snap, &clone),
+                  made ? STM_OK : STM_ECORRUPT);
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
+STM_TEST(fs_a_snapshot_goes_live_with_entries_that_are_sound) {
+    dmg_a_snapshot_with_an_entry(DMG_ENTRY_BEHIND);
+    dmg_a_snapshot_with_an_entry(DMG_ENTRY_ITS_OWN);
+}
+STM_TEST(fs_a_snapshot_with_a_listed_block_within_a_run_is_not_made_live) {
+    dmg_a_snapshot_with_an_entry(DMG_ENTRY_OF_ANOTHER_WRITE);
+}
+STM_TEST(fs_a_snapshot_with_a_block_on_another_datasets_list_is_not_made_live) {
+    dmg_a_snapshot_with_an_entry(DMG_ENTRY_OF_ANOTHER_DATASET);
+}
+STM_TEST(fs_a_snapshot_with_a_block_listed_before_it_is_not_made_live) {
+    dmg_a_snapshot_with_an_entry(DMG_ENTRY_FROM_BEFORE);
+}
+
+/* A snapshot's cold file whose chunk has lost its last name, or has gone. */
+static void dmg_a_snapshot_without_its_chunk(int how)
+{
+    static uint8_t c[8192];
+    dmg_pool_ids id;
+    dmg_build("fs_no_chunk", 0, &id);
+    stm_status ms = STM_OK;
+    stm_fs *fs = dmg_mount(false, &ms);
+    STM_ASSERT_OK(ms);
+    if (!fs) return;
+    memset(c, 'C', sizeof c);
+    STM_ASSERT_OK(stm_fs_write(fs, id.b, id.fc, 0, c, sizeof c));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_migrate_to_cold(fs, id.b, id.fc));
+    STM_ASSERT_OK(stm_fs_create_snapshot(fs, id.b, "two", 3, &id.snap));
+    stm_sync *s = stm_fs_sync_for_test(fs);
+    stm_cas_index *cas = stm_sync_cas_index(s);
+    stm_extent_record r;
+    STM_ASSERT_OK(stm_extent_lookup_at(stm_sync_extent_index(s), id.b, id.fc, 0, &r));
+    STM_ASSERT_EQ(r.kind, STM_EXTENT_KIND_COLD);
+    STM_ASSERT_OK(stm_fs_unlink(fs, id.b, id.rb, (const uint8_t *)"fc", 2));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    stm_cas_record chunk;
+    STM_ASSERT_OK(stm_cas_lookup(cas, r.content_hash, &chunk));
+    STM_ASSERT_EQ(chunk.refcount, 1u);
+    raw_claim_stores(fs, 8u, 8u, 0u);
+    if (how > 0) STM_ASSERT_OK(stm_cas_deref(cas, r.content_hash));
+    if (how > 1) {
+        uint64_t p[STM_CAS_MAX_REPLICAS];
+        size_t n = 0;
+        STM_ASSERT_OK(stm_cas_gc(cas, r.content_hash, p, STM_CAS_MAX_REPLICAS, &n));
+        for (size_t i = 0; i < n; i++)
+            STM_ASSERT_OK(stm_alloc_free(stm_sync_alloc(s, stm_paddr_device(p[i])), p[i], stm_sync_current_gen(s)));
+    }
+    dmg_goes_live(fs, &id, how == 0, how == 0);
+    if (how == 0) STM_ASSERT(dmg_reads(fs, id.b, id.fc, c, 64));
+    STM_ASSERT_OK(stm_fs_write(fs, id.b, id.fb, 65536u, c, sizeof c));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
+STM_TEST(fs_a_snapshot_of_a_cold_file_goes_live_with_its_chunk) { dmg_a_snapshot_without_its_chunk(0); }
+STM_TEST(fs_a_snapshot_whose_chunk_has_no_name_is_not_made_live) { dmg_a_snapshot_without_its_chunk(1); }
+STM_TEST(fs_a_snapshot_whose_chunk_is_gone_is_not_made_live) { dmg_a_snapshot_without_its_chunk(2); }
+
+/* A snapshot's cold file and one written since are one chunk, which has lost one of its two names
+ * by mistake. The rollback gives back the name of the later file, from the tree that it takes
+ * away, from a newer snapshot's list, or in a commit for room from what a deleted one owes: the
+ * snapshot's file keeps the one that is left. */
+enum { DMG_NAME_LIVE, DMG_NAME_LISTED, DMG_NAME_OWED };
+
+static void dmg_a_chunk_short_of_a_name(int how)
+{
+    static uint8_t c[8192];
+    dmg_pool_ids id;
+    dmg_build("fs_short_chunk", 0, &id);
+    stm_status ms = STM_OK;
+    stm_fs *fs = dmg_mount(false, &ms);
+    STM_ASSERT_OK(ms);
+    if (!fs) return;
+    memset(c, 'C', sizeof c);
+    STM_ASSERT_OK(stm_fs_write(fs, id.b, id.fc, 0, c, sizeof c));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_migrate_to_cold(fs, id.b, id.fc));
+    STM_ASSERT_OK(stm_fs_create_snapshot(fs, id.b, "two", 3, &id.snap));
+    STM_ASSERT_OK(stm_fs_write(fs, id.b, id.fd, 0, c, sizeof c));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_migrate_to_cold(fs, id.b, id.fd));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    if (how != DMG_NAME_LIVE) STM_ASSERT_OK(stm_fs_create_snapshot(fs, id.b, "three", 5, &id.behind));
+    stm_extent_record r;
+    STM_ASSERT_OK(stm_extent_lookup_at(stm_sync_extent_index(stm_fs_sync_for_test(fs)), id.b, id.fc, 0, &r));
+    STM_ASSERT_EQ(r.kind, STM_EXTENT_KIND_COLD);
+    STM_ASSERT_OK(stm_fs_unlink(fs, id.b, id.rb, (const uint8_t *)"fc", 2));
+    if (how != DMG_NAME_LIVE) STM_ASSERT_OK(stm_fs_unlink(fs, id.b, id.rb, (const uint8_t *)"fd", 2));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    stm_cas_record chunk;
+    STM_ASSERT_OK(stm_cas_lookup(stm_sync_cas_index(stm_fs_sync_for_test(fs)), r.content_hash, &chunk));
+    STM_ASSERT_EQ(chunk.refcount, 2u);
+    raw_claim_stores(fs, 8u, 8u, 0u);
+    STM_ASSERT_OK(stm_cas_deref(stm_sync_cas_index(stm_fs_sync_for_test(fs)), r.content_hash));
+    if (how == DMG_NAME_OWED) {
+        stm_fs_set_lists_step_for_test(fs, STM_FS_LISTS_NO_STEP);
+        STM_ASSERT_OK(stm_fs_delete_snapshot(fs, id.behind, NULL));
+        stm_fs_set_lists_step_for_test(fs, 0);
+        stm_fs_lists_step_fits_for_test(fs, 0, 1u);
+        stm_fs_refuse_admissions_for_test(fs, 1u);
+    }
+    const uint64_t steps = stm_fs_lists_steps_for_test(fs);
+    STM_ASSERT_OK(stm_fs_rollback_snapshot(fs, id.b, id.snap, how == DMG_NAME_LISTED));
+    STM_ASSERT_EQ(stm_fs_lists_steps_for_test(fs), steps + (how == DMG_NAME_OWED));
+    for (int leg = 0; leg < 2; leg++) {
+        STM_ASSERT_OK(stm_fs_write(fs, id.b, id.fb, 65536u, c, sizeof c));
+        STM_ASSERT_OK(stm_fs_commit(fs));
+        STM_ASSERT_OK(stm_cas_lookup(stm_sync_cas_index(stm_fs_sync_for_test(fs)), r.content_hash, &chunk));
+        STM_ASSERT_EQ(chunk.refcount, 1u);
+        STM_ASSERT(dmg_reads(fs, id.b, id.fc, c, 64));
+        STM_ASSERT_OK(stm_fs_unmount(fs));
+        if (leg == 1) break;
+        fs = dmg_mount(false, &ms);
+        STM_ASSERT_OK(ms);
+        if (!fs) return;
+    }
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
+STM_TEST(fs_a_rollback_that_drops_a_later_file_leaves_the_chunk) { dmg_a_chunk_short_of_a_name(DMG_NAME_LIVE); }
+STM_TEST(fs_a_rollback_that_drops_a_newer_snapshot_leaves_the_chunk) { dmg_a_chunk_short_of_a_name(DMG_NAME_LISTED); }
+STM_TEST(fs_a_rollback_that_commits_for_room_leaves_the_chunk) { dmg_a_chunk_short_of_a_name(DMG_NAME_OWED); }
+
+/* The live tree has a block from before the capture that the snapshot's tree does not name, by a
+ * mistake of either: an older snapshot has it too. The rollback takes the record away and leaves
+ * the block. */
+STM_TEST(fs_a_rollback_that_drops_an_older_block_does_not_free_it)
+{
+    dmg_pool_ids id;
+    dmg_build("fs_older_block", 0, &id);
+    stm_status ms = STM_OK;
+    stm_fs *fs = dmg_mount(false, &ms);
+    STM_ASSERT_OK(ms);
+    if (!fs) return;
+    memset(dmg_first, 'C', sizeof dmg_first);
+    memset(dmg_later, 'W', sizeof dmg_later);
+    stm_extent_index *idx = stm_sync_extent_index(stm_fs_sync_for_test(fs));
+    uint64_t older = 0;
+    stm_extent_record was, r;
+    STM_ASSERT_OK(stm_fs_write(fs, id.b, id.fc, 0, dmg_first, sizeof dmg_first));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_extent_lookup_at(idx, id.b, id.fc, 0, &was));
+    STM_ASSERT_OK(stm_fs_create_snapshot(fs, id.b, "older", 5, &older));
+    STM_ASSERT_OK(stm_fs_unlink(fs, id.b, id.rb, (const uint8_t *)"fc", 2));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_create_snapshot(fs, id.b, "two", 3, &id.snap));
+    STM_ASSERT_OK(stm_fs_write(fs, id.b, id.fd, 0, dmg_later, sizeof dmg_later));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_extent_lookup_at(idx, id.b, id.fd, 0, &r));
+    STM_ASSERT_TRUE(r.paddrs[0] != was.paddrs[0] && r.gen > was.gen);
+    r.paddrs[0] = was.paddrs[0];
+    r.gen = was.gen;
+    raw_claim(fs, id.b, 4u, 4u);
+    STM_ASSERT_OK(stm_extent_put_for_test(idx, &r));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+
+    STM_ASSERT_OK(stm_fs_rollback_snapshot(fs, id.b, id.snap, false));
+    for (int i = 0; i < 4; i++) {
+        STM_ASSERT_OK(stm_fs_write(fs, id.b, id.fb, 65536u * (uint64_t)(1 + i), dmg_later, sizeof dmg_later));
+        STM_ASSERT_OK(stm_fs_commit(fs));
+    }
+    uint64_t run = 0;
+    uint32_t names = 0;
+    STM_ASSERT_OK(stm_alloc_lookup(stm_sync_alloc(stm_fs_sync_for_test(fs), stm_paddr_device(was.paddrs[0])),
+                                   was.paddrs[0], &run, &names));
+    STM_ASSERT_TRUE(run == DMG_RUN && names == 1u);
+    STM_ASSERT_OK(stm_fs_rollback_snapshot(fs, id.b, older, true));
+    STM_ASSERT(dmg_reads(fs, id.b, id.fc, dmg_first, 64));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
+/* A dataset that this mount marked damaged, for its device did not give a node, has a file on a
+ * block that another dataset's snapshot has too. The device is back: the next mount reads both, so
+ * no clone is made. As long as it is away the dataset is as good as gone, and the snapshot may be
+ * the last that is good. */
+typedef struct { uint64_t off; struct stm_bdev *d; } dmg_outage;
+
+static void dmg_outage_hook(struct stm_bdev *d, int phase, void *arg)
+{
+    dmg_outage *f = arg;
+    if (phase != STM_FS_MOUNT_HOOK_SYNC_OPEN) return;
+    f->d = d;
+    stm_bdev_inject_read_range(d, f->off, f->off + 4096u, -1, STM_EIO);
+}
+
+static void dmg_a_snapshot_beside_a_marked_dataset(bool back)
+{
+    static uint8_t a[8192];
+    dmg_pool_ids id;
+    dmg_build("fs_marked", 0, &id);
+    stm_status ms = STM_OK;
+    stm_fs *fs = dmg_mount(false, &ms);
+    STM_ASSERT_OK(ms);
+    if (!fs) return;
+    memset(a, 'A', sizeof a);
+    STM_ASSERT_OK(stm_fs_write(fs, 1, id.fa, 0, a, sizeof a));
+    STM_ASSERT_OK(stm_fs_write(fs, id.b, id.fc, 0, a, sizeof a));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    stm_extent_index *idx = stm_sync_extent_index(stm_fs_sync_for_test(fs));
+    stm_extent_record has, moves;
+    STM_ASSERT_OK(stm_extent_lookup_at(idx, id.b, id.fc, 0, &has));
+    STM_ASSERT_OK(stm_extent_lookup_at(idx, 1, id.fa, 0, &moves));
+    const stm_extent_record was = moves;
+    moves.paddrs[0] = has.paddrs[0];
+    raw_claim(fs, 1, 4u, 4u);
+    STM_ASSERT_OK(stm_extent_put_for_test(idx, &moves));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    uint64_t snap = 0, clone = 0;
+    STM_ASSERT_OK(stm_fs_create_snapshot(fs, 1, "one", 3, &snap));
+    raw_claim(fs, 1, 4u, 4u);
+    STM_ASSERT_OK(stm_extent_put_for_test(idx, &was));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    dmg_outage f = { .off = stm_paddr_offset(dmg_root_of(fs, id.b)) * 4096u };
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+
+    stm_fs_set_mount_open_hook_for_test(dmg_outage_hook, &f);
+    fs = dmg_mount(false, &ms);
+    stm_fs_set_mount_open_hook_for_test(NULL, NULL);
+    STM_ASSERT_OK(ms);
+    if (!fs) return;
+    STM_ASSERT_TRUE(stm_fs_dataset_damaged(fs, id.b) && stm_fs_damaged_count(fs) == 1u);
+    if (back) stm_bdev_inject_read_range_clear(f.d);
+    STM_ASSERT_EQ(stm_fs_create_clone(fs, STM_DATASET_ROOT_ID, "again", snap, &clone),
+                  back ? STM_ECORRUPT : STM_OK);
+    STM_ASSERT_TRUE(stm_fs_dataset_damaged(fs, id.b));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
+STM_TEST(fs_a_snapshot_on_a_marked_datasets_block_is_not_made_live) {
+    dmg_a_snapshot_beside_a_marked_dataset(true);
+}
+STM_TEST(fs_a_snapshot_goes_live_beside_a_dataset_that_does_not_read) {
+    dmg_a_snapshot_beside_a_marked_dataset(false);
+}
+
+/* A node of a file's tree that the device stops giving while the pool is mounted takes the
+ * blocks away that it names, and no neighbour of theirs. */
+static void dmg_device_hook(struct stm_bdev *d, int phase, void *arg)
+{
+    if (phase == STM_FS_MOUNT_HOOK_SYNC_OPEN) *(struct stm_bdev **)arg = d;
+}
+
+STM_TEST(fs_a_node_that_stops_reading_takes_no_neighbour_along)
+{
+    enum { BLOCKS = 600 };
+    static bool reads[BLOCKS];
+    static uint8_t b[4096], got[4096];
+    dmg_pool_ids id;
+    dmg_build("fs_stops", 0, &id);
+    stm_status ms = STM_OK;
+    stm_fs *fs = dmg_mount(false, &ms);
+    STM_ASSERT_OK(ms);
+    if (!fs) return;
+    for (uint64_t i = 0; i < BLOCKS; i++) {
+        memset(b, (int)(1u + i % 251u), sizeof b);
+        STM_ASSERT_OK(stm_fs_write(fs, id.b, id.fc, i * 8192u, b, sizeof b));
+    }
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+
+    struct stm_bdev *dev = NULL;
+    stm_fs_set_mount_open_hook_for_test(dmg_device_hook, &dev);
+    fs = dmg_mount(true, &ms);
+    stm_fs_set_mount_open_hook_for_test(NULL, NULL);
+    STM_ASSERT_OK(ms);
+    if (!fs) return;
+    STM_ASSERT_TRUE(dev != NULL);
+    stm_dataset_index *ds = stm_sync_dataset_index(stm_fs_sync_for_test(fs));
+    stm_dataset_entry d;
+    STM_ASSERT_OK(stm_dataset_lookup(ds, id.b, &d));
+    stm_btree_engine *eng = NULL;
+    dmg_paddrs nodes = {0};
+    STM_ASSERT_OK(stm_dataset_index_get_engine(ds, id.b, &eng));
+    STM_ASSERT_OK(stm_btree_engine_walk_paddrs(eng, dmg_collect, &nodes));
+    size_t leaves = 0;
+    for (size_t n = 0; n < nodes.n; n++) {
+        const uint64_t at = stm_paddr_offset(nodes.p[n]) * 4096u;
+        if (nodes.p[n] == d.di_tree_root) continue;
+        STM_ASSERT_OK(stm_dataset_index_set_engine_root(ds, id.b, d.di_tree_root, d.di_root_gen, d.di_root_csum));
+        stm_bdev_inject_read_range(dev, at, at + 4096u, -1, STM_EIO);
+        size_t lost = 0, beside = 0, first = BLOCKS, last = 0;
+        for (size_t i = 0; i < BLOCKS; i++) {
+            stm_extent_record r;
+            size_t n_got = 0;
+            const stm_status want = stm_extent_index_lookup_at_root(
+                stm_sync_extent_index(stm_fs_sync_for_test(fs)), id.b, d.di_tree_root, d.di_root_gen,
+                d.di_root_csum, id.fc, i * 8192u, &r);
+            const stm_status s = stm_fs_read(fs, id.b, id.fc, i * 8192u, got, sizeof got, &n_got);
+            reads[i] = s == STM_OK;
+            if (reads[i]) {
+                STM_ASSERT_TRUE(n_got == sizeof got && got[0] == (uint8_t)(1u + i % 251u) && got[4095] == got[0]);
+                continue;
+            }
+            STM_ASSERT_TRUE(stm_dataset_status_is_damage(s));
+            if (want == STM_OK) {
+                beside++;
+                continue;
+            }
+            if (first == BLOCKS) first = i;
+            last = i;
+            lost++;
+        }
+        stm_bdev_inject_read_range_clear(dev);
+        if (lost + beside == BLOCKS) continue;      /* the file's inode is in it */
+        STM_ASSERT_EQ(beside, 0u);
+        /* A leaf in the midst of the file: what is lost lies together. */
+        if (lost == 0 || last + 1u == BLOCKS || first == 0) continue;
+        STM_ASSERT_EQ(lost, last + 1u - first);
+        leaves++;
+    }
+    STM_ASSERT_TRUE(leaves >= 2u);
+    free(nodes.p);
     STM_ASSERT_OK(stm_fs_unmount(fs));
     unlink(g_tmp_path);
     unlink(g_key_path);

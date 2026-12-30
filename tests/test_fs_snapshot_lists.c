@@ -1372,6 +1372,8 @@ STM_TEST(fs_a_rollback_refuses_a_view_naming_a_free_block) {
     uint64_t gen = stm_sync_current_gen(sync);
     STM_ASSERT_TRUE(before.data_dirty_reserved_blocks != 0u);
     STM_ASSERT_ERR(stm_fs_rollback_snapshot(fs, 1, s2, false), STM_ECORRUPT);
+    uint64_t clone = 0;
+    STM_ASSERT_ERR(stm_fs_create_clone(fs, 1, "of-s2", s2, &clone), STM_ECORRUPT);
     STM_ASSERT_OK(stm_fs_stats_get(fs, &refused));
     STM_ASSERT_EQ(refused.data_dirty_reserved_blocks, before.data_dirty_reserved_blocks);
     STM_ASSERT_EQ(stm_sync_current_gen(sync), gen);
@@ -1379,6 +1381,14 @@ STM_TEST(fs_a_rollback_refuses_a_view_naming_a_free_block) {
     lists_read(fs, 1, yf, out, sizeof out);
     STM_ASSERT_MEM_EQ(y, out, sizeof out);
     STM_ASSERT_OK(stm_fs_commit(fs));
+    /* Nor when the block is nobody's: the next write may be given it. */
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    uint64_t len = 0;
+    uint32_t rc = 0;
+    STM_ASSERT_ERR(stm_alloc_lookup(a, q.paddr, &len, &rc), STM_ENOENT);
+    STM_ASSERT_ERR(stm_fs_create_clone(fs, 1, "of-s2", s2, &clone), STM_ECORRUPT);
+    STM_ASSERT_OK(stm_fs_create_clone(fs, 1, "of-s1", s1, &clone));
+    STM_ASSERT_OK(stm_fs_destroy_dataset(fs, clone, NULL));
 
     STM_ASSERT_OK(stm_fs_rollback_snapshot(fs, 1, s1, false));
     memset(out, 0xa5, sizeof out);
