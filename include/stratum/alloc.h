@@ -36,8 +36,8 @@
  * Phase 3 chunk 4b MVP scope:
  *   - Tree is in-RAM; on the device is its image (tree_image.h).
  *   - Single-device: paddrs use device = 0.
- *   - Linear gap-scan reserve (no succinct-bitmap accelerator — that's
- *     chunk 4c).
+ *   - Reserve takes the first gap that fits, which a map of the free
+ *     runs finds (src/alloc/free_map.h).
  *   - Thread-safe via an internal mutex.
  */
 #ifndef STRATUM_V2_ALLOC_H
