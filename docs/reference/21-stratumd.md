@@ -297,10 +297,27 @@ refuses the option.
   before it does (`fs_admit_mark_locked`), and each commit starts an epoch
   without a claim. The first claim of an epoch wakes the thread, which sleeps
   without a timeout until then: an idle daemon is not woken by it.
+- It comes before its time once what the epoch's changes claim needs half of the
+  metadata nodes that they may still take, or 128 MiB of them (`FS_EARLY_NODES`,
+  the memory pressure of ARCHITECTURE.md 3.7.1). An operation that finds no room
+  for its claim commits itself, with the whole buffer still to be written and
+  everybody else shut out; the timer makes that room beside the others, and what
+  one commit has to write has a bound. The claims are the worst case, some twenty
+  times what is written for files of a few KiB, and an epoch's first changes claim
+  the most (`fs_admit_early_from`). Where fewer than 1,024 nodes are left (16 MiB,
+  `FS_EARLY_LEAST`) it does not hurry: some hundred new files fill such an epoch, no
+  more than a refused operation then writes, and each commit has costs of its own.
+  A commit that failed is not hurried either. What a read of cold data claims for its
+  count hurries nothing by itself; the next change sees it.
 - It drains the files with buffered bytes one by one, each under its own pin, as
   a flush of one does (`fs_timer_drain`). Then it commits as an operation out of
   room does: `fs->global` shared and `fs->txn` exclusive, so between the spans of
-  all others, with a drain of what has come since. Beside the first part the
+  all others, with a drain of what has come since. The first part is done again while
+  it finds more than 64 files (`FS_TIMER_FEW`), a quarter fewer each time, and the
+  change has not waited for its interval: what comes as fast as it is drained is
+  left to the second. So that there is time for it, the thread looks four times in
+  the last quarter of the interval, and begins there and then when more than 64
+  files wait. Beside the first part the
   others go on; what needs the buffer (a buffered write, a read of a file with
   buffered bytes) waits for the drain of one file, of which 8 MiB at the most are
   buffered (small pieces inside large records have each record written anew).
@@ -313,7 +330,9 @@ refuses the option.
   help there.
 - A create that waits outside its span with an inode allocated and not named yet
   (reference/29) has the thread look again 10 ms later, for one interval and for
-  one second at the most: a commit there and a cut of the power would leave that
+  one second at the most, and what it drains meanwhile ends with that. It counts from
+  when it found one first, or from the change's own time where the thread began ahead of
+  that: a commit there and a cut of the power would leave that
   inode for ever.
 - A scrub's state goes into the next uberblock and is no operation's; `/ctl`'s
   verbs mark it themselves (`stm_fs_note_change`), which waits for a commit that
@@ -321,8 +340,10 @@ refuses the option.
 - A sync that comes first takes the change with it, and the thread finds
   nothing to do.
 - A failed drain is tried again after 1, 2, 4, 8 and 16 intervals, and every 16
-  from there. A failed commit wedges the pool. Nobody asked for that one, so an
-  event says it (`periodic-commit: ends, ...`), and the thread commits no more.
+  from there; one that began ahead of the change's time, or early, first at that time.
+  Each such try drains beside the others first. A failed commit wedges the pool.
+  Nobody asked for that one, so an event says it (`periodic-commit: ends, ...`), and
+  the thread commits no more.
 - The thread also finishes what a logout, or the destroy of a home, could not see
   wiped, because a reader was pinned for longer than it waits
   (`32-decrypted-extent-cache.md`, I-dcache-3). That goes on when it has ended committing.

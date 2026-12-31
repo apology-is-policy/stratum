@@ -459,11 +459,15 @@ struct stm_fs {
                                            * nodes freed: a commit makes room */
     /* The periodic commit (stm_fs_set_commit_interval), under admit_mu.
      * dirty_since: when the oldest change no commit holds was admitted
-     * (stm_mono_ns), 0 with none; dirty_cv: it has just come, or the timer
-     * is to stop, or wipe_epoch is set. wipe_epoch: a logout was answered
-     * while a reader kept what had been retired up to that EBR epoch from
-     * being wiped, which the timer goes on with; 0 with none. */
+     * (stm_mono_ns), 0 with none; early: this epoch's claims need more nodes
+     * than early_from, so its commit is due at once; dirty_cv: either has
+     * just come, or the timer is to stop, or wipe_epoch is set. wipe_epoch: a
+     * logout was answered while a reader kept what had been retired up to
+     * that EBR epoch from being wiped, which the timer goes on with; 0 with
+     * none. */
     uint64_t               dirty_since;
+    uint64_t               early_from;
+    bool                   early;
     uint64_t               wipe_epoch;
     pthread_cond_t         dirty_cv;
     uint64_t               timer_ns;
@@ -608,6 +612,11 @@ struct stm_fs {
     atomic_uint fail_drains_skip;    /* drain writes run before it */
     _Atomic(uint64_t) fail_drains_ino;  /* 0: any inode's */
     atomic_uint timer_tries, timer_commits, timer_shut_out, timer_put_off, timer_left;
+    atomic_uint timer_early, timer_drains;
+    void (*drained_hook)(size_t files, void *arg);
+    void *drained_hook_arg;
+    void (*drains_hook)(void *arg);
+    void *drains_hook_arg;
     void (*_Atomic wiped_hook)(void *arg);
     void *wiped_hook_arg;
     _Atomic(uint64_t) wipe_wait_ns;  /* 0: FS_WIPE_WAIT_NS */
@@ -1101,22 +1110,58 @@ static void fs_admit_price(const stm_fs *fs, const stm_sync_store_growth *g,
     stm_sync_meta_price(&fs->admit_stores, &all, out);
 }
 
-/* Whether a commit that takes `g` and the trees `t` finds its nodes, and a
- * growing one leaves the next the deletes' reserve. What it writes of a store
- * in the place of a node, the next commit finds free but for the growth; of
- * the trees nothing is counted back, as a snapshot may keep all of it. Off the
- * reserve goes what a rollback's commit frees (admit_freed), which it cannot
- * take itself and the next one finds. Caller holds admit_mu. */
-static bool fs_admit_fits(const stm_fs *fs, const stm_sync_store_growth *g,
-                          const fs_admit_trees *t, bool growing)
+/* The nodes that a commit which takes `g` and the trees `t` has to find
+ * available, a growing one with the deletes' reserve that it leaves the next.
+ * What it writes of a store in the place of a node, the next commit finds free
+ * but for the growth; of the trees nothing is counted back, as a snapshot may
+ * keep all of it. Off the reserve goes what a rollback's commit frees
+ * (admit_freed), which it cannot take itself and the next one finds. Caller
+ * holds admit_mu. */
+static uint64_t fs_admit_need(const stm_fs *fs, const stm_sync_store_growth *g,
+                              const fs_admit_trees *t, bool growing)
 {
     stm_sync_store_price p;
     fs_admit_price(fs, g, t, &p);
-    if (fs_sat_add(t->nodes, p.writes) > fs->admit_avail) return false;
-    if (!growing) return true;
+    const uint64_t takes = fs_sat_add(t->nodes, p.writes);
+    if (!growing) return takes;
     const uint64_t left = fs_sat_add(fs_sat_add(t->nodes, p.grows),
                                      fs_admit_reserve(fs, &p.after));
-    return left <= fs_sat_add(fs->admit_avail, fs->admit_freed);
+    const uint64_t keeps = left > fs->admit_freed ? left - fs->admit_freed : 0u;
+    return keeps > takes ? keeps : takes;
+}
+
+static bool fs_admit_fits(const stm_fs *fs, const stm_sync_store_growth *g,
+                          const fs_admit_trees *t, bool growing)
+{
+    return fs_admit_need(fs, g, t, growing) <= fs->admit_avail;
+}
+
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+#define FS_TIMER_COUNT(what) (void)atomic_fetch_add(&fs->what, 1u)
+#else
+#define FS_TIMER_COUNT(what) (void)0
+#endif
+
+/* The epoch's commit is due before its time once the claims need half of the
+ * nodes that they may: so the timer makes the room beside the ops, before one
+ * is refused and makes it with all others shut out. And once they need
+ * FS_EARLY_NODES, 128 MiB (docs/ARCHITECTURE.md 3.7.1), which bounds what one
+ * commit writes while others wait. Claims are the worst case, and an epoch's
+ * first changes claim the most, so half of the nodes are fewer than half of
+ * the changes: a third in a large pool. Where there are not even
+ * FS_EARLY_LEAST nodes, some hundred new files fill an epoch: a refused op has
+ * no more than those to write, and more commits would cost more than they
+ * save. */
+#define FS_EARLY_NODES (UINT64_C(128) * 1024u * 1024u / STM_BTREE_ENGINE_NODE_SIZE)
+#define FS_EARLY_LEAST 1024u
+
+/* Where that is, of an epoch without a claim. Caller holds admit_mu. */
+static uint64_t fs_admit_early_from(const stm_fs *fs)
+{
+    const uint64_t none = fs_admit_need(fs, &fs->admit_growth, &fs->admit_engines, true);
+    const uint64_t room = none < fs->admit_avail ? fs->admit_avail - none : 0u;
+    if (room < FS_EARLY_LEAST) return UINT64_MAX;
+    return fs_sat_add(none, room / 2u < FS_EARLY_NODES ? room / 2u : FS_EARLY_NODES);
 }
 
 /* `was` out of the sums and `now` in; either may be NULL. */
@@ -1411,7 +1456,8 @@ static stm_status fs_admit_claims_locked(stm_fs *fs, const fs_claim_ent *src,
         fs_admit_trees_move(&t, &keep[k], ents[k]);
     }
 
-    if (!fs_admit_fits(fs, &g, &t, growing)) {
+    const uint64_t need = fs_admit_need(fs, &g, &t, growing);
+    if (need > fs->admit_avail) {
         for (uint32_t k = 0; k < nd; k++) *ents[k] = keep[k];
         /* An entry new here goes: every other was placed before it. */
         for (uint32_t i = 0; i < nx; i++) {
@@ -1429,6 +1475,11 @@ static stm_status fs_admit_claims_locked(stm_fs *fs, const fs_claim_ent *src,
     fs->admit_engines = t;
     fs->admit_growth  = g;
     fs_admit_mark_locked(fs);
+    if (need > fs->early_from && !fs->early) {
+        fs->early = true;
+        FS_TIMER_COUNT(timer_early);
+        pthread_cond_signal(&fs->dirty_cv);
+    }
     if (growing)
         atomic_store_explicit(&fs->meta_growing, true, memory_order_release);
     return STM_OK;
@@ -3378,6 +3429,8 @@ static void fs_admit_reset(stm_fs *fs)
     fs->admit_err = s;
     fs->admit_any = false;
     fs->admit_epoch++;
+    fs->early = false;
+    fs->early_from = s == STM_OK ? fs_admit_early_from(fs) : UINT64_MAX;
     atomic_store_explicit(&fs->meta_growing, false, memory_order_release);
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     /* The stores are no larger than that commit's reserve took them to be. */
@@ -5093,25 +5146,37 @@ static stm_status stm_fs_commit_inner(stm_fs *fs,
  * oldest change no commit holds, so a pool that nobody writes to is not
  * written to, and one that somebody writes to all the time is not put off.
  *
+ * It comes before its time where the changes need much of the room for
+ * metadata (FS_EARLY_NODES), and up to a quarter of the interval before where
+ * many files wait to be drained (FS_TIMER_FEW).
+ *
  * First it drains the files one by one, each under its own pin, as a flush
- * of one does. Then, under fs->global SH and fs->txn exclusive, as a
- * refused op commits for room, what has come since, and the commit. Beside
+ * of one does, and again what has come meanwhile (fs_timer_drain). Then, under
+ * fs->global SH and fs->txn exclusive, as a refused op commits for room, what
+ * is left or has come since, and the commit. Beside
  * the first part others go on, one that needs the buffer (a buffered write,
  * a read of a file with buffered bytes) behind the drain of one file; behind
  * the second waits whoever changes the pool, and such a read for as long as
  * its drain takes. A read of a file without buffered bytes waits for neither. */
 
 /* How long the timer waits after a commit that failed, in intervals: twice
- * as long each time, up to this. Each try drains, and may commit, again. */
+ * as long each time, up to this. One that began ahead of the change's time
+ * comes again at that time first. Each try drains, and may commit, again. */
 #define FS_TIMER_WAITS_MAX 16u
 
 /* And before it looks again for a create that is between its spans
  * (fs_txn_end_nameless). */
 #define FS_TIMER_SOON_NS 10000000ull
 
-/* It commits all the same so long after its time, or after one interval more
- * where that is less. */
+/* It commits all the same so long after it found such a create first, but not
+ * before that is over from the change's own time, unless the commit is early;
+ * or after one interval where that is less. */
 #define FS_TIMER_PUT_OFF_NS 1000000000ull
+
+/* So few files it leaves to the drain that shuts others out. With more it
+ * begins ahead of its time, which leaves it that long to go on until there are
+ * no more: in the last quarter of the interval, where it looks four times. */
+#define FS_TIMER_FEW 64u
 
 /* How long a logout waits for the readers that keep the key and the cleartext
  * it took out of reach from being wiped, and how long the timer naps before
@@ -5119,6 +5184,20 @@ static stm_status stm_fs_commit_inner(stm_fs *fs,
 #define FS_WIPE_WAIT_NS    1000000000ull
 #define FS_WIPE_NAP_MIN_NS   10000000ull
 #define FS_WIPE_NAP_MAX_NS 1000000000ull
+
+/* How many files wait to be drained, `most` being as good as more. */
+static size_t fs_timer_files(stm_fs *fs, size_t most)
+{
+    size_t n = 0;
+    for (uint32_t part = 0; part < STM_DIRTY_BUFFER_PARTS && n < most; part++) {
+        stm_dirty_buffer_ino of[16];
+        uint64_t before = UINT64_MAX;
+        size_t k;
+        do n += k = stm_dirty_buffer_inos(fs->dirty_buffer, part, &before, of, 16);
+        while (k == 16u && n < most);
+    }
+    return n;
+}
 
 #ifdef STRATUM_BUILD_TESTING_HOOKS
 uint64_t stm_fs_claim_looks_for_test(stm_fs *fs)
@@ -5154,7 +5233,9 @@ stm_fs_timer_counts stm_fs_timer_counts_for_test(stm_fs *fs)
                                   .left     = atomic_load(&fs->timer_left),
                                   .nameless = atomic_load(&fs->nameless),
                                   .shut_out = atomic_load(&fs->timer_shut_out),
-                                  .put_off  = atomic_load(&fs->timer_put_off) };
+                                  .put_off  = atomic_load(&fs->timer_put_off),
+                                  .early    = atomic_load(&fs->timer_early),
+                                  .drains   = atomic_load(&fs->timer_drains) };
 }
 
 void stm_fs_fail_next_new_root_for_test(stm_fs *fs, stm_status fail)
@@ -5165,15 +5246,7 @@ void stm_fs_fail_next_new_root_for_test(stm_fs *fs, stm_status fail)
 /* The files that the drain which shuts others out finds buffered. */
 static void fs_timer_left(stm_fs *fs)
 {
-    unsigned n = 0;
-    for (uint32_t part = 0; part < STM_DIRTY_BUFFER_PARTS; part++) {
-        stm_dirty_buffer_ino of[64];
-        uint64_t before = UINT64_MAX;
-        size_t k;
-        do n += (unsigned)(k = stm_dirty_buffer_inos(fs->dirty_buffer, part, &before, of, 64));
-        while (k == 64u);
-    }
-    atomic_store(&fs->timer_left, n);
+    atomic_store(&fs->timer_left, (unsigned)fs_timer_files(fs, SIZE_MAX));
 }
 
 void stm_fs_set_wiped_hook_for_test(stm_fs *fs, void (*fn)(void *arg), void *arg)
@@ -5193,18 +5266,43 @@ static uint64_t fs_wipe_wait(stm_fs *fs)
     return ns != 0u ? ns : FS_WIPE_WAIT_NS;
 }
 
+void stm_fs_set_drained_hook_for_test(stm_fs *fs, void (*fn)(size_t files, void *arg), void *arg)
+{
+    fs->drained_hook_arg = arg;
+    fs->drained_hook = fn;
+}
+
+void stm_fs_set_drains_hook_for_test(stm_fs *fs, void (*fn)(void *arg), void *arg)
+{
+    fs->drains_hook_arg = arg;
+    fs->drains_hook = fn;
+}
+
+static void fs_timer_drains(stm_fs *fs)
+{
+    if (fs->drains_hook) fs->drains_hook(fs->drains_hook_arg);
+}
+
+static void fs_timer_drained(stm_fs *fs, size_t files)
+{
+    FS_TIMER_COUNT(timer_drains);
+    if (fs->drained_hook) fs->drained_hook(files, fs->drained_hook_arg);
+}
+
 static void fs_timer_wiped(stm_fs *fs)
 {
     void (*fn)(void *) = atomic_load(&fs->wiped_hook);
     if (fn) fn(fs->wiped_hook_arg);
 }
 
-#define FS_TIMER_COUNT(what) (void)atomic_fetch_add(&fs->what, 1u)
+#define FS_TIMER_DRAINS(fs) fs_timer_drains(fs)
+#define FS_TIMER_DRAINED(fs, files) fs_timer_drained(fs, files)
 #define FS_TIMER_LEFT(fs) fs_timer_left(fs)
 #define FS_TIMER_WIPED(fs) fs_timer_wiped(fs)
 #define FS_WIPE_WAIT(fs) fs_wipe_wait(fs)
 #else
-#define FS_TIMER_COUNT(what) (void)0
+#define FS_TIMER_DRAINS(fs) (void)0
+#define FS_TIMER_DRAINED(fs, files) (void)0
 #define FS_TIMER_LEFT(fs) (void)0
 #define FS_TIMER_WIPED(fs) (void)0
 #define FS_WIPE_WAIT(fs) FS_WIPE_WAIT_NS
@@ -5235,12 +5333,14 @@ static stm_status fs_timer_drain_ino(stm_fs *fs, stm_dirty_buffer_ino of)
     return s;
 }
 
-/* Drain the files one by one, while the change of `since` waits. What comes
- * meanwhile, the commit's own drain takes. A file without room keeps no other
- * from going: what is left then is drained with everybody shut out. */
-static stm_status fs_timer_drain(stm_fs *fs, uint64_t since)
+/* Drain the files one by one, while the change of `since` waits and until
+ * `until`, 0 for no such time; *files: how many there were. A file without
+ * room keeps no other from going: what is left then is drained with everybody
+ * shut out. */
+static stm_status fs_timer_drain_pass(stm_fs *fs, uint64_t since, uint64_t until, size_t *files)
 {
     stm_status room = STM_OK;
+    *files = 0;
     for (uint32_t part = 0; part < STM_DIRTY_BUFFER_PARTS; part++) {
         stm_dirty_buffer_ino of[16];
         const size_t cap = sizeof of / sizeof of[0];
@@ -5248,8 +5348,11 @@ static stm_status fs_timer_drain(stm_fs *fs, uint64_t since)
         size_t n;
         do {
             n = stm_dirty_buffer_inos(fs->dirty_buffer, part, &before, of, cap);
+            *files += n;
             for (size_t i = 0; i < n; i++) {
                 if (!fs_timer_wanted(fs, since)) return STM_OK;
+                if (until != 0u && stm_mono_ns() >= until) return room;
+                FS_TIMER_DRAINS(fs);
                 const stm_status s = fs_timer_drain_ino(fs, of[i]);
                 if (s == STM_ENOSPC) room = s;
                 else if (s != STM_OK) return s;
@@ -5259,12 +5362,32 @@ static stm_status fs_timer_drain(stm_fs *fs, uint64_t since)
     return room;
 }
 
+/* What has come meanwhile is drained the same way, for the commit's own drain
+ * shuts out whoever changes the pool. Not where that is few files; nor where it
+ * is not a quarter fewer than the time before, as they come too fast then to be
+ * caught up with; nor once the change has waited for its interval. */
+static stm_status fs_timer_drain(stm_fs *fs, uint64_t since, uint64_t until)
+{
+    size_t files = SIZE_MAX, before;
+    stm_status s;
+    do {
+        before = files;
+        s = fs_timer_drain_pass(fs, since, until, &files);
+        FS_TIMER_DRAINED(fs, files);
+    } while (s == STM_OK && files > FS_TIMER_FEW && files < before - before / 4u &&
+             stm_mono_ns() - since < fs->timer_ns);
+    return s;
+}
+
 /* Commit the change of `since`, unless a commit has come since it was seen.
- * *soon, and nothing done: a create is between its spans. */
-static stm_status fs_commit_dirty(stm_fs *fs, uint64_t since, bool *soon)
+ * *soon, and nothing done: a create is between its spans, which puts it off
+ * until *until, 0 before the first, counted from `due` where that is still to
+ * come. No drain goes on behind that. */
+static stm_status fs_commit_dirty(stm_fs *fs, uint64_t since, uint64_t due, uint64_t *until,
+                                  bool *soon)
 {
     FS_TIMER_COUNT(timer_tries);
-    stm_status s = fs_timer_drain(fs, since);
+    stm_status s = fs_timer_drain(fs, since, *until);
     if (s == STM_OK) {
         stm_rwlock_rdlock(&fs->global);
         FS_GUARD_WRITE_NOGROW(fs);
@@ -5273,8 +5396,10 @@ static stm_status fs_commit_dirty(stm_fs *fs, uint64_t since, bool *soon)
         if (fs_timer_wanted(fs, since)) {
             const uint64_t more = fs->timer_ns < FS_TIMER_PUT_OFF_NS ? fs->timer_ns
                                                                      : FS_TIMER_PUT_OFF_NS;
-            *soon = atomic_load_explicit(&fs->nameless, memory_order_relaxed) != 0u &&
-                    stm_mono_ns() < since + fs->timer_ns + more;
+            const uint64_t now = stm_mono_ns();
+            const bool nameless = atomic_load_explicit(&fs->nameless, memory_order_relaxed) != 0u;
+            if (nameless && *until == 0u) *until = (now < due ? due : now) + more;
+            *soon = nameless && now < *until;
             if (*soon) FS_TIMER_COUNT(timer_put_off);
             else if ((s = fs_drain_and_commit(fs)) == STM_OK) FS_TIMER_COUNT(timer_commits);
         }
@@ -5295,6 +5420,8 @@ static void *fs_commit_timer_main(void *arg)
     /* The change a commit has failed for: one of anybody's that succeeds
      * takes it, and the next change waits one interval again. */
     uint64_t failed = 0, again = 0, waits = 0;
+    uint64_t until = 0;              /* so long a create puts it off */
+    uint64_t seen = 0, ahead = 0;    /* when to look how many files wait */
     uint64_t look = 0, nap = 0;      /* when to look at wipe_epoch again */
     bool ended = false;              /* no commit can come: a wedged pool */
     pthread_mutex_lock(&fs->admit_mu);
@@ -5316,14 +5443,25 @@ static void *fs_commit_timer_main(void *arg)
             pthread_cond_wait(&fs->dirty_cv, &fs->admit_mu);
             continue;
         }
+        const uint64_t end = since + fs->timer_ns;
+        if (since != seen) ahead = end - fs->timer_ns / 4u;
+        seen = since;
+        const bool by_clock = since != 0u && since != failed && !fs->early;
         uint64_t due = since == 0u ? UINT64_MAX
-                     : since == failed ? again : since + fs->timer_ns;
+                     : since == failed ? again : by_clock ? ahead : 1u;
         const bool looks = epoch != 0u && look < due;
         if (looks) due = look;
         if (stm_mono_cv_wait(&fs->dirty_cv, &fs->admit_mu, due) || looks) continue;
         pthread_mutex_unlock(&fs->admit_mu);
+        if (by_clock && ahead < end && fs_timer_files(fs, FS_TIMER_FEW + 1u) <= FS_TIMER_FEW) {
+            const uint64_t next = ahead + fs->timer_ns / 16u + 1u;
+            ahead = next < end ? next : end;
+            pthread_mutex_lock(&fs->admit_mu);
+            continue;
+        }
         bool soon = false;
-        const stm_status s = fs_commit_dirty(fs, since, &soon);
+        if (since != failed) until = 0;
+        const stm_status s = fs_commit_dirty(fs, since, by_clock ? end : 0u, &until, &soon);
         if (s == STM_EWEDGED ||
             atomic_load_explicit(&fs->wedged, memory_order_acquire)) {
             pthread_mutex_lock(&fs->werr_mu);
@@ -5337,10 +5475,22 @@ static void *fs_commit_timer_main(void *arg)
         }
         pthread_mutex_lock(&fs->admit_mu);
         if (s == STM_OK && !soon) continue;
+        const uint64_t now = stm_mono_ns();
         if (since != failed) waits = 0;
         failed = since;
-        if (!soon) waits = waits == 0u ? 1u : waits < FS_TIMER_WAITS_MAX ? 2u * waits : waits;
-        again = stm_mono_ns() + (soon ? FS_TIMER_SOON_NS : waits * fs->timer_ns);
+        if (soon) {
+            again = now + FS_TIMER_SOON_NS;
+            continue;
+        }
+        /* With what is left of a put-off, the next drain would leave all to the
+         * one that shuts others out. */
+        until = 0;
+        if (now < end) {                /* it began ahead of its time, which comes */
+            again = end;
+            continue;
+        }
+        waits = waits == 0u ? 1u : waits < FS_TIMER_WAITS_MAX ? 2u * waits : waits;
+        again = now + waits * fs->timer_ns;
     }
     pthread_mutex_unlock(&fs->admit_mu);
     return NULL;
@@ -7935,6 +8085,15 @@ void stm_fs_deletes_reserve_for_test(stm_fs *fs, uint64_t *reserve,
     *reserve = fs_admit_reserve(fs, &p.after);
     *avail   = fs->admit_avail;
     pthread_mutex_unlock(&fs->admit_mu);
+}
+
+uint64_t stm_fs_admit_need_for_test(stm_fs *fs, uint64_t *avail)
+{
+    pthread_mutex_lock(&fs->admit_mu);
+    const uint64_t need = fs_admit_need(fs, &fs->admit_growth, &fs->admit_engines, true);
+    *avail = fs->admit_avail;
+    pthread_mutex_unlock(&fs->admit_mu);
+    return need;
 }
 
 uint64_t stm_fs_admit_least_for_test(stm_fs *fs, const stm_sync_store_growth *g,
