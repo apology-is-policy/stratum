@@ -131,6 +131,10 @@ uint64_t stm_fs_dataset_delete_nodes_for_test(stm_fs *fs, uint64_t ds);
 void stm_fs_deletes_reserve_for_test(stm_fs *fs, uint64_t *reserve,
                                      uint64_t *avail);
 
+/* Metadata nodes that the epoch's claims so far need, with what a growing op leaves for the
+ * deletes, and how many were available as it began. */
+uint64_t stm_fs_admit_need_for_test(stm_fs *fs, uint64_t *avail);
+
 /* The least available nodes with which admission takes `g`, dataset trees of `nodes`
  * nodes and `frag` extent pieces past the first; no rollback's credit. `runs`: the free
  * runs that cap the pieces. Its state is as before. */
@@ -479,11 +483,18 @@ bool stm_fs_has_commit_timer_for_test(stm_fs *fs);
 /* What it did since the mount: tries, those that committed beside others, those that went
  * on as stm_fs_commit, with every op shut out, and those put off for a create between its
  * spans. `left`: the files that the last drain which shut others out had to take.
- * `nameless`: such creates now. */
+ * `nameless`: such creates now. `early`: epochs whose changes needed so much room that the
+ * commit was due before its time. `drains`: how often it went through the buffered files
+ * beside the others. */
 typedef struct {
-    unsigned tries, commits, shut_out, put_off, left, nameless;
+    unsigned tries, commits, shut_out, put_off, left, nameless, early, drains;
 } stm_fs_timer_counts;
 stm_fs_timer_counts stm_fs_timer_counts_for_test(stm_fs *fs);
+
+/* Called on that thread, with no lock held, each time it has gone through the buffered files
+ * beside the others, of which there were `files`. Set it while the mount has no such
+ * thread. */
+void stm_fs_set_drained_hook_for_test(stm_fs *fs, void (*fn)(size_t files, void *arg), void *arg);
 
 /* Called on that thread, with no lock held, when it has seen wiped what a logout
  * left to it, and before it says that nothing is owed. NULL takes it away. */

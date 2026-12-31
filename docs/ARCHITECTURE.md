@@ -433,7 +433,7 @@ A commit happens when any of:
 
 - **Explicit**: a client issues `Tsync` (9P fsync equivalent).
 - **Timer**: 5 seconds (configurable) since the oldest change that no commit holds. A pool that nobody changes is not committed, and one that somebody changes all the time is not put off.
-- **Memory pressure**: total dirty delta bytes across all nodes exceeds a threshold (default 128 MiB).
+- **Memory pressure**: total dirty delta bytes across all nodes exceeds a threshold (default 128 MiB). As built, the timer's thread counts what the changes since the last commit claim of metadata nodes at the worst, and commits at 128 MiB of it, or at half of what the pool has left for them where that is less (reference/21-stratumd.md).
 - **Writer-count**: ≥ 32 writers have issued ops since last commit.
 
 Whichever triggers first wins.

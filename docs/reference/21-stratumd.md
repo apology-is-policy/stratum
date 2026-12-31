@@ -297,10 +297,21 @@ refuses the option.
   before it does (`fs_admit_mark_locked`), and each commit starts an epoch
   without a claim. The first claim of an epoch wakes the thread, which sleeps
   without a timeout until then: an idle daemon is not woken by it.
+- It comes before its time once what the epoch's changes claim needs half of the
+  metadata nodes that they may still take, or 128 MiB of them (`FS_EARLY_NODES`,
+  the memory pressure of ARCHITECTURE.md 3.7.1). An operation that finds no room
+  for its claim commits itself, with the whole buffer still to be written and
+  everybody else shut out; the timer makes that room beside the others, and what
+  one commit has to write has a bound. The claims are the worst case, some twenty
+  times what is written for files of a few KiB (`fs_admit_early_from`). A commit
+  that failed is not hurried by it.
 - It drains the files with buffered bytes one by one, each under its own pin, as
   a flush of one does (`fs_timer_drain`). Then it commits as an operation out of
   room does: `fs->global` shared and `fs->txn` exclusive, so between the spans of
-  all others, with a drain of what has come since. Beside the first part the
+  all others, with a drain of what has come since. The first part is done again while
+  it finds more than 64 files (`FS_TIMER_FEW`), a quarter fewer each time, and the
+  change has not waited for two intervals: what comes as fast as it is drained is
+  left to the second. Beside the first part the
   others go on; what needs the buffer (a buffered write, a read of a file with
   buffered bytes) waits for the drain of one file, of which 8 MiB at the most are
   buffered (small pieces inside large records have each record written anew).
@@ -313,7 +324,7 @@ refuses the option.
   help there.
 - A create that waits outside its span with an inode allocated and not named yet
   (reference/29) has the thread look again 10 ms later, for one interval and for
-  one second at the most: a commit there and a cut of the power would leave that
+  one second at the most from when it found one first: a commit there and a cut of the power would leave that
   inode for ever.
 - A scrub's state goes into the next uberblock and is no operation's; `/ctl`'s
   verbs mark it themselves (`stm_fs_note_change`), which waits for a commit that
