@@ -1147,10 +1147,11 @@ static bool fs_admit_fits(const stm_fs *fs, const stm_sync_store_growth *g,
  * is refused and makes it with all others shut out. And once they need
  * FS_EARLY_NODES, 128 MiB (docs/ARCHITECTURE.md 3.7.1), which bounds what one
  * commit writes while others wait. Claims are the worst case, and an epoch's
- * first changes claim the most, so half of the nodes are a third of the
- * changes, or fewer. Where there are not even FS_EARLY_LEAST nodes, few
- * changes fill an epoch: a refused op writes little, and more commits would
- * cost more than they save. */
+ * first changes claim the most, so half of the nodes are fewer than half of
+ * the changes: a third in a large pool. Where there are not even
+ * FS_EARLY_LEAST nodes, some hundred new files fill an epoch: a refused op has
+ * no more than those to write, and more commits would cost more than they
+ * save. */
 #define FS_EARLY_NODES (UINT64_C(128) * 1024u * 1024u / STM_BTREE_ENGINE_NODE_SIZE)
 #define FS_EARLY_LEAST 1024u
 
@@ -5159,15 +5160,17 @@ static stm_status stm_fs_commit_inner(stm_fs *fs,
  * its drain takes. A read of a file without buffered bytes waits for neither. */
 
 /* How long the timer waits after a commit that failed, in intervals: twice
- * as long each time, up to this. Each try drains, and may commit, again. */
+ * as long each time, up to this. One that began ahead of the change's time
+ * comes again at that time first. Each try drains, and may commit, again. */
 #define FS_TIMER_WAITS_MAX 16u
 
 /* And before it looks again for a create that is between its spans
  * (fs_txn_end_nameless). */
 #define FS_TIMER_SOON_NS 10000000ull
 
-/* It commits all the same so long after it found such a create first, or after
- * one interval where that is less. */
+/* It commits all the same so long after it found such a create first, but not
+ * before that is over from the change's own time, unless the commit is early;
+ * or after one interval where that is less. */
 #define FS_TIMER_PUT_OFF_NS 1000000000ull
 
 /* So few files it leaves to the drain that shuts others out. With more it
@@ -5378,8 +5381,10 @@ static stm_status fs_timer_drain(stm_fs *fs, uint64_t since, uint64_t until)
 
 /* Commit the change of `since`, unless a commit has come since it was seen.
  * *soon, and nothing done: a create is between its spans, which puts it off
- * until *until, 0 before the first. No drain goes on behind that. */
-static stm_status fs_commit_dirty(stm_fs *fs, uint64_t since, uint64_t *until, bool *soon)
+ * until *until, 0 before the first, counted from `due` where that is still to
+ * come. No drain goes on behind that. */
+static stm_status fs_commit_dirty(stm_fs *fs, uint64_t since, uint64_t due, uint64_t *until,
+                                  bool *soon)
 {
     FS_TIMER_COUNT(timer_tries);
     stm_status s = fs_timer_drain(fs, since, *until);
@@ -5393,7 +5398,7 @@ static stm_status fs_commit_dirty(stm_fs *fs, uint64_t since, uint64_t *until, b
                                                                      : FS_TIMER_PUT_OFF_NS;
             const uint64_t now = stm_mono_ns();
             const bool nameless = atomic_load_explicit(&fs->nameless, memory_order_relaxed) != 0u;
-            if (nameless && *until == 0u) *until = now + more;
+            if (nameless && *until == 0u) *until = (now < due ? due : now) + more;
             *soon = nameless && now < *until;
             if (*soon) FS_TIMER_COUNT(timer_put_off);
             else if ((s = fs_drain_and_commit(fs)) == STM_OK) FS_TIMER_COUNT(timer_commits);
@@ -5456,7 +5461,7 @@ static void *fs_commit_timer_main(void *arg)
         }
         bool soon = false;
         if (since != failed) until = 0;
-        const stm_status s = fs_commit_dirty(fs, since, &until, &soon);
+        const stm_status s = fs_commit_dirty(fs, since, by_clock ? end : 0u, &until, &soon);
         if (s == STM_EWEDGED ||
             atomic_load_explicit(&fs->wedged, memory_order_acquire)) {
             pthread_mutex_lock(&fs->werr_mu);
@@ -5470,10 +5475,22 @@ static void *fs_commit_timer_main(void *arg)
         }
         pthread_mutex_lock(&fs->admit_mu);
         if (s == STM_OK && !soon) continue;
+        const uint64_t now = stm_mono_ns();
         if (since != failed) waits = 0;
         failed = since;
-        if (!soon) waits = waits == 0u ? 1u : waits < FS_TIMER_WAITS_MAX ? 2u * waits : waits;
-        again = stm_mono_ns() + (soon ? FS_TIMER_SOON_NS : waits * fs->timer_ns);
+        if (soon) {
+            again = now + FS_TIMER_SOON_NS;
+            continue;
+        }
+        /* With what is left of a put-off, the next drain would leave all to the
+         * one that shuts others out. */
+        until = 0;
+        if (now < end) {                /* it began ahead of its time, which comes */
+            again = end;
+            continue;
+        }
+        waits = waits == 0u ? 1u : waits < FS_TIMER_WAITS_MAX ? 2u * waits : waits;
+        again = now + waits * fs->timer_ns;
     }
     pthread_mutex_unlock(&fs->admit_mu);
     return NULL;

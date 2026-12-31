@@ -357,10 +357,11 @@ stm_status stm_fs_commit_all(stm_fs *fs);
  * a create is at work, in a thread of the mount's own that the unmount ends.
  * Up to a quarter sooner where many files wait to be written, and at once
  * where the changes need half of the room that is left for metadata, or
- * 128 MiB of it. 0
+ * 128 MiB of it (but not where less than 16 MiB are left). 0
  * ends it now, and is how a mount begins. A pool without a change is not
  * written to. A commit whose drain fails (no room, or a device that takes
- * no write) is tried again after 1, 2, 4 and up to 16 intervals; one that
+ * no write) is tried again after 1, 2, 4 and up to 16 intervals, one that came
+ * sooner first when its interval is over; one that
  * fails wedges the pool, as any does, and ends the thread with an event. A
  * dropped run is reported where it would be without this (stm_fs_commit).
  * On a read-only mount it does nothing.

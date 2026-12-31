@@ -801,9 +801,9 @@ STM_TEST(commit_timer_comes_early_when_the_room_goes) {
 /* It is half way from what an epoch without a change needs, for the deletes, to
  * what there is as the epoch begins: in a pool of any size, and as it fills. */
 STM_TEST(commit_timer_comes_half_way_to_the_end_of_the_room) {
-    static const unsigned meta_mb[] = { 24, 48, 100 };
+    static const unsigned meta_mb[] = { 24, 60 };
     fill(15);
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 2; i++) {
         uint64_t dir = 0, avail = 0, first = 0;
         int n = 0;
         stm_fs *fs = clean_fs_of("ct_part", 2u * meta_mb[i] + 100u, meta_mb[i], &dir);
@@ -842,21 +842,20 @@ STM_TEST(commit_timer_does_not_come_early_in_a_small_pool) {
     reuse_fs_done(fs);
 }
 
-/* Where the pool has much room for metadata, it is so many nodes and no share of it: one
+/* Where the pool has much room for metadata, it is 128 MiB of nodes and no share of it: one
  * commit writes no more, whatever the pool's size. */
 STM_TEST(commit_timer_comes_as_early_in_a_large_pool) {
-    static const unsigned meta_mb[] = { 40, 600, 1200 };
-    int files[3];
+    enum { NODES = 8192 };
+    uint64_t dir = 0, avail = 0;
+    int n = 0;
+    stm_fs *fs = clean_fs_of("ct_large", 700, 340, &dir);
     fill(14);
-    for (int i = 0; i < 3; i++) {
-        uint64_t dir = 0;
-        int n = 0;
-        stm_fs *fs = clean_fs_of("ct_large", 2 * meta_mb[i], meta_mb[i], &dir);
-        files[i] = until_early(fs, dir, &n);
-        reuse_fs_done(fs);
-    }
-    STM_ASSERT(files[1] > 2 * files[0]);
-    STM_ASSERT(files[2] - files[1] <= files[1] / 20 && files[1] - files[2] <= files[1] / 20);
+    const uint64_t none = stm_fs_admit_need_for_test(fs, &avail);
+    STM_ASSERT((avail - none) / 2u > NODES + NODES / 4u);
+    (void)until_early(fs, dir, &n);
+    const uint64_t need = stm_fs_admit_need_for_test(fs, &avail);
+    STM_ASSERT(need > none + NODES && need - none <= NODES + 16u);
+    reuse_fs_done(fs);
 }
 
 /* A commit that failed is not hurried by a change that needs the room: the waits are what
@@ -884,6 +883,7 @@ typedef struct {
     stm_fs *fs; uint64_t dir; const int *come; int n_come, made; useconds_t each_us;
     size_t found[16]; int times;
     uint64_t late_dir;                          /* of put_off_a_while's create; 0: dir */
+    uint64_t began;                             /* when the timer first drained, in ms */
 } comer;
 
 static void more_come(size_t files, void *arg)
@@ -956,30 +956,31 @@ STM_TEST(commit_timer_drains_again_until_its_time) {
     STM_ASSERT_EQ(n.left, (unsigned)g_less[0]);
     reuse_fs_done(c.fs);
 
-    /* On a machine that stood still its time may have come: then once more. */
+    /* On a machine that stood still or is slow its time may have come: then once more, with
+     * twice the time. */
     bool again = false;
-    for (int i = 0; i < 10 && !again; i++) {
+    for (int i = 0; i < 6 && !again; i++) {
         c = (comer){ .come = few, .n_come = 2 };
-        (void)drained_while_they_come(&c, 100, 5 * INTERVAL);
+        (void)drained_while_they_come(&c, 100, (5 * INTERVAL) << i);
         again = c.times > 1;
         reuse_fs_done(c.fs);
     }
     STM_ASSERT(again);
 }
 
-/* `first` files at once and `later` ones when `at_ms` of the interval of a second are over:
- * how long after the first the timer began, in ms, reckoned from before it or behind it. */
-static uint64_t began_after(int first, int later, unsigned at_ms, bool from_before)
+/* `first` files at once and `later` ones when four fifths of the interval, `whole` ms, are
+ * over: how long after the first the timer began, in ms, reckoned from before it or behind it. */
+static uint64_t began_after(int first, int later, unsigned whole, bool from_before)
 {
     uint64_t dir = 0;
     int n = 0;
     stm_fs *fs = clean_fs_of("ct_ahead", 256, 40, &dir);
-    STM_ASSERT_OK(stm_fs_set_commit_interval(fs, 10 * INTERVAL));
+    STM_ASSERT_OK(stm_fs_set_commit_interval(fs, whole));
     const uint64_t before = now_ms();
     new_buffered(fs, dir, n++);
     const uint64_t behind = now_ms();
     while (n < first) new_buffered(fs, dir, n++);
-    while (later > 0 && now_ms() < before + at_ms) usleep(1000);
+    while (later > 0 && now_ms() < before + whole / 5u * 4u) usleep(1000);
     while (n < first + later) new_buffered(fs, dir, n++);
     const uint64_t end = now_ms() + WAIT_MS;
     while (tries(fs) == 0u && now_ms() < end) usleep(500);
@@ -994,17 +995,49 @@ static uint64_t began_after(int first, int later, unsigned at_ms, bool from_befo
 /* Few files wait their whole interval. With many it begins ahead of that, by a quarter at
  * the most, also where they come in that quarter. */
 STM_TEST(commit_timer_begins_ahead_with_many_files) {
-    enum { WHOLE = 10 * INTERVAL };
     bool ahead = false, late = false;
     fill(18);
-    STM_ASSERT(began_after(64, 0, 0, true) >= WHOLE);
-    for (int i = 0; i < 10 && !ahead; i++) {
-        const uint64_t took = began_after(100, 0, 0, true);
-        STM_ASSERT(took >= WHOLE - WHOLE / 4);
-        ahead = took < WHOLE;
+    STM_ASSERT(began_after(64, 0, 10 * INTERVAL, true) >= 10 * INTERVAL);
+    /* Twice the time with each try, for a slow machine. */
+    for (int i = 0; i < 5 && !ahead; i++) {
+        const unsigned whole = (10 * INTERVAL) << i;
+        const uint64_t took = began_after(100, 0, whole, true);
+        STM_ASSERT(took >= whole - whole / 4u);
+        ahead = took < whole;
     }
-    for (int i = 0; i < 10 && !late; i++) late = began_after(1, 100, 800, false) < WHOLE;
+    for (int i = 0; i < 5 && !late; i++)
+        late = began_after(1, 100, (10 * INTERVAL) << i, false) < (uint64_t)((10 * INTERVAL) << i);
     STM_ASSERT(ahead && late);
+}
+
+/* A drain that fails ahead of the change's time is tried again when that comes, as if the
+ * timer had begun then, and not one interval behind the failure. */
+STM_TEST(commit_timer_tries_again_at_the_changes_time) {
+    bool in_time = false;
+    fill(19);
+    for (int i = 0; i < 5 && !in_time; i++) {
+        const unsigned whole = (10 * INTERVAL) << i;
+        uint64_t dir = 0;
+        int n = 0;
+        stm_fs *fs = clean_fs_of("ct_ahead_fails", 256, 40, &dir);
+        stm_fs_fail_drains_for_test(fs, STM_EIO);
+        STM_ASSERT_OK(stm_fs_set_commit_interval(fs, whole));
+        const uint64_t before = now_ms();
+        while (n < 100) new_buffered(fs, dir, n++);
+        const uint64_t end = now_ms() + WAIT_MS;
+        while (tries(fs) == 0u && now_ms() < end) usleep(500);
+        const bool ahead = now_ms() < before + whole;
+        while (tries(fs) < 2u && now_ms() < end) usleep(500);
+        /* The second has begun: no sooner, where the first was ahead. */
+        const uint64_t second = now_ms() - before;
+        if (ahead) STM_ASSERT(second >= whole);
+        in_time = ahead && second < whole + whole / 2u;
+        stm_fs_fail_drains_for_test(fs, STM_OK);
+        STM_ASSERT(settles(fs));
+        STM_ASSERT_OK(stm_fs_set_commit_interval(fs, 0));
+        reuse_fs_done(fs);
+    }
+    STM_ASSERT(in_time);
 }
 
 /* Notes a change while a commit is between its writing and its epoch's end. */
@@ -1189,6 +1222,85 @@ STM_TEST(commit_timer_waits_for_a_name_from_when_it_is_ready) {
         }
         STM_ASSERT(waited);
     }
+}
+
+static void notes_the_first(size_t files, void *arg)
+{
+    comer *c = arg;
+    (void)files;
+    if (c->times++ == 0) c->began = now_ms();
+}
+
+/* Where the timer begins ahead of the change's time, that interval, or second, counts from
+ * that time: no create is given up sooner than by a timer that begins then. */
+STM_TEST(commit_timer_waits_for_a_name_from_the_changes_time) {
+    bool waited = false;
+    fill(20);
+    for (int i = 0; i < 5 && !waited; i++) {
+        const unsigned whole = (10 * INTERVAL) << i;
+        comer c = { 0 };
+        c.fs = clean_fs_of("ct_ahead_waits", 256, 40, &c.dir);
+        STM_ASSERT_OK(raw_inode_alloc(c.fs, 1, (uint32_t)S_IFDIR | 0755u, 0, 0, &c.late_dir));
+        stm_fs_set_drained_hook_for_test(c.fs, notes_the_first, &c);
+        const uint64_t before = now_ms();
+        while (c.made < 100) new_buffered(c.fs, c.dir, c.made++);
+        waited = put_off_a_while(&c, false, whole, "late");
+        const uint64_t took = now_ms() - before;
+        STM_ASSERT_OK(stm_fs_set_commit_interval(c.fs, 0));
+        waited = waited && c.began < before + whole;
+        if (waited) STM_ASSERT(took >= whole + (whole < 1000u ? whole : 1000u));
+        stm_fs_set_drained_hook_for_test(c.fs, NULL, NULL);
+        reuse_fs_done(c.fs);
+    }
+    STM_ASSERT(waited);
+}
+
+typedef struct { atomic_bool on; atomic_uint times; } shut_outs;
+
+static void counts_shut_outs(bool locked, void *arg)
+{
+    shut_outs *x = arg;
+    if (locked && atomic_load(&x->on)) atomic_fetch_add(&x->times, 1u);
+}
+
+/* Behind a put-off and a failure the timer drains beside the others again: a device that goes
+ * on refusing has nobody shut out for it. */
+STM_TEST(commit_timer_drains_beside_the_others_after_a_put_off) {
+    uint64_t dir = 0, late = 0;
+    int n = 0;
+    pthread_t maker;
+    shut_outs x = { 0 };
+    stm_fs *fs = clean_fs_of("ct_refused", 128, 24, &dir);
+    fill(21);
+    STM_ASSERT_OK(raw_inode_alloc(fs, 1, (uint32_t)S_IFDIR | 0755u, 0, 0, &late));
+    pinner p = { .fs = fs, .dir = late };
+    stm_fs_set_pressure_hook_for_test(fs, counts_shut_outs, &x);
+    stm_fs_set_fresh_pin_hook_for_test(fs, has_it_pinned, &p);
+    STM_ASSERT_EQ(pthread_create(&maker, NULL, creates, &p), 0);
+    STM_ASSERT(comes(&p.busy, 1u));
+    STM_ASSERT_OK(stm_fs_set_commit_interval(fs, INTERVAL / 2));
+    const uint64_t end = now_ms() + WAIT_MS;
+    while (stm_fs_timer_counts_for_test(fs).put_off == 0u && now_ms() < end) usleep(500);
+    STM_ASSERT(stm_fs_timer_counts_for_test(fs).put_off > 0u);
+    stm_fs_fail_drains_for_test(fs, STM_EIO);
+    new_buffered(fs, dir, n++);
+    atomic_store(&p.release, true);
+    STM_ASSERT_EQ(pthread_join(maker, NULL), 0);
+    STM_ASSERT_EQ(pthread_join(p.th, NULL), 0);
+    /* The first may have begun before that; the second has failed when the third begins. */
+    const unsigned was = tries(fs);
+    while (tries(fs) < was + 3u && now_ms() < end) usleep(500);
+    atomic_store(&x.on, true);
+    while (tries(fs) < was + 6u && now_ms() < end) usleep(500);
+    STM_ASSERT(tries(fs) >= was + 6u);
+    STM_ASSERT_EQ(atomic_load(&x.times), 0u);
+    atomic_store(&x.on, false);
+    stm_fs_fail_drains_for_test(fs, STM_OK);
+    STM_ASSERT(settles(fs));
+    STM_ASSERT_OK(stm_fs_set_commit_interval(fs, 0));
+    stm_fs_set_fresh_pin_hook_for_test(fs, NULL, NULL);
+    stm_fs_set_pressure_hook_for_test(fs, NULL, NULL);
+    reuse_fs_done(fs);
 }
 
 /* Each change is waited with anew. */

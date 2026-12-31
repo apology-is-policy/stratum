@@ -365,7 +365,7 @@ damaged dataset name is said to be concerned without a file.
   5 or 6 s, and in the time that the commit after them takes, as long
   as the device takes what is written to it: a drain that fails is tried again, at the longest after 16 intervals. It
   commits up to a quarter sooner where many files wait to be written, and at once where the changes need half of the
-  room that is left for metadata, or 128 MiB of it (not where 16 MiB or less are left: few changes fill that). A pool
+  room that is left for metadata, or 128 MiB of it (not where less than 16 MiB are left: some hundred new files fill that). A pool
   that nobody changes is not written to; a read starts no commit, nor does the count that a read of cold data leaves.
   Commits happen besides on `fsync`, `Tsync`, snapshot, rollback, unmount and space pressure.
 - That commit writes the buffered files one by one while the others go on, again for what has come meanwhile as long as
@@ -373,7 +373,7 @@ damaged dataset name is said to be concerned without a file.
   operations. A read waits for it only where the file itself has bytes in the buffer: for the writing of one file, or of
   all that has come since. Files that find no room are left to the end; the commit then makes some
   and shuts everybody out meanwhile. If a drain fails, which wedges nothing, it is tried
-  again after 1, 2, 4, 8 and then every 16 intervals; if the commit fails, the pool is wedged as by any other, and an
+  again after 1, 2, 4, 8 and then every 16 intervals, or first when the 5 s are over where it came sooner; if the commit fails, the pool is wedged as by any other, and an
   event says so. A write that a drain had to drop is reported at the file's next `fsync` as before.
 - A program that mounts through the library has no such commit unless it asks (`stm_fs_set_commit_interval`).
 

@@ -346,6 +346,7 @@ set_tests_properties(test_fs_snapshot_steps PROPERTIES TIMEOUT 900)
 set_tests_properties(test_fs_phase8     PROPERTIES TIMEOUT 180)
 set_tests_properties(test_fs_write_path PROPERTIES TIMEOUT 180)
 set_tests_properties(test_fs_admission PROPERTIES TIMEOUT 180)
+set_tests_properties(test_fs_commit_timer PROPERTIES TIMEOUT 240)
 set_tests_properties(test_fs_admission_wall test_fs_reserve PROPERTIES TIMEOUT 900)
 # Its fills to the create wall are sync-bound (a 41 s test spends 4.6 s of
 # CPU on a Mac): 126-201 s under ctest -j4 on a Mac before the

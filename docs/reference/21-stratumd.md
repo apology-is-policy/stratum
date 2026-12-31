@@ -305,8 +305,8 @@ refuses the option.
   one commit has to write has a bound. The claims are the worst case, some twenty
   times what is written for files of a few KiB, and an epoch's first changes claim
   the most (`fs_admit_early_from`). Where fewer than 1,024 nodes are left (16 MiB,
-  `FS_EARLY_LEAST`) it does not hurry: few changes fill such an epoch, and each
-  commit has costs of its own. A commit that failed is not hurried either. What a
+  `FS_EARLY_LEAST`) it does not hurry: some hundred new files fill such an epoch, no
+  more than a refused operation then writes, and each commit has costs of its own. A commit that failed is not hurried either. What a
   read of cold data claims for its count hurries nothing by itself; the next change
   sees it.
 - It drains the files with buffered bytes one by one, each under its own pin, as
@@ -330,8 +330,9 @@ refuses the option.
   help there.
 - A create that waits outside its span with an inode allocated and not named yet
   (reference/29) has the thread look again 10 ms later, for one interval and for
-  one second at the most from when it found one first, and what it drains meanwhile
-  ends with that: a commit there and a cut of the power would leave that
+  one second at the most, and what it drains meanwhile ends with that. It counts from
+  when it found one first, or from the change's own time where the thread began ahead of
+  that: a commit there and a cut of the power would leave that
   inode for ever.
 - A scrub's state goes into the next uberblock and is no operation's; `/ctl`'s
   verbs mark it themselves (`stm_fs_note_change`), which waits for a commit that
@@ -339,7 +340,8 @@ refuses the option.
 - A sync that comes first takes the change with it, and the thread finds
   nothing to do.
 - A failed drain is tried again after 1, 2, 4, 8 and 16 intervals, and every 16
-  from there. A failed commit wedges the pool. Nobody asked for that one, so an
+  from there; one that began ahead of the change's time, or early, first at that time.
+  Each such try drains beside the others first. A failed commit wedges the pool. Nobody asked for that one, so an
   event says it (`periodic-commit: ends, ...`), and the thread commits no more.
 - The thread also finishes what a logout, or the destroy of a home, could not see
   wiped, because a reader was pinned for longer than it waits

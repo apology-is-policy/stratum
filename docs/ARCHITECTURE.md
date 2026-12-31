@@ -432,8 +432,8 @@ Commits are the only point writers serialize. They batch a transaction group (tx
 A commit happens when any of:
 
 - **Explicit**: a client issues `Tsync` (9P fsync equivalent).
-- **Timer**: 5 seconds (configurable) since the oldest change that no commit holds. A pool that nobody changes is not committed, and one that somebody changes all the time is not put off.
-- **Memory pressure**: total dirty delta bytes across all nodes exceeds a threshold (default 128 MiB). As built, what the changes since the last commit claim of metadata nodes at the worst is counted, and at 128 MiB of it, or at half of what the pool has left for them where that is less, the timer's thread commits (reference/21-stratumd.md).
+- **Timer**: 5 seconds (configurable) since the oldest change that no commit holds. A pool that nobody changes is not committed, and one that somebody changes all the time is not put off. Where many files wait to be written it comes up to a quarter sooner.
+- **Memory pressure**: total dirty delta bytes across all nodes exceeds a threshold (default 128 MiB). As built, what the changes since the last commit claim of metadata nodes at the worst is counted, and at 128 MiB of it, or at half of what the pool has left for them where that is less (nothing is hurried where less than 16 MiB are left), the timer's thread commits (reference/21-stratumd.md).
 - **Writer-count**: ≥ 32 writers have issued ops since last commit.
 
 Whichever triggers first wins.
