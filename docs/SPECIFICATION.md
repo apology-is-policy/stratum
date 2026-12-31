@@ -363,10 +363,13 @@ damaged dataset name is said to be concerned without a file.
 - **`stratumd` commits by the clock**, 5 s after the oldest change that no commit holds (`--commit-interval S`; 0 is
   never), a second later at the most where a create is at work just then. So a crash loses what was written in the last
   5 or 6 s, and in the time that the commit after them takes, as long
-  as the device takes what is written to it: a drain that fails is tried again, at the longest after 16 intervals. A pool
+  as the device takes what is written to it: a drain that fails is tried again, at the longest after 16 intervals. It
+  commits up to a quarter sooner where many files wait to be written, and at once where the changes need half of the
+  room that is left for metadata, or 128 MiB of it (not where 16 MiB or less are left: few changes fill that). A pool
   that nobody changes is not written to; a read starts no commit, nor does the count that a read of cold data leaves.
   Commits happen besides on `fsync`, `Tsync`, snapshot, rollback, unmount and space pressure.
-- That commit writes the buffered files one by one while the others go on, and then what has come since, between the
+- That commit writes the buffered files one by one while the others go on, again for what has come meanwhile as long as
+  that grows less and the 5 s are not over, and then what has come since, between the
   operations. A read waits for it only where the file itself has bytes in the buffer: for the writing of one file, or of
   all that has come since. Files that find no room are left to the end; the commit then makes some
   and shuts everybody out meanwhile. If a drain fails, which wedges nothing, it is tried

@@ -269,8 +269,9 @@ create that must wait for its new inode's pin (section 29.5) or for room to
 clean a reused number: it leaves its span while it waits, and a commit then
 finds the new inode allocated with no name, which a crash leaves leaked
 (unreferenced, not corrupt). It is counted meanwhile (`fs->nameless`), and the
-periodic commit, which can come at any fill of the pool, waits for it up to one
-interval; the reclaim does not.
+periodic commit, which comes by the clock or where the changes need much room
+(21-stratumd.md), so at any fill of the pool, waits for it one interval or one
+second at the most, whichever is less; the reclaim does not.
 
 The data ops whose extent change and inode update are two steps hold a span
 the same way: fallocate's punch, zero, collapse and insert range, a truncate

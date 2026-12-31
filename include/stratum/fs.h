@@ -354,7 +354,10 @@ stm_status stm_fs_commit_all(stm_fs *fs);
 
 /* Commit also where nobody asks: `ms` after the oldest change that no
  * commit holds, or up to as much again and 1 s at the most behind that where
- * a create is at work, in a thread of the mount's own that the unmount ends. 0
+ * a create is at work, in a thread of the mount's own that the unmount ends.
+ * Up to a quarter sooner where many files wait to be written, and at once
+ * where the changes need half of the room that is left for metadata, or
+ * 128 MiB of it. 0
  * ends it now, and is how a mount begins. A pool without a change is not
  * written to. A commit whose drain fails (no room, or a device that takes
  * no write) is tried again after 1, 2, 4 and up to 16 intervals; one that
@@ -2599,7 +2602,8 @@ stm_status stm_fs_migrate_to_cold(stm_fs *fs,
  * behind the sync layer's current_gen at the call site. (That number goes up
  * by 2 with each commit that writes: with stratumd's periodic commit, 5 s, a
  * pool that is always written to counts some 1,400 an hour, more where
- * programs sync, and an idle one stands still.) The intent
+ * programs sync and many times more where so much is written that the commits
+ * come early, and an idle one stands still.) The intent
  * is to leave recently-written files HOT (where access locality and
  * the absence of dedup wins favor the hot tier) and migrate inos
  * whose data has stabilized.
