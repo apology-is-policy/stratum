@@ -411,8 +411,9 @@ typedef struct stm_9p_server stm_9p_server;
  *
  * `auth_uid` / `auth_gid` carry the connecting peer's credentials
  * (resolved by the daemon via SO_PEERCRED on Unix sockets;
- * synthetic values for tests). Used in permission checks and
- * stamped onto created files.
+ * synthetic values for tests). `auth_uid` is used in permission checks
+ * and stamped onto created files. A created file's group is the one that
+ * its request names, unless stm_9p_server_fix_group says otherwise.
  *
  * `msize_max` is the upper bound for Tversion negotiation;
  * clamped to [STM_9P_MSIZE_MIN, STM_9P_MSIZE_MAX].
@@ -444,6 +445,10 @@ stm_status stm_9p_server_handle(stm_9p_server *s,
                                  const uint8_t *req, uint32_t req_len,
                                  uint8_t *resp, uint32_t resp_cap,
                                  uint32_t *resp_len);
+
+/* Whatever a client creates from now on gets the server's `auth_gid`, and not
+ * the group that its request names. Called before the first request. */
+void stm_9p_server_fix_group(stm_9p_server *s);
 
 /* Currently-negotiated msize. STM_9P_MSIZE_MIN until Tversion lands. */
 uint32_t stm_9p_server_msize(const stm_9p_server *s);

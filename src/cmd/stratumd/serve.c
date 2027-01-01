@@ -556,6 +556,8 @@ static stm_status serve_client_on(int fd, stratumd_conn *conn, stm_fs *fs,
     stm_status rc = stm_9p_server_create(fs, root_dataset,
                                             create_uid, create_gid,
                                             msize_max, &srv);
+    /* A client names a group in each request, its own. */
+    if (rc == STM_OK && g_bake_owner_enabled && g_bake_owner_gid != (gid_t)-1) stm_9p_server_fix_group(srv);
     const stratumd_served served = { .fs = srv };
     if (rc == STM_OK) conn_serves(conn, served);
     stratumd_work_end(conn);
