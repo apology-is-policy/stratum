@@ -253,6 +253,7 @@ struct stm_9p_server {
     uint64_t      root_dataset;
     uid_t         auth_uid;
     gid_t         auth_gid;
+    bool          group_fixed;    /* what is created gets auth_gid, whatever the request names */
 
     uint32_t      msize;          /* negotiated; STM_9P_MSIZE_MIN until Tversion */
     uint32_t      msize_max;
@@ -3003,6 +3004,12 @@ static stm_status validate_name(const uint8_t *name, uint16_t name_len)
     return STM_OK;
 }
 
+/* The group of what a request creates: the one it names (9P2000.L), or the server's own. */
+static uint32_t group_of_new(const stm_9p_server *s, uint32_t asked)
+{
+    return s->group_fixed ? (uint32_t)s->auth_gid : asked;
+}
+
 /* ────────────────────────────────────────────────────────────────────── */
 /* h_lcreate — Tlcreate / Rlcreate.                                        */
 /* Tlcreate:  fid[4] name[s] flags[4] mode[4] gid[4]                       */
@@ -3095,7 +3102,7 @@ static stm_status h_lcreate(stm_9p_server *s,
     rc = stm_fs_create_open_if_gen(s->fs, ds, parent_ino, gen,
                                    (const uint8_t *)name, (uint8_t)nlen,
                                    mode & 07777u,
-                                   s->auth_uid, gid, &new_ino, &iv);
+                                   s->auth_uid, group_of_new(s, gid), &new_ino, &iv);
     if (rc != STM_OK) {
         ecode = status_to_errno(rc);
         goto phase_c;
@@ -3240,7 +3247,7 @@ static stm_status h_mkdir(stm_9p_server *s,
         rc = stm_fs_mkdir_if_gen(s->fs, ds, ino, gen,
                                  (const uint8_t *)name, (uint8_t)nlen,
                                  mode & 07777u,
-                                 s->auth_uid, gid, &new_ino, &iv);
+                                 s->auth_uid, group_of_new(s, gid), &new_ino, &iv);
     if (rc == STM_OK)
         new_cvers = qid_version(&iv);
     if (rc != STM_OK) ecode = status_to_errno(rc);
@@ -3419,7 +3426,7 @@ static stm_status h_symlink(stm_9p_server *s,
         rc = stm_fs_symlink_if_gen(s->fs, ds, ino, gen,
                                    (const uint8_t *)name, (uint8_t)nlen,
                                    (const uint8_t *)symtgt, tlen,
-                                   s->auth_uid, gid, &new_ino, &iv);
+                                   s->auth_uid, group_of_new(s, gid), &new_ino, &iv);
     if (rc == STM_OK)
         new_cvers = qid_version(&iv);
     if (rc != STM_OK) ecode = status_to_errno(rc);
@@ -4894,6 +4901,11 @@ stm_status stm_9p_server_create(stm_fs *fs,
 
     *out = s;
     return STM_OK;
+}
+
+void stm_9p_server_fix_group(stm_9p_server *s)
+{
+    s->group_fixed = true;
 }
 
 uint32_t stm_9p_server_msize(const stm_9p_server *s)

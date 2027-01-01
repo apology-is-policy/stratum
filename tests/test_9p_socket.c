@@ -1624,8 +1624,7 @@ static uint64_t now_ms(void)
     return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
 }
 
-static void stay_start_with(stay_fix *f, uint32_t workers, bool one_descriptor, bool read_only,
-                            uint32_t interval_ms)
+static void stay_make(stay_fix *f)
 {
     memset(f, 0, sizeof *f);
     make_tmp("9p_sock_stay");
@@ -1650,12 +1649,23 @@ static void stay_start_with(stay_fix *f, uint32_t workers, bool one_descriptor, 
     f->run.opts.socket_path     = f->fs_sock;
     f->run.opts.ctl_socket_path = f->ctl_sock;
     f->run.opts.stop_flag       = &f->stop;
-    f->run.opts.fs_workers      = workers;
     f->run.opts.system_uid      = getuid();
+}
+
+static void stay_run(stay_fix *f)
+{
+    STM_ASSERT_EQ(pthread_create(&f->tid, NULL, failing_run_thread, &f->run), 0);
+}
+
+static void stay_start_with(stay_fix *f, uint32_t workers, bool one_descriptor, bool read_only,
+                            uint32_t interval_ms)
+{
+    stay_make(f);
+    f->run.opts.fs_workers      = workers;
     f->run.opts.read_only       = read_only;
     f->run.opts.commit_interval_ms = interval_ms;
     stm_stratumd_test_one_descriptor = one_descriptor;
-    STM_ASSERT_EQ(pthread_create(&f->tid, NULL, failing_run_thread, &f->run), 0);
+    stay_run(f);
 }
 
 static void stay_start_as(stay_fix *f, uint32_t workers, bool one_descriptor)
@@ -1754,6 +1764,81 @@ static int ask(int fd, const uint8_t *req, uint32_t len)
     int rc = send_msg(fd, req, len);
     if (rc == 0) rc = recv_msg(fd, resp, sizeof resp, &rlen);
     return rc == 0 ? resp[4] : rc;
+}
+
+#define A_CLIENTS_GROUP 4711u
+
+/* A file, a folder and a link, each made by a request that names A_CLIENTS_GROUP. */
+static void make_three(int fd)
+{
+    uint8_t buf[128], *p;
+    pack_u32(buf + 7, 100u);
+    pack_u32(buf + 11, 101u);
+    pack_u16(buf + 15, 0u);
+    STM_ASSERT_EQ(ask(fd, buf, frame_done(buf, buf + 17, STM_9P_TWALK, 3)), STM_9P_RWALK);
+    pack_u32(buf + 7, 101u);
+    p = put_name(buf + 11, "file");
+    pack_u32(p, 1u);
+    pack_u32(p + 4, 0644u);
+    pack_u32(p + 8, A_CLIENTS_GROUP);
+    STM_ASSERT_EQ(ask(fd, buf, frame_done(buf, p + 12, STM_9P_TLCREATE, 3)), STM_9P_RLCREATE);
+    pack_u32(buf + 7, 100u);
+    p = put_name(buf + 11, "folder");
+    pack_u32(p, 0755u);
+    pack_u32(p + 4, A_CLIENTS_GROUP);
+    STM_ASSERT_EQ(ask(fd, buf, frame_done(buf, p + 8, STM_9P_TMKDIR, 3)), STM_9P_RMKDIR);
+    pack_u32(buf + 7, 100u);
+    p = put_name(put_name(buf + 11, "link"), "file");
+    pack_u32(p, A_CLIENTS_GROUP);
+    STM_ASSERT_EQ(ask(fd, buf, frame_done(buf, p + 4, STM_9P_TSYMLINK, 3)), STM_9P_RSYMLINK);
+}
+
+/* Whose the three are, in the pool that the daemon has left. */
+static void three_belong_to(const stay_fix *f, uint32_t uid, uint32_t gid)
+{
+    static const char *const names[] = { "file", "folder", "link" };
+    stm_fs_mount_opts mopts = rw_mount_opts();
+    stm_fs *fs = NULL;
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+    for (size_t i = 0; i < 3; i++) {
+        struct stm_inode_value v = {0};
+        uint64_t ino = 0;
+        STM_ASSERT_OK(stm_fs_lookup(fs, 1u, f->root, (const uint8_t *)names[i],
+                                    (uint8_t)strlen(names[i]), &ino));
+        STM_ASSERT_OK(stm_fs_stat(fs, 1u, ino, &v));
+        STM_ASSERT_EQ(stm_load_le32(v.si_uid), uid);
+        STM_ASSERT_EQ(stm_load_le32(v.si_gid), gid);
+    }
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+}
+
+/* A daemon that is told an owner for what it bakes gives both halves to all that is
+ * made, and each half alone; one that is told nothing takes the peer and the group
+ * that a request names. */
+STM_TEST(p9_socket_a_baked_pool_has_the_owner_it_was_told) {
+    static const struct { bool told; uint32_t uid, gid; } as[] = {
+        { true,  4294967294u, 4294967293u },
+        { true,  4294967294u, UINT32_MAX  },
+        { true,  UINT32_MAX,  4294967293u },
+        { false, UINT32_MAX,  UINT32_MAX  },
+    };
+    for (size_t i = 0; i < sizeof as / sizeof as[0]; i++) {
+        stay_fix f;
+        stay_make(&f);
+        f.run.opts.fs_workers         = 1u;
+        f.run.opts.bake_owner_enabled = as[i].told;
+        f.run.opts.bake_owner_uid     = (uid_t)as[i].uid;
+        f.run.opts.bake_owner_gid     = (gid_t)as[i].gid;
+        stay_run(&f);
+        int fd = stay_client(f.fs_sock);
+        make_three(fd);
+        close(fd);
+        stay_ask_stop(&f);
+        (void)stay_ended(&f, "a daemon that bakes");
+        three_belong_to(&f, as[i].uid == UINT32_MAX ? (uint32_t)getuid() : as[i].uid,
+                            as[i].gid == UINT32_MAX ? A_CLIENTS_GROUP : as[i].gid);
+        stay_cleanup(&f);
+    }
 }
 
 /* Opens "gone" and unlinks it: the open is then all that keeps it. */
