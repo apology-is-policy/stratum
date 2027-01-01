@@ -17,6 +17,7 @@
 
 #include <stratum/9p.h>
 #include <stratum/block.h>
+#include <stratum/block_inject.h>
 #include <stratum/dirent.h>
 #include <stratum/extent.h>
 #include <stratum/extent_testing.h>
@@ -1623,7 +1624,7 @@ static uint64_t now_ms(void)
     return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
 }
 
-static void stay_start_as(stay_fix *f, uint32_t workers, bool one_descriptor)
+static void stay_start_with(stay_fix *f, uint32_t workers, bool one_descriptor, bool read_only)
 {
     memset(f, 0, sizeof *f);
     make_tmp("9p_sock_stay");
@@ -1650,8 +1651,14 @@ static void stay_start_as(stay_fix *f, uint32_t workers, bool one_descriptor)
     f->run.opts.stop_flag       = &f->stop;
     f->run.opts.fs_workers      = workers;
     f->run.opts.system_uid      = getuid();
+    f->run.opts.read_only       = read_only;
     stm_stratumd_test_one_descriptor = one_descriptor;
     STM_ASSERT_EQ(pthread_create(&f->tid, NULL, failing_run_thread, &f->run), 0);
+}
+
+static void stay_start_as(stay_fix *f, uint32_t workers, bool one_descriptor)
+{
+    stay_start_with(f, workers, one_descriptor, false);
 }
 
 static void stay_start(stay_fix *f, uint32_t workers)
@@ -1676,7 +1683,7 @@ static void stay_ask_stop(stay_fix *f)
 
 /* Waits for the daemon's end with every client still connected, and says how long
  * after the asking it came. A run still going after ten seconds cannot be joined. */
-static uint64_t stay_ended(stay_fix *f, const char *what)
+static uint64_t stay_ended_with(stay_fix *f, const char *what, stm_status want)
 {
     for (int i = 0; i < 1000 && !atomic_load(&f->run.done); i++) usleep(10 * 1000);
     if (!atomic_load(&f->run.done)) {
@@ -1687,8 +1694,13 @@ static uint64_t stay_ended(stay_fix *f, const char *what)
     pthread_join(f->tid, NULL);
     stm_stratumd_test_one_descriptor = false;
     printf("  %s: stopped after %llu ms\n", what, (unsigned long long)took);
-    STM_ASSERT_EQ((int)f->run.rc, (int)STM_OK);
+    STM_ASSERT_EQ((int)f->run.rc, (int)want);
     return took;
+}
+
+static uint64_t stay_ended(stay_fix *f, const char *what)
+{
+    return stay_ended_with(f, what, STM_OK);
 }
 
 static void stay_cleanup(stay_fix *f)
@@ -1883,6 +1895,42 @@ STM_TEST(p9_socket_a_written_halt_answers_and_stops) {
         bool has = false, gone_kept = false;
         pool_after(&f, "kept", &has, &gone_kept);
         STM_ASSERT_TRUE(has);
+        STM_ASSERT_TRUE(gone_kept);
+        stay_cleanup(&f);
+    }
+}
+
+static void end_first_write_fails(stm_fs *fs)
+{
+    stm_bdev_inject_fail_after(stm_fs_bdev_for_test(fs), 1);
+}
+static void end_wedged_before(stm_fs *fs) { stm_fs_mark_wedged(fs); }
+
+/* What was written and is not on the disk is lost at the end, and the daemon's status
+ * says so: where its last commit fails, and where the pool was wedged before. One that
+ * serves for reading alone has nothing to save. */
+STM_TEST(p9_socket_an_end_without_a_save_is_no_clean_one) {
+    static const struct { const char *what; void (*at_the_end)(stm_fs *); bool ro; stm_status want; bool kept; } legs[] = {
+        { "a good end", NULL, false, STM_OK, true },
+        { "the last commit fails", end_first_write_fails, false, STM_EWEDGED, false },
+        { "wedged before", end_wedged_before, false, STM_EWEDGED, false },
+        { "wedged, for reading alone", end_wedged_before, true, STM_OK, false },
+    };
+    for (size_t i = 0; i < sizeof legs / sizeof legs[0]; i++) {
+        stay_fix f;
+        stay_start_with(&f, stay_workers[i % 2], true, legs[i].ro);
+        int fd = stay_client(f.fs_sock);
+        uint8_t buf[128];
+        if (!legs[i].ro)
+            STM_ASSERT_EQ(ask(fd, buf, build_mkdir(buf, 3, 100u, "kept")), STM_9P_RMKDIR);
+        stm_stratumd_test_at_the_end = legs[i].at_the_end;
+        stay_ask_stop(&f);
+        (void)stay_ended_with(&f, legs[i].what, legs[i].want);
+        stm_stratumd_test_at_the_end = NULL;
+        close(fd);
+        bool has = !legs[i].kept, gone_kept = false;
+        pool_after(&f, "kept", &has, &gone_kept);
+        STM_ASSERT_EQ((int)has, (int)legs[i].kept);
         STM_ASSERT_TRUE(gone_kept);
         stay_cleanup(&f);
     }

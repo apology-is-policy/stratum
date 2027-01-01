@@ -852,6 +852,7 @@ static void conn_give_up(stratumd_conn *c, stratumd_served served)
 #ifdef STRATUM_BUILD_TESTING_HOOKS
 atomic_bool stm_stratumd_test_one_descriptor = false;
 void (*stm_stratumd_test_before_publish)(void) = NULL;
+void (*stm_stratumd_test_at_the_end)(stm_fs *fs) = NULL;
 #endif
 
 /* Thylacine's kernel keeps a /srv connection to the descriptor accept() gave: a
@@ -2981,16 +2982,26 @@ static stm_status stratumd_run_locked(const stm_stratumd_opts *opts, const int *
      * ordering: servers → ctl → scrub → sync), then unmount the fs. */
     close(listen_fd);
     if (ctl_fd >= 0) close(ctl_fd);
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (stm_stratumd_test_at_the_end) stm_stratumd_test_at_the_end(fs);
+#endif
     /* A run the last flush drops is logged while the ctl's event sink is
      * in: commit before the ctl goes. The unmount's own commit writes what
      * is left and answers STM_EIO for a drop no fsync reported. */
-    if (fs) {
-        stm_status frc = stm_fs_commit(fs);
-        (void)frc;
-    }
+    const stm_status frc = stm_fs_commit(fs);
+    (void)frc;
+    /* A wedged pool commits nothing at its unmount, and that answers STM_OK. So the
+     * daemon asks, whether this commit wedged it or one long before. */
+    stm_fs_stats st;
+    const bool unsaved = stm_fs_stats_get(fs, &st) == STM_OK && st.wedged && !st.read_only;
     if (ctl) stm_ctl_destroy(ctl);
     if (scrub) stm_scrub_close(scrub);
     stm_status urc = stm_fs_unmount(fs);
+    if (unsaved) {
+        fprintf(stderr, "stratumd: the pool is wedged and took no last commit: what was "
+                        "written after its last good one is lost\n");
+        if (urc == STM_OK) urc = STM_EWEDGED;
+    }
     if (rc == STM_OK) rc = urc;
     return rc;
 }
