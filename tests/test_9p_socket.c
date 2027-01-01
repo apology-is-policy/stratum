@@ -1624,7 +1624,8 @@ static uint64_t now_ms(void)
     return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
 }
 
-static void stay_start_with(stay_fix *f, uint32_t workers, bool one_descriptor, bool read_only)
+static void stay_start_with(stay_fix *f, uint32_t workers, bool one_descriptor, bool read_only,
+                            uint32_t interval_ms)
 {
     memset(f, 0, sizeof *f);
     make_tmp("9p_sock_stay");
@@ -1652,13 +1653,14 @@ static void stay_start_with(stay_fix *f, uint32_t workers, bool one_descriptor, 
     f->run.opts.fs_workers      = workers;
     f->run.opts.system_uid      = getuid();
     f->run.opts.read_only       = read_only;
+    f->run.opts.commit_interval_ms = interval_ms;
     stm_stratumd_test_one_descriptor = one_descriptor;
     STM_ASSERT_EQ(pthread_create(&f->tid, NULL, failing_run_thread, &f->run), 0);
 }
 
 static void stay_start_as(stay_fix *f, uint32_t workers, bool one_descriptor)
 {
-    stay_start_with(f, workers, one_descriptor, false);
+    stay_start_with(f, workers, one_descriptor, false, 0u);
 }
 
 static void stay_start(stay_fix *f, uint32_t workers)
@@ -1914,11 +1916,12 @@ STM_TEST(p9_socket_an_end_without_a_save_is_no_clean_one) {
         { "a good end", NULL, false, STM_OK, true },
         { "the last commit fails", end_first_write_fails, false, STM_EWEDGED, false },
         { "wedged before", end_wedged_before, false, STM_EWEDGED, false },
+        { "for reading alone", NULL, true, STM_OK, false },
         { "wedged, for reading alone", end_wedged_before, true, STM_OK, false },
     };
     for (size_t i = 0; i < sizeof legs / sizeof legs[0]; i++) {
         stay_fix f;
-        stay_start_with(&f, stay_workers[i % 2], true, legs[i].ro);
+        stay_start_with(&f, stay_workers[i % 2], true, legs[i].ro, 0u);
         int fd = stay_client(f.fs_sock);
         uint8_t buf[128];
         if (!legs[i].ro)
@@ -1934,6 +1937,39 @@ STM_TEST(p9_socket_an_end_without_a_save_is_no_clean_one) {
         STM_ASSERT_TRUE(gone_kept);
         stay_cleanup(&f);
     }
+}
+
+/* Nothing is committed by the clock any more when the daemon makes its last commit and
+ * asks what became of the pool: one that came behind that look could wedge it unseen. */
+static _Atomic int g_end_clock;    /* 1: no commit while the end waited, -1: there was one */
+static void end_waits_for_the_clock(stm_fs *fs)
+{
+    stm_fs_stats before, after;
+    uint64_t ino = 0;
+    bool still = stm_fs_create_file(fs, 1u, 1u, (const uint8_t *)"late", 4, S_IFREG | 0644u,
+                                    getuid(), getgid(), &ino) == STM_OK
+              && stm_fs_stats_get(fs, &before) == STM_OK;
+    usleep(400 * 1000);
+    still = still && stm_fs_stats_get(fs, &after) == STM_OK
+                  && before.current_gen == after.current_gen;
+    atomic_store(&g_end_clock, still ? 1 : -1);
+}
+STM_TEST(p9_socket_the_clock_commits_nothing_at_the_end) {
+    stay_fix f;
+    atomic_store(&g_end_clock, 0);
+    stay_start_with(&f, 4u, true, false, 20u);
+    STM_ASSERT_EQ((int)f.root, 1);
+    int fd = stay_client(f.fs_sock);
+    stm_stratumd_test_at_the_end = end_waits_for_the_clock;
+    stay_ask_stop(&f);
+    (void)stay_ended(&f, "a commit by the clock each 20 ms");
+    stm_stratumd_test_at_the_end = NULL;
+    close(fd);
+    STM_ASSERT_EQ(atomic_load(&g_end_clock), 1);
+    bool has = false, gone_kept = false;
+    pool_after(&f, "late", &has, &gone_kept);
+    STM_ASSERT_TRUE(has);
+    stay_cleanup(&f);
 }
 
 /* A request in hand when the stop comes is finished and answered. Another client

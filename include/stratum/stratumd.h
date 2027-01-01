@@ -518,8 +518,8 @@ stm_status stm_stratumd_serve_client(int fd, stm_fs *fs,
 extern atomic_bool stm_stratumd_test_one_descriptor;
 /* Test only: called by stm_stratumd_run just before its FS socket takes its path. */
 extern void (*stm_stratumd_test_before_publish)(void);
-/* Test only: called with the fs at a stop, when every client is gone and the last
- * commits are ahead. */
+/* Test only: called with the fs at a stop, when every client is gone, no commit
+ * comes by the clock any more and the last ones are ahead. */
 extern void (*stm_stratumd_test_at_the_end)(stm_fs *fs);
 /* Called with a request's type while a serial loop is at work on it. */
 extern void (*_Atomic stm_stratumd_test_in_request)(uint8_t type);
